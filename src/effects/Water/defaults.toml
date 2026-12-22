@@ -1,0 +1,42 @@
+[_Shaders.Water.Default]
+causticsStrength = 3.0              # [0.0-10.0] Caustic strength underwater. Caustics seen from above water not currently supported
+causticsStrengthS = 0.2             # Godrays intensity underwater.
+choppiness = 0.7                    # [0.0-3.0] Linear steepness multiplier for wave normals. Higher values create sharper, taller wave crests.
+depthDarkness = 1.0                 # [0.0-10.0] How dark water gets with depth (0.0-1.0 controls surface clarity; higher increases underwater absorption).
+inExtCoeff_B = 1.0                  # Underwater fog color tint (blue component).
+inExtCoeff_G = 1.0                  # Underwater fog color tint (green component).
+inExtCoeff_R = 1.0                  # Underwater fog color tint (red component).
+inScattCoeff = 1.0                  # Underwater scattering modifier, higher values lead to less brightness.
+reflectivity = 1.0                  # [0.0-2.0] Multiplier for the strength of reflections on the surface.
+shoreFactor = 6.0                   # [0.0-8.0] Size of the shore fading area on shallow slope areas.
+shoreMovement = 0.3                 # Speed of wave movement in the shore.
+turbidity = 3.0                     # [0.0-10.0] Water murkiness.
+waveSpeed = 0.7                     # [0.0-4.0] Speed multiplier for waves animation.
+waveWidth = 0.8                     # [0.1-4.0] UV frequency multiplier for the wave texture (higher tiles smaller ripples; lower stretches larger waves).
+refractionPower = 0.2               # [0.0-2.0] Multiplier for the refraction.
+
+[_Shaders.Water.Interiors]
+choppiness = 0.5                    # Exponent for the waves normals. A higher value will create more defined wave crests.
+depthDarkness = 10.0                # [0.0-20.0] How dark underwater becomes indoors with depth.
+reflectivity = 0.0                  # Multiplier for the strength of reflections on the surface.
+shoreFactor = 6.0                   # Size of the shore fading area on shallow slope areas.
+shoreMovement = 0.6                 # Speed of wave movement in the shore.
+turbidity = 1.0                     # Water murkiness.
+waveSpeed = 0.7                     # Speed multiplier for waves animation.
+waveWidth = 0.8                     # Multiplier for the wave texture size.
+refractionPower = 0.2               # Multiplier for the refraction.
+
+[_Shaders.Water.Placed]
+choppiness = 0.5                    # Exponent for the waves normals. A higher value will create more defined wave crests.
+depthDarkness = 10.0                # [0.0-20.0] How much light reaches the bottom of placed water planes (above 1.0 gives full clarity attenuation).
+reflectivity = 0.0                  # Multiplier for the strength of reflections on the surface.
+shoreFactor = 6.0                   # Size of the shore fading area on shallow slope areas.
+shoreMovement = 0.6                 # Speed of wave movement in the shore.
+turbidity = 1.0                     # Water murkiness.
+waveSpeed = 0.7                     # Speed multiplier for waves animation.
+waveWidth = 0.8                     # Multiplier for the wave texture size.
+refractionPower = 0.2               # Multiplier for the refraction.
+
+[_Shaders.Water.Status]
+Enabled = true                      # Replaces water shaders with a custom shader.
+

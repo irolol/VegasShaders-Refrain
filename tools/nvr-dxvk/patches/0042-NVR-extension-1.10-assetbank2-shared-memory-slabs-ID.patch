@@ -1,0 +1,899 @@
+From b12df5e546c38b136eb6f4f8337ad11b734a1003 Mon Sep 17 00:00:00 2001
+From: adeesababa <263047020+adeesababa@users.noreply.github.com>
+Date: Tue, 8 Dec 2026 18:48:20 -0500
+Subject: [PATCH] NVR extension 1.10-assetbank2: shared memory slabs
+ (ID3D9NvrExtAsset2), bulk buffer upload, live VRAM budget, and HDR
+ maxFallNits
+
+---
+ src/d3d9/d3d9_device.cpp       |   5 +
+ src/d3d9/d3d9_nvr_bindless.cpp |  30 ++++-
+ src/d3d9/d3d9_nvr_bindless.h   |   2 +
+ src/d3d9/d3d9_nvr_ext.cpp      | 238 ++++++++++++++++++++++++++++++++-
+ src/d3d9/d3d9_nvr_ext.h        |  44 +++++-
+ src/d3d9/d3d9_nvr_ext_api.h    |  58 ++++++++
+ src/d3d9/d3d9_nvr_hdr.cpp      |  13 +-
+ src/d3d9/d3d9_nvr_hdr.h        |   1 +
+ src/dxvk/dxvk_device.cpp       |  17 +++
+ src/dxvk/dxvk_device.h         |  10 ++
+ src/dxvk/dxvk_image.cpp        |  53 ++++++++
+ src/dxvk/dxvk_image.h          |  10 ++
+ src/dxvk/dxvk_memory.cpp       |  77 +++++++++++
+ src/dxvk/dxvk_memory.h         |  43 ++++++
+ 14 files changed, 591 insertions(+), 10 deletions(-)
+
+diff --git a/src/d3d9/d3d9_device.cpp b/src/d3d9/d3d9_device.cpp
+index 92c264e..964c77a 100644
+--- a/src/d3d9/d3d9_device.cpp
++++ b/src/d3d9/d3d9_device.cpp
+@@ -212,6 +212,11 @@ namespace dxvk {
+       return S_OK;
+     }
+ 
++    if (riid == __uuidof(ID3D9NvrExtAsset2)) {
++      *ppvObject = ref(static_cast<ID3D9NvrExtAsset2*>(&m_nvrExt));
++      return S_OK;
++    }
++
+     if (riid == __uuidof(ID3D9NvrExtHdr)) {
+       *ppvObject = ref(&m_nvrExtHdr);
+       return S_OK;
+diff --git a/src/d3d9/d3d9_nvr_bindless.cpp b/src/d3d9/d3d9_nvr_bindless.cpp
+index b0ef063..db95fae 100755
+--- a/src/d3d9/d3d9_nvr_bindless.cpp
++++ b/src/d3d9/d3d9_nvr_bindless.cpp
+@@ -316,7 +316,13 @@ namespace dxvk {
+       bi.stages = VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
+       bi.access = VK_ACCESS_SHADER_READ_BIT;
+       bi.debugName = "NVR bindless dummy SSBO";
+-      m_dummyBuffer = dxvkDev->createBuffer(bi, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
++      try {
++        m_dummyBuffer = dxvkDev->createBuffer(bi, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
++      } catch (const DxvkError& e) {
++        std::strncpy(m_info.Reason, e.message().c_str(), sizeof(m_info.Reason) - 1u);
++        m_info.Reason[sizeof(m_info.Reason) - 1u] = '\0';
++        return false;
++      }
+     }
+ 
+     VkDescriptorSetLayoutBinding s0Bindings[2] = { };
+@@ -615,6 +621,7 @@ namespace dxvk {
+     m_lastSet1Valid = false;
+     m_lastSet1 = VK_NULL_HANDLE;
+     m_csSlots.clear();
++    m_csActiveSlots.clear();
+ 
+     std::lock_guard<std::mutex> texLock(m_texMutex);
+     m_pendingTransitions.clear();
+@@ -949,8 +956,17 @@ namespace dxvk {
+       };
+ 
+       for (uint32_t clearSlot : cPendingClear) {
+-        if (clearSlot < m_csSlots.size())
++        if (clearSlot < m_csSlots.size()) {
++          uint32_t actIdx = m_csSlots[clearSlot].activeIdx;
++          if (actIdx < m_csActiveSlots.size() && m_csActiveSlots[actIdx] == clearSlot) {
++            uint32_t backSlot = m_csActiveSlots.back();
++            m_csActiveSlots[actIdx] = backSlot;
++            m_csActiveSlots.pop_back();
++            if (backSlot != clearSlot && backSlot < m_csSlots.size())
++              m_csSlots[backSlot].activeIdx = actIdx;
++          }
+           m_csSlots[clearSlot] = CsBoundSlot { };
++        }
+       }
+ 
+       for (const auto& pt : cPendingTex) {
+@@ -965,14 +981,20 @@ namespace dxvk {
+ 
+           if (pt.slot >= m_csSlots.size())
+             m_csSlots.resize(pt.slot + 1u);
+-          m_csSlots[pt.slot] = CsBoundSlot { pt.image, pt.view, h, pt.expectedLayout, pt.slot };
++          uint32_t actIdx = m_csSlots[pt.slot].activeIdx;
++          if (actIdx == UINT32_MAX) {
++            actIdx = uint32_t(m_csActiveSlots.size());
++            m_csActiveSlots.push_back(pt.slot);
++          }
++          m_csSlots[pt.slot] = CsBoundSlot { pt.image, pt.view, h, pt.expectedLayout, pt.slot, actIdx };
+         }
+         ensureImageLayout(pt.image, pt.view->imageSubresources(), pt.expectedLayout);
+         ctx->nvrTrackResource(pt.image, DxvkAccess::Read);
+         ctx->nvrTrack(pt.view);
+       }
+ 
+-      for (auto& cs : m_csSlots) {
++      for (uint32_t slotIdx : m_csActiveSlots) {
++        CsBoundSlot& cs = m_csSlots[slotIdx];
+         if (cs.slot == 0u || cs.image == nullptr || cs.view == nullptr)
+           continue;
+         ctx->nvrTrackResource(cs.image, DxvkAccess::Read);
+diff --git a/src/d3d9/d3d9_nvr_bindless.h b/src/d3d9/d3d9_nvr_bindless.h
+index 77f8ea8..23c08a6 100755
+--- a/src/d3d9/d3d9_nvr_bindless.h
++++ b/src/d3d9/d3d9_nvr_bindless.h
+@@ -133,6 +133,7 @@ namespace dxvk {
+       VkImageView       writtenView = VK_NULL_HANDLE;
+       VkImageLayout     expectedLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+       uint32_t          slot = 0u;
++      uint32_t          activeIdx = UINT32_MAX;
+     };
+     struct Set1Slice {
+       const DxvkBuffer* obj = nullptr;
+@@ -191,6 +192,7 @@ namespace dxvk {
+     std::vector<uint32_t>       m_freeSlots;
+     std::vector<RetiredSlot>    m_retiredSlots;
+     std::vector<CsBoundSlot>    m_csSlots;
++    std::vector<uint32_t>       m_csActiveSlots;
+     uint32_t              m_nextSlot = 1u;
+     uint32_t              m_drawEpoch = 0u;
+   };
+diff --git a/src/d3d9/d3d9_nvr_ext.cpp b/src/d3d9/d3d9_nvr_ext.cpp
+index ae7820c..820c991 100644
+--- a/src/d3d9/d3d9_nvr_ext.cpp
++++ b/src/d3d9/d3d9_nvr_ext.cpp
+@@ -231,6 +231,12 @@ namespace dxvk {
+       return S_OK;
+     }
+ 
++    // 1.10-assetbank2: slab image sub-allocation, bulk upload, VRAM budget
++    if (ppvObject != nullptr && riid == __uuidof(ID3D9NvrExtAsset2)) {
++      *ppvObject = ref(static_cast<ID3D9NvrExtAsset2*>(this));
++      return S_OK;
++    }
++
+     // 1.9-gpuworld: bindless textures + indirect count into GBufferV2
+     if (ppvObject != nullptr && riid == __uuidof(ID3D9NvrExtBindless)) {
+       if (!m_bindless)
+@@ -824,7 +830,13 @@ namespace dxvk {
+             }
+           }
+ 
+-          res.image = ref.texture->GetImage();
++          const bool storage = b.Type == NVR_EXT_BIND_STORAGE_IMAGE;
++          if (unlikely(storage && ref.texture->HasNvrOverride())) {
++            Logger::err(str::format("NVR ext: slot ", b.Slot, ": storage binding cannot target a NVR override texture"));
++            return D3DERR_INVALIDCALL;
++          }
++
++          res.image = storage ? ref.texture->GetImage() : ref.texture->GetEffectiveImage();
+ 
+           const Rc<DxvkImageView>& sampleView = ref.texture->GetSampleView(b.Srgb != FALSE);
+ 
+@@ -837,11 +849,16 @@ namespace dxvk {
+           // then narrow it down to what the binding asked for.
+           DxvkImageViewKey key = sampleView->info();
+           const auto& desc = *ref.texture->Desc();
+-          bool storage = b.Type == NVR_EXT_BIND_STORAGE_IMAGE;
++          const uint32_t effectiveMips = storage ? desc.MipLevels : ref.texture->GetEffectiveMipLevels();
++
++          if (unlikely(effectiveMips == 0u || ref.mipLevel >= effectiveMips)) {
++            Logger::err(str::format("NVR ext: slot ", b.Slot, ": mip level ", ref.mipLevel, " out of range (", effectiveMips, ")"));
++            return D3DERR_INVALIDCALL;
++          }
+ 
+           key.viewType = DecodeNvrViewType(decl->viewType);
+           key.mipIndex = ref.mipLevel;
+-          key.mipCount = storage ? 1u : (desc.MipLevels - ref.mipLevel);
++          key.mipCount = storage ? 1u : (effectiveMips - ref.mipLevel);
+ 
+           if (key.viewType == VK_IMAGE_VIEW_TYPE_2D) {
+             key.layerIndex = ref.layer;
+@@ -2895,4 +2912,219 @@ namespace dxvk {
+     return D3D_OK;
+   }
+ 
++
++  HRESULT STDMETHODCALLTYPE D3D9NvrExtSharedMemory::QueryInterface(REFIID riid, void** ppvObject) {
++    if (ppvObject == nullptr)
++      return E_POINTER;
++
++    *ppvObject = nullptr;
++
++    if (riid == __uuidof(IUnknown)
++     || riid == __uuidof(ID3D9NvrExtSharedMemory)) {
++      *ppvObject = ref(this);
++      return S_OK;
++    }
++
++    return E_NOINTERFACE;
++  }
++
++
++  static DxvkImageCreateInfo BuildNvrImportedImageCreateInfo(
++          UINT                            VkFmt,
++          UINT                            Width,
++          UINT                            Height,
++          UINT                            MipLevels,
++          UINT                            Usage,
++          UINT                            Flags,
++          UINT                            Layout,
++          BOOL                            AllowSrgbView,
++    const char*                           pDebugName,
++          std::array<VkFormat, 2>&        outViewFmts) {
++    const VkFormat baseFmt = VkFormat(VkFmt);
++    const VkFormat srgbFmt = AllowSrgbView ? NvrAssetPickSrgbFormat(baseFmt) : VK_FORMAT_UNDEFINED;
++    outViewFmts = { baseFmt, srgbFmt };
++
++    DxvkImageCreateInfo info;
++    info.type          = VK_IMAGE_TYPE_2D;
++    info.format        = baseFmt;
++    info.flags         = VkImageCreateFlags(Flags);
++    info.sampleCount   = VK_SAMPLE_COUNT_1_BIT;
++    info.extent        = { Width, Height, 1u };
++    info.numLayers     = 1u;
++    info.mipLevels     = MipLevels;
++    info.usage         = VkImageUsageFlags(Usage);
++    info.stages        = VK_PIPELINE_STAGE_TRANSFER_BIT
++                       | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT
++                       | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
++    info.access        = VK_ACCESS_TRANSFER_READ_BIT
++                       | VK_ACCESS_TRANSFER_WRITE_BIT
++                       | VK_ACCESS_SHADER_READ_BIT;
++    info.tiling        = VK_IMAGE_TILING_OPTIMAL;
++    info.layout        = Layout ? VkImageLayout(Layout) : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
++    info.initialLayout = info.layout;
++    info.shared        = VK_TRUE;
++    info.debugName     = pDebugName ? pDebugName : "NVR imported image";
++    if (srgbFmt != VK_FORMAT_UNDEFINED) {
++      info.flags          |= VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
++      info.viewFormatCount = 2u;
++      info.viewFormats     = outViewFmts.data();
++    }
++    return info;
++  }
++
++
++  HRESULT STDMETHODCALLTYPE D3D9NvrExt::ImportSharedMemory(
++    const NVR_EXT_IMPORT_MEMORY_DESC*     pDesc,
++          ID3D9NvrExtSharedMemory**       ppMemory) {
++    InitReturnPtr(ppMemory);
++
++    if (unlikely(!pDesc || !ppMemory || !pDesc->AllocationSize
++     || !pDesc->Handle || pDesc->Handle == INVALID_HANDLE_VALUE))
++      return D3DERR_INVALIDCALL;
++
++    D3D9DeviceLock lock = m_device->LockDevice();
++    Rc<DxvkDevice> device = m_device->GetDXVKDevice();
++
++    if (!device->features().khrExternalMemoryWin32)
++      return D3DERR_NOTAVAILABLE;
++
++    DxvkExternalMemoryImportInfo imp = { };
++    imp.handle          = pDesc->Handle;
++    imp.allocationSize  = pDesc->AllocationSize;
++    imp.memoryTypeIndex = pDesc->MemoryTypeIndex;
++
++    Rc<DxvkExternalMemory> mem = device->importExternalMemory(imp);
++    if (mem == nullptr)
++      return D3DERR_OUTOFVIDEOMEMORY;
++
++    *ppMemory = ref(new D3D9NvrExtSharedMemory(std::move(mem)));
++    return D3D_OK;
++  }
++
++
++  HRESULT STDMETHODCALLTYPE D3D9NvrExt::CreateImageOnSharedMemory(
++    const NVR_EXT_SLAB_IMAGE_DESC*        pDesc,
++          ID3D9NvrExtSharedMemory*        pMemory,
++          ID3D9NvrExtSharedImage**        ppImage) {
++    InitReturnPtr(ppImage);
++
++    if (unlikely(!pDesc || !pMemory || !ppImage || !pDesc->Width || !pDesc->Height || !pDesc->MipLevels
++     || !pDesc->AllocationSize))
++      return D3DERR_INVALIDCALL;
++
++    const Rc<DxvkExternalMemory>& extMem = static_cast<D3D9NvrExtSharedMemory*>(pMemory)->GetMemory();
++    if (unlikely(extMem == nullptr || pDesc->MemoryOffset > extMem->size()
++     || pDesc->AllocationSize > extMem->size() - pDesc->MemoryOffset))
++      return D3DERR_INVALIDCALL;
++
++    D3D9DeviceLock lock = m_device->LockDevice();
++    Rc<DxvkDevice> device = m_device->GetDXVKDevice();
++
++    std::array<VkFormat, 2> viewFmts;
++    DxvkImageCreateInfo info = BuildNvrImportedImageCreateInfo(
++      pDesc->VkFormat, pDesc->Width, pDesc->Height, pDesc->MipLevels,
++      pDesc->Usage, pDesc->Flags, pDesc->Layout, pDesc->AllowSrgbView,
++      pDesc->pDebugName ? pDesc->pDebugName : "NVR slab image", viewFmts);
++
++    Rc<DxvkImage> image;
++    try {
++      image = device->createImageOnExternalMemory(
++        info, extMem, pDesc->MemoryOffset, pDesc->AllocationSize, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
++    } catch (const DxvkError& e) {
++      Logger::err(str::format("NVR ext: CreateImageOnSharedMemory: ", e.message()));
++      return D3DERR_OUTOFVIDEOMEMORY;
++    }
++
++    NVR_EXT_SHARED_IMAGE_INFO out = { };
++    out.VkFormat        = pDesc->VkFormat;
++    out.Width           = pDesc->Width;
++    out.Height          = pDesc->Height;
++    out.MipLevels       = pDesc->MipLevels;
++    out.ArrayLayers     = 1u;
++    out.Samples         = uint32_t(VK_SAMPLE_COUNT_1_BIT);
++    out.Usage           = uint32_t(image->info().usage);
++    out.Flags           = uint32_t(image->info().flags);
++    out.Tiling          = uint32_t(image->info().tiling);
++    out.Layout          = uint32_t(image->info().layout);
++    out.HandleType      = uint32_t(VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_BIT);
++    out.MemoryTypeIndex = extMem->memType();
++    out.AllocationSize  = pDesc->AllocationSize;
++    out.Dedicated       = FALSE;
++
++    *ppImage = ref(new D3D9NvrExtSharedImage(std::move(image), out));
++    return D3D_OK;
++  }
++
++
++  HRESULT STDMETHODCALLTYPE D3D9NvrExt::UploadBufferBulk(
++          ID3D9NvrExtBuffer*              pBuffer,
++          UINT                            Offset,
++          UINT                            Size,
++    const void*                           pData) {
++    D3D9DeviceLock lock = m_device->LockDevice();
++
++    if (unlikely(pData == nullptr || Size == 0u))
++      return D3DERR_INVALIDCALL;
++
++    if (unlikely(!ValidateBufferRange(pBuffer, Offset, Size, 4u)))
++      return D3DERR_INVALIDCALL;
++
++    if (unlikely(static_cast<D3D9NvrExtBuffer*>(pBuffer)->IsReadback()))
++      return D3DERR_INVALIDCALL;
++
++    m_device->ThrottleAllocation();
++
++    D3D9BufferSlice staging = m_device->AllocStagingBuffer(Size);
++    if (unlikely(!staging.slice.defined() || !staging.mapPtr))
++      return D3DERR_OUTOFVIDEOMEMORY;
++
++    std::memcpy(staging.mapPtr, pData, Size);
++
++    m_device->EmitCs([
++      cDst    = static_cast<D3D9NvrExtBuffer*>(pBuffer)->GetBuffer(),
++      cDstOff = Offset,
++      cSrc    = std::move(staging.slice),
++      cSize   = Size
++    ] (DxvkContext* ctx) {
++      ctx->copyBuffer(cDst, cDstOff, cSrc.buffer(), cSrc.offset(), cSize);
++    });
++
++    return D3D_OK;
++  }
++
++
++  HRESULT STDMETHODCALLTYPE D3D9NvrExt::GetVramBudget(
++          UINT64*                         pBudgetBytes,
++          UINT64*                         pUsageBytes) {
++    if (unlikely(!pBudgetBytes && !pUsageBytes))
++      return E_POINTER;
++
++    Rc<DxvkDevice> device = m_device->GetDXVKDevice();
++    Rc<DxvkAdapter> adapter = device->adapter();
++
++    VkPhysicalDeviceMemoryBudgetPropertiesEXT memBudget = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT };
++    VkPhysicalDeviceMemoryProperties2 memInfo = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2, &memBudget };
++
++    const bool hasBudget = device->features().extMemoryBudget;
++    if (hasBudget)
++      adapter->vki()->vkGetPhysicalDeviceMemoryProperties2(adapter->handle(), &memInfo);
++    else
++      memInfo.memoryProperties = adapter->memoryProperties();
++
++    uint64_t budget = 0ull;
++    uint64_t usage = 0ull;
++    for (uint32_t i = 0u; i < memInfo.memoryProperties.memoryHeapCount; i++) {
++      const auto& heap = memInfo.memoryProperties.memoryHeaps[i];
++      if (heap.flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) {
++        budget += (hasBudget && memBudget.heapBudget[i]) ? uint64_t(memBudget.heapBudget[i]) : uint64_t(heap.size);
++        if (hasBudget)
++          usage += uint64_t(memBudget.heapUsage[i]);
++      }
++    }
++
++    if (pBudgetBytes) *pBudgetBytes = budget;
++    if (pUsageBytes)  *pUsageBytes  = usage;
++    return D3D_OK;
++  }
++
+ }
+diff --git a/src/d3d9/d3d9_nvr_ext.h b/src/d3d9/d3d9_nvr_ext.h
+index cda61a7..9e1f734 100644
+--- a/src/d3d9/d3d9_nvr_ext.h
++++ b/src/d3d9/d3d9_nvr_ext.h
+@@ -163,6 +163,28 @@ namespace dxvk {
+   };
+ 
+   /** 1.7-dlss: an exportable timeline semaphore (ID3D9NvrExtShare). */
++  /** 1.10-assetbank2: imported Win32 external memory slab shared across multiple VkImages. */
++  class D3D9NvrExtSharedMemory final : public ComObject<ID3D9NvrExtSharedMemory> {
++
++  public:
++
++    explicit D3D9NvrExtSharedMemory(Rc<DxvkExternalMemory>&& memory)
++    : m_memory(std::move(memory)) { }
++
++    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppvObject);
++
++    UINT64 STDMETHODCALLTYPE GetSize() {
++      return m_memory != nullptr ? uint64_t(m_memory->size()) : 0ull;
++    }
++
++    const Rc<DxvkExternalMemory>& GetMemory() const { return m_memory; }
++
++  private:
++
++    Rc<DxvkExternalMemory> m_memory;
++
++  };
++
+   class D3D9NvrExtSharedFence final : public ComObject<ID3D9NvrExtSharedFence> {
+ 
+   public:
+@@ -192,7 +214,7 @@ namespace dxvk {
+    *
+    * Like D3D9VkInteropDevice: its reference count is the device's.
+    */
+-  class D3D9NvrExt final : public ID3D9NvrExt, public ID3D9NvrExtGeometry, public ID3D9NvrExtReadback, public ID3D9NvrExtGeometryScene, public ID3D9NvrExtShare, public ID3D9NvrExtAsset {
++  class D3D9NvrExt final : public ID3D9NvrExt, public ID3D9NvrExtGeometry, public ID3D9NvrExtReadback, public ID3D9NvrExtGeometryScene, public ID3D9NvrExtShare, public ID3D9NvrExtAsset, public ID3D9NvrExtAsset2 {
+ 
+   public:
+ 
+@@ -391,6 +413,26 @@ namespace dxvk {
+             IDirect3DBaseTexture9*          pTexture,
+             ID3D9NvrExtSharedImage*         pOverrideImage);
+ 
++    // 1.10-assetbank2: ID3D9NvrExtAsset2
++    HRESULT STDMETHODCALLTYPE ImportSharedMemory(
++      const NVR_EXT_IMPORT_MEMORY_DESC*     pDesc,
++            ID3D9NvrExtSharedMemory**       ppMemory);
++
++    HRESULT STDMETHODCALLTYPE CreateImageOnSharedMemory(
++      const NVR_EXT_SLAB_IMAGE_DESC*        pDesc,
++            ID3D9NvrExtSharedMemory*        pMemory,
++            ID3D9NvrExtSharedImage**        ppImage);
++
++    HRESULT STDMETHODCALLTYPE UploadBufferBulk(
++            ID3D9NvrExtBuffer*              pBuffer,
++            UINT                            Offset,
++            UINT                            Size,
++      const void*                           pData);
++
++    HRESULT STDMETHODCALLTYPE GetVramBudget(
++            UINT64*                         pBudgetBytes,
++            UINT64*                         pUsageBytes);
++
+     friend class D3D9NvrBindless;
+ 
+     template<typename Fn>
+diff --git a/src/d3d9/d3d9_nvr_ext_api.h b/src/d3d9/d3d9_nvr_ext_api.h
+index 9fca3a9..16f776d 100644
+--- a/src/d3d9/d3d9_nvr_ext_api.h
++++ b/src/d3d9/d3d9_nvr_ext_api.h
+@@ -1396,3 +1396,61 @@ ID3D9NvrExtAsset : public IUnknown {
+ #ifndef _MSC_VER
+ __CRT_UUID_DECL(ID3D9NvrExtAsset, 0x6e2b0f3a,0x9c14,0x4d57,0x8a,0x41,0xb2,0xf0,0xc7,0xa9,0xd3,0x3a);
+ #endif
++
++/**
++ * UNOFFICIAL 2026-12-07 (1.10-assetbank2): shared memory slabs for zero-handle-per-texture
++ * image sub-allocation, bulk buffer staging upload, and live VRAM budget reporting.
++ * Query ID3D9NvrExtAsset2 from ID3D9NvrExt or IDirect3DDevice9 with QueryInterface.
++ */
++struct NVR_EXT_IMPORT_MEMORY_DESC {
++  UINT64      AllocationSize;
++  UINT        MemoryTypeIndex;
++  HANDLE      Handle;          // OPAQUE_WIN32 NT handle; caller retains ownership and must CloseHandle after return
++  const char* pDebugName;
++};
++
++struct NVR_EXT_SLAB_IMAGE_DESC {
++  UINT        VkFormat;
++  UINT        Width;
++  UINT        Height;
++  UINT        MipLevels;
++  UINT        Usage;
++  UINT        Flags;
++  UINT        Layout;          // initial/expected VkImageLayout (e.g. VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)
++  BOOL        AllowSrgbView;
++  UINT64      MemoryOffset;
++  UINT64      AllocationSize;
++  const char* pDebugName;
++};
++
++MIDL_INTERFACE("6e2b0f3a-9c14-4d57-8a41-b2f0c7a9d33c")
++ID3D9NvrExtSharedMemory : public IUnknown {
++  virtual UINT64 STDMETHODCALLTYPE GetSize() = 0;
++};
++
++MIDL_INTERFACE("6e2b0f3a-9c14-4d57-8a41-b2f0c7a9d33b")
++ID3D9NvrExtAsset2 : public IUnknown {
++  virtual HRESULT STDMETHODCALLTYPE ImportSharedMemory(
++    const NVR_EXT_IMPORT_MEMORY_DESC* pDesc,
++          ID3D9NvrExtSharedMemory**   ppMemory) = 0;
++
++  virtual HRESULT STDMETHODCALLTYPE CreateImageOnSharedMemory(
++    const NVR_EXT_SLAB_IMAGE_DESC*    pDesc,
++          ID3D9NvrExtSharedMemory*    pMemory,
++          ID3D9NvrExtSharedImage**    ppImage) = 0;
++
++  virtual HRESULT STDMETHODCALLTYPE UploadBufferBulk(
++          ID3D9NvrExtBuffer*          pBuffer,
++          UINT                        Offset,
++          UINT                        Size,
++    const void*                       pData) = 0;
++
++  virtual HRESULT STDMETHODCALLTYPE GetVramBudget(
++          UINT64*                     pBudgetBytes,
++          UINT64*                     pUsageBytes) = 0;
++};
++
++#ifndef _MSC_VER
++__CRT_UUID_DECL(ID3D9NvrExtSharedMemory, 0x6e2b0f3a,0x9c14,0x4d57,0x8a,0x41,0xb2,0xf0,0xc7,0xa9,0xd3,0x3c);
++__CRT_UUID_DECL(ID3D9NvrExtAsset2,       0x6e2b0f3a,0x9c14,0x4d57,0x8a,0x41,0xb2,0xf0,0xc7,0xa9,0xd3,0x3b);
++#endif
+diff --git a/src/d3d9/d3d9_nvr_hdr.cpp b/src/d3d9/d3d9_nvr_hdr.cpp
+index 5ad615e..d99030e 100755
+--- a/src/d3d9/d3d9_nvr_hdr.cpp
++++ b/src/d3d9/d3d9_nvr_hdr.cpp
+@@ -165,7 +165,7 @@ namespace dxvk {
+ 
+     const Rc<Presenter>& presenter = swapchain->m_wctx->presenter;
+     D3D9NvrHdrState& state = swapchain->m_nvrHdr;
+-    const bool changed = state.mode != pOutput->Mode || state.paperWhiteNits != paperWhite || state.peakNits != peak;
++    const bool changed = state.mode != pOutput->Mode || state.paperWhiteNits != paperWhite || state.peakNits != peak || state.maxFallNits != maxFall;
+     const bool same = !changed && state.hudThreshold == std::clamp(float(pOutput->HudThreshold), 0.0f, 1.0f) && state.flags == pOutput->Flags;
+ 
+     // Asked again with the same settings while the swap chain the driver gave is SDR (NVR does this a few times, and on alt-tab)
+@@ -218,6 +218,7 @@ namespace dxvk {
+     state.mode           = pOutput->Mode;
+     state.paperWhiteNits = paperWhite;
+     state.peakNits       = peak;
++    state.maxFallNits    = maxFall;
+     state.hudThreshold   = std::clamp(float(pOutput->HudThreshold), 0.0f, 1.0f);
+     state.flags          = pOutput->Flags;
+ 
+@@ -297,7 +298,12 @@ namespace dxvk {
+     info.layout      = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+     info.colorSpace  = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
+     info.debugName   = name;
+-    return device->createImage(info, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
++    try {
++      return device->createImage(info, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
++    } catch (const DxvkError& e) {
++      Logger::err(str::format("NVR ext: HDR copy createImage failed: ", e.message()));
++      return nullptr;
++    }
+   }
+ 
+ 
+@@ -343,6 +349,9 @@ namespace dxvk {
+     if (state.gain == nullptr || state.gain->info().format != gain->info().format || state.gain->info().extent != sceneExtent)
+       state.gain = NvrHdrCopyImage(device, gain->info().format, sceneExtent, "NVR HDR gain");
+ 
++    if (unlikely(state.ref == nullptr || state.gain == nullptr))
++      return E_OUTOFMEMORY;
++
+     VkImageSubresourceLayers dstLayers = { };
+     dstLayers.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+     dstLayers.layerCount = 1u;
+diff --git a/src/d3d9/d3d9_nvr_hdr.h b/src/d3d9/d3d9_nvr_hdr.h
+index a8165c7..fd6503c 100755
+--- a/src/d3d9/d3d9_nvr_hdr.h
++++ b/src/d3d9/d3d9_nvr_hdr.h
+@@ -26,6 +26,7 @@ namespace dxvk {
+     uint32_t          mode            = NVR_EXT_HDR_OFF;
+     float             paperWhiteNits  = 200.0f;
+     float             peakNits        = 1000.0f;
++    float             maxFallNits     = 0.0f;
+     float             hudThreshold    = 1.5f / 255.0f;
+     uint32_t          flags           = 0u;
+ 
+diff --git a/src/dxvk/dxvk_device.cpp b/src/dxvk/dxvk_device.cpp
+index 7004f5a..bdeaf20 100644
+--- a/src/dxvk/dxvk_device.cpp
++++ b/src/dxvk/dxvk_device.cpp
+@@ -574,6 +574,23 @@ namespace dxvk {
+   }
+ 
+ 
++  Rc<DxvkExternalMemory> DxvkDevice::importExternalMemory(
++    const DxvkExternalMemoryImportInfo& importInfo) {
++    return m_objects.memoryManager().importExternalMemory(importInfo);
++  }
++
++
++  Rc<DxvkImage> DxvkDevice::createImageOnExternalMemory(
++    const DxvkImageCreateInfo&        createInfo,
++    const Rc<DxvkExternalMemory>&     extMem,
++          VkDeviceSize                memoryOffset,
++          VkDeviceSize                allocSize,
++          VkMemoryPropertyFlags       memoryType) {
++    return new DxvkImage(this, createInfo, extMem, memoryOffset, allocSize,
++      m_objects.memoryManager(), memoryType);
++  }
++
++
+   DxvkMemoryStats DxvkDevice::getMemoryStats(uint32_t heap) {
+     return m_objects.memoryManager().getMemoryStats(heap);
+   }
+diff --git a/src/dxvk/dxvk_device.h b/src/dxvk/dxvk_device.h
+index 1042cc0..aee931a 100644
+--- a/src/dxvk/dxvk_device.h
++++ b/src/dxvk/dxvk_device.h
+@@ -539,6 +539,16 @@ namespace dxvk {
+       const DxvkExternalMemoryImportInfo& importInfo,
+             VkMemoryPropertyFlags       memoryType);
+ 
++    Rc<DxvkExternalMemory> importExternalMemory(
++      const DxvkExternalMemoryImportInfo& importInfo);
++
++    Rc<DxvkImage> createImageOnExternalMemory(
++      const DxvkImageCreateInfo&        createInfo,
++      const Rc<DxvkExternalMemory>&     extMem,
++            VkDeviceSize                memoryOffset,
++            VkDeviceSize                allocSize,
++            VkMemoryPropertyFlags       memoryType);
++
+     /**
+      * \brief Retrieves stat counters
+      * 
+diff --git a/src/dxvk/dxvk_image.cpp b/src/dxvk/dxvk_image.cpp
+index 482b0e1..4892676 100644
+--- a/src/dxvk/dxvk_image.cpp
++++ b/src/dxvk/dxvk_image.cpp
+@@ -237,6 +237,59 @@ namespace dxvk {
+   }
+ 
+ 
++  DxvkImage::DxvkImage(
++          DxvkDevice*                 device,
++    const DxvkImageCreateInfo&        createInfo,
++    const Rc<DxvkExternalMemory>&     extMem,
++          VkDeviceSize                memoryOffset,
++          VkDeviceSize                allocSize,
++          DxvkMemoryAllocator&        allocator,
++          VkMemoryPropertyFlags       memFlags)
++  : DxvkPagedResource(allocator),
++    m_vkd           (device->vkd()),
++    m_properties    (memFlags),
++    m_shaderStages  (util::shaderStages(createInfo.stages)),
++    m_info          (createInfo),
++    m_shared        (true),
++    m_stableAddress (true),
++    m_globalLayout  (createInfo.layout),
++    m_externalMemory(extMem) {
++    m_allocator->registerResource(this);
++
++    copyFormatList(createInfo.viewFormatCount, createInfo.viewFormats);
++
++    if (device->debugFlags().test(DxvkDebugFlag::Capture)) {
++      m_debugName = createDebugName(createInfo.debugName);
++      m_info.debugName = m_debugName.c_str();
++    } else {
++      m_info.debugName = nullptr;
++    }
++
++    DxvkAllocationInfo allocationInfo = { };
++    allocationInfo.resourceCookie = cookie();
++    allocationInfo.properties = memFlags;
++
++    VkImageCreateInfo vkCreateInfo = getImageCreateInfo(DxvkImageUsageInfo());
++    VkImageFormatListCreateInfo formatList = { VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO };
++    if ((m_info.flags & VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT) && !m_viewFormats.empty()) {
++      formatList.viewFormatCount = m_viewFormats.size();
++      formatList.pViewFormats    = m_viewFormats.data();
++      formatList.pNext           = std::exchange(vkCreateInfo.pNext, &formatList);
++    }
++
++    VkExternalMemoryImageCreateInfo externalInfo = { VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO };
++    externalInfo.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_BIT;
++    externalInfo.pNext       = std::exchange(vkCreateInfo.pNext, &externalInfo);
++
++    Rc<DxvkResourceAllocation> storage = m_allocator->createImageOnExternalMemory(
++      vkCreateInfo, allocationInfo, extMem, memoryOffset, allocSize);
++    if (storage == nullptr)
++      throw DxvkError("Failed to create image on external Win32 memory slab");
++
++    assignStorage(std::move(storage));
++  }
++
++
+   DxvkImage::~DxvkImage() {
+     m_allocator->unregisterResource(this);
+   }
+diff --git a/src/dxvk/dxvk_image.h b/src/dxvk/dxvk_image.h
+index 39b62a2..8d3aa69 100644
+--- a/src/dxvk/dxvk_image.h
++++ b/src/dxvk/dxvk_image.h
+@@ -451,6 +451,15 @@ namespace dxvk {
+       const DxvkExternalMemoryImportInfo& importInfo,
+             DxvkMemoryAllocator&        allocator,
+             VkMemoryPropertyFlags       memFlags);
++
++    DxvkImage(
++            DxvkDevice*                 device,
++      const DxvkImageCreateInfo&        createInfo,
++      const Rc<DxvkExternalMemory>&     extMem,
++            VkDeviceSize                memoryOffset,
++            VkDeviceSize                allocSize,
++            DxvkMemoryAllocator&        allocator,
++            VkMemoryPropertyFlags       memFlags);
+     
+     /**
+      * \brief Destroys image
+@@ -868,6 +877,7 @@ namespace dxvk {
+ 
+     DxvkResourceImageInfo       m_imageInfo   = { };
+ 
++    Rc<DxvkExternalMemory>      m_externalMemory = nullptr;
+     Rc<DxvkResourceAllocation>  m_storage     = nullptr;
+ 
+     small_vector<VkFormat, 4>   m_viewFormats;
+diff --git a/src/dxvk/dxvk_memory.cpp b/src/dxvk/dxvk_memory.cpp
+index e88bb7d..3767b04 100644
+--- a/src/dxvk/dxvk_memory.cpp
++++ b/src/dxvk/dxvk_memory.cpp
+@@ -315,6 +315,8 @@ namespace dxvk {
+       if (unlikely(m_sparsePageTable))
+         delete m_sparsePageTable;
+     }
++
++    m_externalMemory = nullptr;
+   }
+ 
+ 
+@@ -1476,6 +1478,81 @@ namespace dxvk {
+   }
+ 
+ 
++  Rc<DxvkExternalMemory> DxvkMemoryAllocator::importExternalMemory(
++    const DxvkExternalMemoryImportInfo& importInfo) {
++    auto vk = m_device->vkd();
++
++    VkImportMemoryWin32HandleInfoKHR win32Import = { VK_STRUCTURE_TYPE_IMPORT_MEMORY_WIN32_HANDLE_INFO_KHR };
++    win32Import.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_BIT;
++    win32Import.handle     = importInfo.handle;
++
++    VkMemoryAllocateInfo memInfo = { VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO };
++    memInfo.allocationSize  = importInfo.allocationSize;
++    memInfo.memoryTypeIndex = importInfo.memoryTypeIndex;
++    memInfo.pNext           = &win32Import;
++
++    VkDeviceMemory memory = VK_NULL_HANDLE;
++    VkResult vr = vk->vkAllocateMemory(vk->device(), &memInfo, nullptr, &memory);
++    if (vr != VK_SUCCESS) {
++      Logger::err(str::format("NVR assetbank2: vkAllocateMemory (slab, type=", importInfo.memoryTypeIndex,
++        ", size=", importInfo.allocationSize, ") failed: ", vr));
++      return nullptr;
++    }
++
++    return new DxvkExternalMemory(vk, memory, importInfo.allocationSize, importInfo.memoryTypeIndex);
++  }
++
++
++  Rc<DxvkResourceAllocation> DxvkMemoryAllocator::createImageOnExternalMemory(
++    const VkImageCreateInfo&          createInfo,
++    const DxvkAllocationInfo&         allocationInfo,
++    const Rc<DxvkExternalMemory>&     extMem,
++          VkDeviceSize                memoryOffset,
++          VkDeviceSize                allocSize) {
++    auto vk = m_device->vkd();
++
++    VkImage image = VK_NULL_HANDLE;
++    VkResult vr = vk->vkCreateImage(vk->device(), &createInfo, nullptr, &image);
++    if (vr != VK_SUCCESS) {
++      Logger::err(str::format("NVR assetbank2: vkCreateImage (slab) failed: ", vr));
++      return nullptr;
++    }
++
++    VkMemoryRequirements memReq = { };
++    vk->vkGetImageMemoryRequirements(vk->device(), image, &memReq);
++    if ((memReq.memoryTypeBits & (1u << extMem->memType())) == 0u ||
++        (memReq.alignment > 1u && (memoryOffset % memReq.alignment) != 0u) ||
++        memoryOffset > extMem->size() || memReq.size > extMem->size() - memoryOffset) {
++      Logger::err(str::format("NVR assetbank2: slab mem req mismatch (bits=0x", std::hex, memReq.memoryTypeBits,
++        std::dec, ", type=", extMem->memType(), ", align=", memReq.alignment,
++        ", off=", memoryOffset, ", need=", memReq.size, ", slabSize=", extMem->size(), ")"));
++      vk->vkDestroyImage(vk->device(), image, nullptr);
++      return nullptr;
++    }
++
++    vr = vk->vkBindImageMemory(vk->device(), image, extMem->handle(), memoryOffset);
++    if (vr != VK_SUCCESS) {
++      Logger::err(str::format("NVR assetbank2: vkBindImageMemory (slab, off=", memoryOffset, ") failed: ", vr));
++      vk->vkDestroyImage(vk->device(), image, nullptr);
++      return nullptr;
++    }
++
++    Rc<DxvkResourceAllocation> allocation;
++    {
++      std::unique_lock lock(m_mutex);
++      allocation = m_allocationPool.create(this, nullptr);
++    }
++    allocation->m_flags.set(DxvkAllocationFlag::OwnsImage);
++    allocation->m_resourceCookie = allocationInfo.resourceCookie;
++    allocation->m_memory         = extMem->handle();
++    allocation->m_externalMemory = extMem;
++    allocation->m_address        = DedicatedChunkAddress;
++    allocation->m_size           = allocSize;
++    allocation->m_image          = image;
++    return allocation;
++  }
++
++
+   DxvkDeviceMemory DxvkMemoryAllocator::allocateDeviceMemory(
+           DxvkMemoryType&       type,
+           VkDeviceSize          size,
+diff --git a/src/dxvk/dxvk_memory.h b/src/dxvk/dxvk_memory.h
+index cf50375..e96642e 100644
+--- a/src/dxvk/dxvk_memory.h
++++ b/src/dxvk/dxvk_memory.h
+@@ -71,6 +71,37 @@ namespace dxvk {
+     uint64_t              cookie  = 0u;
+   };
+ 
++  /**
++   * \brief Ref-counted imported external VkDeviceMemory slab (NVR 1.10-assetbank2)
++   */
++  class DxvkExternalMemory : public RcObject {
++  public:
++    DxvkExternalMemory(
++      Rc<vk::DeviceFn>  vkd,
++      VkDeviceMemory    memory,
++      VkDeviceSize      size,
++      uint32_t          memTypeIndex)
++    : m_vkd(std::move(vkd)),
++      m_memory(memory),
++      m_size(size),
++      m_memTypeIndex(memTypeIndex) { }
++
++    ~DxvkExternalMemory() {
++      if (m_vkd != nullptr && m_memory != VK_NULL_HANDLE)
++        m_vkd->vkFreeMemory(m_vkd->device(), m_memory, nullptr);
++    }
++
++    VkDeviceMemory handle() const { return m_memory; }
++    VkDeviceSize   size()   const { return m_size; }
++    uint32_t       memType() const { return m_memTypeIndex; }
++
++  private:
++    Rc<vk::DeviceFn> m_vkd;
++    VkDeviceMemory   m_memory       = VK_NULL_HANDLE;
++    VkDeviceSize     m_size         = 0u;
++    uint32_t         m_memTypeIndex = 0u;
++  };
++
+ 
+   /**
+    * \brief Memory chunk
+@@ -705,6 +736,8 @@ namespace dxvk {
+     DxvkResourceAllocation*     m_prevInChunk = nullptr;
+     DxvkResourceAllocation*     m_nextInChunk = nullptr;
+ 
++    Rc<DxvkExternalMemory>      m_externalMemory;
++
+     void initKmtHandles(VkExternalMemoryHandleTypeFlagBits handleType);
+ 
+     void destroyBufferViews();
+@@ -1306,6 +1339,16 @@ namespace dxvk {
+       const DxvkAllocationInfo&         allocationInfo,
+       const DxvkExternalMemoryImportInfo& importInfo);
+ 
++    Rc<DxvkExternalMemory> importExternalMemory(
++      const DxvkExternalMemoryImportInfo& importInfo);
++
++    Rc<DxvkResourceAllocation> createImageOnExternalMemory(
++      const VkImageCreateInfo&          createInfo,
++      const DxvkAllocationInfo&         allocationInfo,
++      const Rc<DxvkExternalMemory>&     extMem,
++            VkDeviceSize                memoryOffset,
++            VkDeviceSize                allocSize);
++
+     /**
+      * \brief Queries memory stats
+      * 
+-- 
+2.43.0
+

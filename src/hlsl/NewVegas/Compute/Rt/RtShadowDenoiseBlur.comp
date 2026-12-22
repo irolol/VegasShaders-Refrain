@@ -1,0 +1,113 @@
+#version 460
+// UNOFFICIAL 2026-11-07 RT shadow denoiser, stages 2 and 3: the penumbra-sized blur (RtShadowDenoise.glsl has the design).
+// 16 taps on a rotated disc whose radius is the penumbra's width in pixels (the accumulated half-width over the pixel's world size),
+// so a shadow is blurred only as much as it is really soft: none where the caster touches the receiver, wide far from it. Taps on
+// another surface (plane distance) or facing another way (normal) count less. A pixel that saw no blocker yet looks for one nearby
+// (the lit side of a penumbra). While the history is short a minimum radius adds a little more blur.
+// The post-blur (-DPOST) runs again over the first one's output at half the radius with another rotation.
+// Compile: glslangValidator -V --target-env vulkan1.2 -o RtShadowDenoiseBlur.spv RtShadowDenoiseBlur.comp
+//          glslangValidator -V --target-env vulkan1.2 -DPOST -o RtShadowDenoisePostBlur.spv RtShadowDenoiseBlur.comp
+#extension GL_GOOGLE_include_directive : require
+#include "RtShadowDenoise.glsl"
+
+layout(set = 0, binding = 2, r32f) uniform readonly image2D depthImage;
+layout(set = 0, binding = 3, rgba16f) uniform readonly image2D normalImage;
+layout(set = 0, binding = 14, rgba16f) uniform readonly image2D inImage;     // x visibility, y second moment, z penumbra half-width, w history
+layout(set = 0, binding = 15, rgba16f) uniform writeonly image2D outImage;
+
+Surface tapSurface(ivec2 q) {
+	ivec2 qs = sourceOf(q);
+	return surfaceAt(q, qs, imageLoad(depthImage, qs).r, imageLoad(normalImage, qs).xyz);
+}
+
+void main() {
+	ivec2 g = ivec2(gl_GlobalInvocationID.xy);
+	int layer = g.y / TILE_H;
+	ivec2 pixel = ivec2(g.x, g.y - layer * TILE_H);
+	if (g.x >= TILE_W || layer >= layers()) return;
+	ivec2 offset = ivec2(0, layer * TILE_H);
+	vec4 c = imageLoad(inImage, g);
+	Surface s = tapSurface(pixel);
+	if (!s.valid) { imageStore(outImage, g, c); return; }
+
+#ifdef POST
+	float rotation = 6.2831853 * hash12(vec2(pixel) + vec2(17.0, 59.0) + fract(p.params2.z * 0.61803399) * 97.0);
+#else
+	float rotation = 6.2831853 * hash12(vec2(pixel) + fract(p.params2.z * 0.61803399) * 97.0);
+#endif
+	float maxRadius = max(p.params.y, 1.0);
+	float plane = max(p.params.z, 1.0e-4) * s.viewZ;
+	float width = c.z;
+#ifndef POST
+	// No blocker seen here yet (the lit side of a penumbra): a penumbra around that reaches this pixel (8 taps up to half the widest
+	// radius, on the same surface; a tap counts only when this pixel lies within ITS penumbra radius, so the lit floor next to a
+	// pole's foot does not borrow the wide penumbra further along the shadow)
+	if (!(width > 0.0)) {
+		for (int i = 0; i < 8; i++) {
+			vec2 o = discTap(2 * i + 1, rotation) * maxRadius * 0.5;
+			ivec2 q = pixel + ivec2(round(o));
+			if (any(lessThan(q, ivec2(0))) || any(greaterThanEqual(q, ivec2(TILE_W, TILE_H)))) continue;
+			// UNOFFICIAL 2026-11-19: blocker search never uses t.normal; skip the RGBA16F normalImage load
+			ivec2 qs = sourceOf(q);
+			float z = imageLoad(depthImage, qs).r;
+			float vz = z * p.forward.w;
+			if (!(z > 0.0 && z < 0.9999 && vz >= 1.0)) continue;
+			vec2 quv = (vec2(q) + 0.5) * p.size.zw + p.jitter.xy;
+			vec3 qpos = (p.forward.xyz + p.right.xyz * (2.0 * quv.x - 1.0) - p.up.xyz * (2.0 * quv.y - 1.0)) * vz;
+			if (abs(dot(s.normal, qpos - s.position)) > 4.0 * plane) continue;
+			float tw = imageLoad(inImage, q + offset).z;
+			// (+ the short-history allowance: a new surface's lit samples next to blocked ones are still noise, not light)
+			if (tw > 0.0 && length(vec2(q - pixel)) <= tw / pixelWorld(vz) + 1.0 + p.light.y * newness(c.w, historyCap(tw, vz))) width = max(width, tw);
+		}
+	}
+#endif
+	float radius = width > 0.0 ? min(width / pixelWorld(s.viewZ), maxRadius) : 0.0;
+	// the longer the history, the less spatial help it needs: x sqrt(BlurFrames / history), at least BlurMinScale (the penumbra's shape
+	// is kept instead of being smeared by a full-width blur once the frames have averaged the noise)
+	if (p.antiLag.z > 0.0) radius *= clamp(sqrt(p.antiLag.z / max(c.w, 1.0)), p.antiLag.w, 1.0);
+#ifdef POST
+	radius *= 0.5;
+#endif
+	// a little more while the history is short (a new surface's first frames are raw one-ray noise)
+	bool mixed = c.x > 0.001 && c.x < 0.999;
+	if (width > 0.0 || mixed) radius = max(radius, p.light.x + p.light.y * newness(c.w, historyCap(width, s.viewZ)));
+	if (radius < 0.5) { imageStore(outImage, g, vec4(c.x, c.y, width, c.w)); return; }
+
+	// UNOFFICIAL 2026-11-19: compile-time constant exp(-2 * (i + 0.5) / 16) weights for the 16 Vogel disc taps (exact same math)
+	const float kDiscKernel[16] = float[16](
+		0.93941306, 0.82902912, 0.73161563, 0.64564853, 0.56978282, 0.50283158, 0.44374731, 0.39160563,
+		0.34559075, 0.30498277, 0.26914635, 0.23752082, 0.20961139, 0.18498140, 0.16324551, 0.14406366);
+	float sum = c.x, weights = 1.0;
+	float normalPower = max(p.light.z, 0.0);
+	const float invPlane = 1.0 / plane;
+	const bool isPow8 = abs(normalPower - 8.0) < 1.0e-4;
+	const vec3 rDir = normalize(p.right.xyz);
+	const vec3 uDir = normalize(p.up.xyz);
+	const vec3 fDir = normalize(p.forward.xyz);
+	for (int i = 0; i < 16; i++) {
+		vec2 dt = discTap(i, rotation);
+		vec2 o = dt * radius;
+		ivec2 q = pixel + ivec2(round(o));
+		if (q == pixel || any(lessThan(q, ivec2(0))) || any(greaterThanEqual(q, ivec2(TILE_W, TILE_H)))) continue;
+		// UNOFFICIAL 2026-12-17: test depth & plane distance before loading 4K RGBA16F normalImage; fast-path normalPower == 8
+		ivec2 qs = sourceOf(q);
+		float z = imageLoad(depthImage, qs).r;
+		float vz = z * p.forward.w;
+		if (!(z > 0.0 && z < 0.9999 && vz >= 1.0)) continue;
+		vec2 quv = (vec2(q) + 0.5) * p.size.zw + p.jitter.xy;
+		vec3 qpos = (p.forward.xyz + p.right.xyz * (2.0 * quv.x - 1.0) - p.up.xyz * (2.0 * quv.y - 1.0)) * vz;
+		float geometry = clamp(1.0 - abs(dot(s.normal, qpos - s.position)) * invPlane, 0.0, 1.0);
+		if (!(geometry > 1.0e-4)) continue;
+		vec3 tn = imageLoad(normalImage, qs).xyz * 2.0 - 1.0;
+		vec3 tnorm = normalize(rDir * tn.x + uDir * tn.y + fDir * tn.z);
+		float nd = max(dot(s.normal, tnorm), 0.0);
+		float facing;
+		if (isPow8) { float nd2 = nd * nd; float nd4 = nd2 * nd2; facing = nd4 * nd4; }
+		else facing = pow(nd, normalPower);
+		float w = geometry * facing * kDiscKernel[i];
+		if (!(w > 1.0e-4)) continue;
+		sum += w * imageLoad(inImage, q + offset).x;
+		weights += w;
+	}
+	imageStore(outImage, g, vec4(sum / weights, c.y, width, c.w));
+}

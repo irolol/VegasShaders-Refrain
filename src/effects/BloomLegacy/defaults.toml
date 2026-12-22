@@ -1,0 +1,21 @@
+[_Shaders.BloomLegacy.Exteriors]
+BloomIntensity = 1.4                    # [0.0-5.0] Linear strength of the bloom glow.
+BloomSaturation = 1.2                   # [0.0-3.0] Color saturation of the bloom glow.
+Luminance = 0.06
+MiddleGray = 0.18
+OriginalIntensity = 1.0                 # [0.0-2.0] Brightness multiplier for the unbloomed base image.
+OriginalSaturation = 1.0                # [0.0-2.0] Color saturation multiplier for the base image.
+WhiteCutOff = 0.8
+
+[_Shaders.BloomLegacy.Interiors]
+BloomIntensity = 1.4
+BloomSaturation = 1.2
+Luminance = 0.06
+MiddleGray = 0.18
+OriginalIntensity = 1.0
+OriginalSaturation = 1.0
+WhiteCutOff = 0.8
+
+[_Shaders.BloomLegacy.Status]
+Enabled = false                         # Increases the blurriness and light bleed caused by bright lights.
+

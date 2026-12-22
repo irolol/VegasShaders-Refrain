@@ -1,0 +1,9 @@
+[_Shaders.ContactHardening.Main]
+AtNight = false                      # UNOFFICIAL: keep contact hardening at night too. Off (default): plain shadow edges while the sun is down, where the moon's faded shadows show no difference (measured at a night test spot: no changed pixels, about 1 ms faster at 1440p).
+SunSize = 1.0                        # [0.1-5.0] UNOFFICIAL, optional: how soft far shadow edges get, as a multiple of the real sun's size (1 = realistic). Higher values can show aliasing.
+MaxSoftness = 4.0                    # [1.0-32.0] Cap on the blur, in shadow map texels. Higher allows softer edges under tall objects but costs more and can show aliasing.
+Smooth = true                        # UNOFFICIAL (2026-10-15), PCF shadows (Mode 3): smoother contact-hardening edges. Narrow and wide penumbrae blend instead of switching along a line, and the soft-edge samples are turned a little differently at each spot on the ground, so wide penumbrae show a fine even grain instead of stair-steps and bands. Costs a little in penumbrae only.
+
+[_Shaders.ContactHardening.Status]
+Enabled = false                      # UNOFFICIAL, optional: sun shadows sharp where an object meets the ground and softer the further they fall from it. Needs a game RESTART the first time it is turned on (compiled into the shaders only then, so off costs nothing); after that the switch works live. Needs ForwardShadows. Adds to the ground shader's length on native Direct3D 9: about 495 of the driver's 4096 instruction slots.
+

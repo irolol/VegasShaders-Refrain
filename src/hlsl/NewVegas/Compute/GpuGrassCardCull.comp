@@ -1,0 +1,115 @@
+// GPU frustum + Hi-Z occlusion culling for vanilla grass cards & shadow cascades (1.9-gpuworld).
+// Build: glslangValidator -V --target-env vulkan1.2 -o GpuGrassCardCull.spv GpuGrassCardCull.comp
+#version 450
+#extension GL_GOOGLE_include_directive : enable
+#include "GpuGrassCardCommon.glsl"
+
+layout(local_size_x = 64) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer FrameBuf    { GpuGrassFrame f; };
+layout(set = 0, binding = 1, std430) readonly buffer BatchBuf    { GpuGrassBatch batches[]; };
+layout(set = 0, binding = 2, std430) readonly buffer TuftBuf     { vec4 tufts[]; };
+layout(set = 0, binding = 3, std430) readonly buffer PrevHizBuf  { vec2 prevHiz[]; };
+layout(set = 0, binding = 4, std430) writeonly buffer VisBuf     { GpuGrassVisibleTuft vis[]; };
+layout(set = 0, binding = 5, std430) buffer IndirectBuf          { DrawIndexedIndirectCmd cmds[]; };
+layout(set = 0, binding = 6, std430) buffer CountBuf             { uint counts[]; };
+
+layout(push_constant) uniform GrassCullPush {
+    vec4  shadowVpRows[4];
+    vec4  shadowParams; // x = maxReachSq (0 = no cap), y = reachStart, z = invReachFadeRange
+    uvec4 meta;         // x = mode (0=main, 1=shadow), y = maxVisibleTotal, z = recordStats (1=yes, 0=no)
+} pc;
+
+void main() {
+    const uint batchIdx = gl_WorkGroupID.x;
+    const uint localIdx = gl_WorkGroupID.y * 64u + gl_LocalInvocationID.x;
+    if (batchIdx >= f.limits.y) return;
+
+    const GpuGrassBatch batch = batches[batchIdx];
+    if (localIdx >= batch.texAndTufts.w) return;
+
+    const uint globalTuftIdx = batch.texAndTufts.z + localIdx;
+    const vec4 inst = tufts[globalTuftIdx];
+    const vec3 relPos = inst.xyz - f.camPos.xyz;
+
+    // Distance fade + LOD size fade (exact match to GRASS23x000..003.vso.hlsl under REVERSED_DEPTH)
+    const vec4 instClip = vec4(
+        dot(f.vpRows[0].xyz, relPos) + f.vpRows[0].w,
+        dot(f.vpRows[1].xyz, relPos) + f.vpRows[1].w,
+        dot(f.vpRows[2].xyz, relPos) + f.vpRows[2].w,
+        dot(f.vpRows[3].xyz, relPos) + f.vpRows[3].w);
+
+    const float instDist = length(relPos);
+    const float distFade = 1.0 - clamp((instDist - f.alphaParam.z) / f.alphaParam.w, 0.0, 1.0);
+    const float sclZ = (0.01 * inst.w) * batch.scaleMask.z + 1.0;
+    const float lodFade = GrassLODFade(instClip, sclZ, batch.lodBatch);
+    const float fade = distFade * lodFade;
+    if (fade <= 0.002) {
+        if (pc.meta.x == 0u && pc.meta.z != 0u) {
+            atomicAdd(counts[3], 1u);
+            if (distFade <= 0.002) atomicAdd(counts[6], 1u);
+            if (lodFade <= 0.002) atomicAdd(counts[7], 1u);
+        }
+        return;
+    }
+
+    const uint cap = pc.meta.y;
+
+    if (pc.meta.x == 0u) {
+        // Frustum sphere cull (conservative with wind + bend headroom)
+        const float maxScale = max(max(abs(batch.scaleMask.x), abs(batch.scaleMask.y)), abs(batch.scaleMask.z));
+        const float maxS = 1.0 + 0.01 * abs(inst.w) * maxScale;
+        const float r = max(batch.scaleMask.w * maxS + 20.0, 28.0);
+        const vec3 center = relPos + vec3(0.0, 0.0, r * 0.35);
+
+        for (int p = 0; p < 6; p++) {
+            const vec4 pl = f.frustumPlanes[p];
+            if (dot(pl.xyz, center) + pl.w < -r) {
+                if (pc.meta.z != 0u) atomicAdd(counts[4], 1u);
+                return;
+            }
+        }
+
+        // Single-pass previous-frame Hi-Z culling is disabled on grass tufts: there is no Pass 2
+        // recovery, and grass is drawn into GBuffer before Occlusion::AtDepth so foreground tufts
+        // falsely occlude mid-range tufts behind them. Frustum + distance + LOD handle culling cleanly.
+
+        const uint localSlot = atomicAdd(cmds[batchIdx].instanceCount, 1u);
+        const uint outIdx = cmds[batchIdx].firstInstance + localSlot;
+        if (localSlot < batch.texAndTufts.w && outIdx < cap) {
+            vis[outIdx].data = uvec4(batchIdx, globalTuftIdx, floatBitsToUint(fade), 0u);
+        }
+        if (pc.meta.z != 0u) {
+            const uint bucket = ((batch.geom.w & 4u) != 0u) ? 1u : 0u;
+            atomicAdd(counts[bucket], 1u);
+            atomicAdd(counts[2], 1u);
+        }
+    } else {
+        // Shadow cascade cull
+        float shadowFade = fade;
+        if (pc.shadowParams.x > 0.0) {
+            const float distSq = dot(relPos, relPos);
+            if (distSq > pc.shadowParams.x) return;
+            if (pc.shadowParams.z > 0.0) {
+                const float dist = sqrt(distSq);
+                const float reachFade = 1.0 - clamp((dist - pc.shadowParams.y) * pc.shadowParams.z, 0.0, 1.0);
+                shadowFade *= reachFade;
+                if (shadowFade <= 0.002) return;
+            }
+        }
+
+        const vec4 sclip = vec4(
+            dot(pc.shadowVpRows[0].xyz, relPos) + pc.shadowVpRows[0].w,
+            dot(pc.shadowVpRows[1].xyz, relPos) + pc.shadowVpRows[1].w,
+            dot(pc.shadowVpRows[2].xyz, relPos) + pc.shadowVpRows[2].w,
+            dot(pc.shadowVpRows[3].xyz, relPos) + pc.shadowVpRows[3].w);
+        const float sw = max(abs(sclip.w), 1.0e-4);
+        if (abs(sclip.x) > sw + 0.35 || abs(sclip.y) > sw + 0.35) return;
+
+        const uint localSlot = atomicAdd(cmds[batchIdx].instanceCount, 1u);
+        const uint outIdx = cmds[batchIdx].firstInstance + localSlot;
+        if (localSlot < batch.texAndTufts.w && outIdx < cap) {
+            vis[outIdx].data = uvec4(batchIdx, globalTuftIdx, floatBitsToUint(shadowFade), 0u);
+        }
+    }
+}

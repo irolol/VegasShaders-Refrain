@@ -1,0 +1,230 @@
+// UNOFFICIAL 2026-11-28 GunFX (core/GunFX.h): Deferred G-buffer PBR metallic barrel blackbody heat glow
+// + per-shot muzzle-flash illumination (world & first-person viewmodel).
+// Compile: glslangValidator -V --target-env vulkan1.1 -o GunSurface.spv GunSurface.comp
+#version 450
+#extension GL_GOOGLE_include_directive : enable
+#extension GL_EXT_samplerless_texture_functions : require
+#include "Common.glsl"
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 1, binding = 0) uniform texture2D t_normals;    // TESR_CapturedNormalsBuffer
+layout(set = 1, binding = 1) uniform texture2D t_depth;      // DeferredDepthLinear / DeferredDepth / ViewModelDepth
+layout(set = 1, binding = 2) uniform texture2D t_albedo;     // TESR_AlbedoBuffer
+layout(set = 1, binding = 3) uniform texture2D t_material;   // TESR_MaterialBuffer
+layout(set = 1, binding = 4) uniform texture2D t_weaponMask; // TESR_WeaponMask (1.0 on weapon, 0.0 elsewhere)
+layout(set = 1, binding = 5) uniform texture3D t_noise;      // NoiseVolume.dds
+layout(set = 1, binding = 6, rgba16f) uniform image2D i_scene;
+
+layout(push_constant) uniform Push {
+    uint pointSampler;
+    uint noiseSampler;
+    uint pad0;
+    uint pad1;
+} pc;
+
+layout(set = 2, binding = 0, std140) uniform SurfaceUBO {
+    ivec4 viewport;     // left, top, width, height
+    ivec4 flags;        // isFirstPerson, hasWeaponMask, hasGBuffer, debugView
+    vec4  cam[6];       // DeferredDepth::Frame[0..5]
+    vec4  eyeDepth;     // eye.xyz, depthMode (0=normals.b, 1=linear, 2=raw INTZ)
+    vec4  gamma;        // gamma, 1/gamma, isLinear, timeSec
+    vec4  barrelMuzzle; // muzzle.xyz, heat01 (0..1)
+    vec4  barrelAxis;   // rearAxis.xyz, hotLength (world units)
+    vec4  barrelShape;  // radius, forwardReach, glowStrength, metalGate (0/1)
+    vec4  flashPosInt;  // flashWorld.xyz, flashIntensity
+    vec4  flashColRad;  // r, g, b, flashRadius
+} cb;
+
+vec3 WSDecode(vec2 e) {
+    vec3 n = vec3(e, 1.0 - abs(e.x) - abs(e.y));
+    const float t = clamp(-n.z, 0.0, 1.0);
+    n.xy += vec2(n.x >= 0.0 ? -t : t, n.y >= 0.0 ? -t : t);
+    return normalize(n);
+}
+
+float DDViewZ(float device, float dd2w, float dd4w) {
+    float den = device - dd2w;
+    den = abs(den) < 1.0e-12 ? (dd4w < 0.0 ? -1.0e-12 : 1.0e-12) : den;
+    return dd4w / den;
+}
+
+vec3 DDRay(vec2 vpos) {
+    const vec2 local = (vpos - cb.cam[3].zw) * cb.cam[3].xy;
+    const vec2 ndc = vec2(local.x * 2.0 - 1.0, 1.0 - local.y * 2.0) - cb.cam[5].xy;
+    return cb.cam[2].xyz + cb.cam[0].xyz * (ndc.x * cb.cam[0].w) + cb.cam[1].xyz * (ndc.y * cb.cam[1].w);
+}
+
+// Physical steel incandescence curve: visible warm cherry (~800K) through bright orange (~1250K) to yellow-white hotspots (~1650K)
+vec3 BlackbodyGlow(float temp01) {
+    const float hot = saturate(temp01);
+    const vec3 cherry = vec3(0.75, 0.018, 0.002);
+    const vec3 orange = vec3(2.35, 0.30, 0.014);
+    const vec3 yellow = vec3(4.80, 1.65, 0.18);
+    const vec3 c1 = mix(vec3(0.0), cherry, smoothstep(0.0, 0.25, hot));
+    const vec3 c2 = mix(c1, orange, smoothstep(0.20, 0.65, hot));
+    return mix(c2, yellow, smoothstep(0.62, 1.0, hot));
+}
+
+float GGX_D(float ndh, float rough) {
+    const float a = max(rough * rough, 0.012);
+    const float a2 = a * a;
+    const float den = (ndh * ndh) * (a2 - 1.0) + 1.0;
+    return a2 / (3.14159265 * den * den + 1.0e-6);
+}
+
+void main() {
+    const ivec2 localPx = ivec2(gl_GlobalInvocationID.xy);
+    if (localPx.x >= cb.viewport.z || localPx.y >= cb.viewport.w) return;
+    const ivec2 px = cb.viewport.xy + localPx;
+
+    const bool hasHeat = cb.barrelMuzzle.w > 0.004 && cb.barrelShape.z > 0.01;
+    const bool hasFlash = cb.flashPosInt.w > 0.004 && cb.flashColRad.w > 1.0;
+    if (!hasHeat && !hasFlash && cb.flags.w != 1) return;
+
+    const vec2 vpos = vec2(px);
+    const vec3 ray = DDRay(vpos);
+    const float rayInvLen = inversesqrt(max(dot(ray, ray), 1.0e-8));
+    const vec2 depthUv = (vpos + 0.5) * cb.cam[5].zw;
+
+    float viewZ = 1.0e6;
+    if (cb.eyeDepth.w > 0.5) {
+        const float rawDepth = textureLod(sampler2D(t_depth, NVR_SAMPLER(pc.pointSampler)), depthUv, 0.0).x;
+        const float candZ = cb.eyeDepth.w > 1.5 ? DDViewZ(rawDepth, cb.cam[2].w, cb.cam[4].w) : rawDepth;
+        if (candZ > 0.5 && candZ < 30000.0) viewZ = candZ;
+    }
+    if (viewZ > 24000.0 && cb.flags.z > 0) {
+        const float nb = texelFetch(t_normals, px, 0).b;
+        if (nb > 0.5) viewZ = nb * rayInvLen;
+    }
+
+    if (viewZ > 24000.0) return;
+    const vec3 P = cb.eyeDepth.xyz + ray * viewZ;
+
+    // Decode G-buffer properties when valid for this pass
+    float metal = 0.75;
+    float rough = 0.45;
+    float specBit = 1.0;
+    float matModel = 1.0;
+    vec3 albedoRgb = vec3(0.18);
+    vec3 N = -normalize(ray);
+    bool gbufValid = false;
+
+    if (cb.flags.z > 0) {
+        const vec4 mat = texelFetch(t_material, px, 0);
+        const vec4 alb = texelFetch(t_albedo, px, 0);
+        const vec4 nrm = texelFetch(t_normals, px, 0);
+        if (mat.r > 0.5) {
+            gbufValid = true;
+            const float modelWithSpec = floor(mat.r + 0.01);
+            specBit = step(15.5, modelWithSpec);
+            matModel = modelWithSpec - 16.0 * specBit;
+            metal = saturate(fract(mat.r + 0.002) / 0.49);
+            rough = clamp(mat.b < -1.5 ? -2.0 - mat.b : (mat.b < 0.0 ? 0.65 : mat.b), 0.08, 0.98);
+            albedoRgb = max(alb.rgb, vec3(0.01));
+            N = WSDecode(nrm.rg);
+        }
+    }
+
+    float weaponMask = 1.0;
+    if (cb.flags.x > 0 && cb.flags.y > 0) {
+        weaponMask = textureLod(sampler2D(t_weaponMask, NVR_SAMPLER(pc.pointSampler)), depthUv, 0.0).r;
+    }
+
+    // 1. Barrel Metallic Blackbody Glow
+    vec3 glowAdd = vec3(0.0);
+    float sootMask = 0.0;
+    float dbgHeat = 0.0;
+    if (hasHeat && weaponMask > 0.5) {
+        float metalFactor = 1.0;
+        if (cb.barrelShape.w > 0.5 && gbufValid) {
+            if (abs(matModel - 6.0) < 0.5 || abs(matModel - 3.0) < 0.5) {
+                metalFactor = 0.0; // Never glow skin or cloth
+            } else if (metal > 0.08) {
+                metalFactor = smoothstep(0.06, 0.24, metal); // True PBR metal mask
+            } else {
+                // Non-PBR / vanilla weapons lack a metal map: reject warm matte wood/leather, keep steel/specular parts
+                const bool warmWoodOrLeather = (albedoRgb.r > albedoRgb.b * 1.42) && (rough > 0.52) && (specBit < 0.5);
+                metalFactor = warmWoodOrLeather ? 0.0 : ((specBit > 0.5 || rough < 0.72) ? 0.92 : 0.45);
+            }
+        }
+        if (metalFactor > 0.01) {
+            const vec3 off = P - cb.barrelMuzzle.xyz;
+            const vec3 axis = normalize(cb.barrelAxis.xyz + vec3(0.0, 1.0e-5, 0.0));
+            const float along = dot(off, axis);
+            const float forward = max(cb.barrelShape.y, 1.0);
+            const float backSpan = max(cb.barrelAxis.w, 1.5);
+
+            if (along >= -forward && along <= backSpan) {
+                const vec3 radialVec = off - axis * along;
+                const float radDist = length(radialVec);
+                const float rMax = max(cb.barrelShape.x, 0.8);
+
+                if (radDist < rMax) {
+                    const float axialMask = (along < 0.0)
+                        ? (1.0 - smoothstep(0.0, forward, -along))
+                        : (1.0 - smoothstep(backSpan * 0.20, backSpan, along));
+                    const float radialMask = 1.0 - smoothstep(rMax * 0.20, rMax, radDist);
+                    const float nMottle = textureLod(sampler3D(t_noise, NVR_SAMPLER(pc.noiseSampler)),
+                        vec3(along * 0.35, radialVec.x * 0.6, radialVec.y * 0.6), 0.0).g;
+                    const float hotZone = mix(0.75, 1.18, 1.0 - smoothstep(0.0, backSpan * 0.55, abs(along - backSpan * 0.14)));
+                    const float mask = axialMask * radialMask * metalFactor * mix(0.84, 1.18, nMottle);
+                    const float temp = cb.barrelMuzzle.w * mask * hotZone;
+                    dbgHeat = saturate(temp);
+                    glowAdd = BlackbodyGlow(temp) * cb.barrelShape.z;
+                    sootMask = smoothstep(0.35, 1.0, cb.barrelMuzzle.w) * radialMask * metalFactor *
+                        (1.0 - smoothstep(0.0, min(backSpan, 5.5), max(along, 0.0)));
+                }
+            }
+        }
+    }
+
+    // 2. Per-Shot Muzzle Flash PBR Bounce Illumination
+    vec3 flashAdd = vec3(0.0);
+    if (hasFlash) {
+        const vec3 toFlash = cb.flashPosInt.xyz - P;
+        const float d2 = dot(toFlash, toFlash);
+        const float maxR = cb.flashColRad.w;
+        if (d2 < maxR * maxR && d2 > 0.25) {
+            const float d = sqrt(d2);
+            const vec3 L = toFlash / d;
+            const vec3 V = -ray * rayInvLen;
+            const float att = 1.0 - smoothstep(maxR * 0.15, maxR, d);
+            const float invSq = 1.0 / (1.0 + d2 * 0.0022);
+            const float radiance = cb.flashPosInt.w * att * invSq;
+
+            if (gbufValid) {
+                const float ndl = saturate(dot(N, L) * 0.85 + 0.15);
+                const vec3 H = normalize(L + V);
+                const float ndh = saturate(dot(N, H));
+                const vec3 F0 = mix(vec3(0.04), albedoRgb, metal);
+                const vec3 diff = albedoRgb * (1.0 - metal) * 0.31831;
+                const float specD = GGX_D(ndh, rough);
+                const float wrapVis = 0.25 + 0.75 * saturate(dot(N, V));
+                flashAdd = cb.flashColRad.rgb * (diff + F0 * (specD * wrapVis * 0.38)) * (ndl * radiance);
+            } else {
+                const float ndl = saturate(dot(N, L) * 0.75 + 0.25);
+                flashAdd = cb.flashColRad.rgb * (0.28 * ndl * radiance);
+            }
+        }
+    }
+
+    if (cb.flags.w == 1) {
+        vec4 sc = imageLoad(i_scene, px);
+        vec3 dbgCol = mix(sc.rgb, vec3(0.1, 0.9, 0.2), weaponMask * 0.25);
+        dbgCol = mix(dbgCol, vec3(1.0, 0.35, 0.05), dbgHeat);
+        imageStore(i_scene, px, vec4(dbgCol, sc.a));
+        return;
+    }
+
+    if (dot(glowAdd, glowAdd) <= 1.0e-7 && dot(flashAdd, flashAdd) <= 1.0e-7 && sootMask <= 0.01) return;
+
+    vec4 scene = imageLoad(i_scene, px);
+    vec3 sLin = cb.gamma.z > 0.5 ? max(scene.rgb, vec3(0.0)) : pow(max(scene.rgb, vec3(0.0)), vec3(cb.gamma.x));
+
+    if (sootMask > 0.01) sLin *= mix(1.0, 0.62, sootMask * 0.55);
+    sLin += glowAdd + flashAdd;
+
+    const vec3 outRgb = cb.gamma.z > 0.5 ? sLin : pow(max(sLin, vec3(0.0)), vec3(cb.gamma.y));
+    imageStore(i_scene, px, vec4(safeHdr3(outRgb), scene.a));
+}

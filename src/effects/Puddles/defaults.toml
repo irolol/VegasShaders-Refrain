@@ -1,0 +1,29 @@
+[_Shaders.Puddles.Status]
+Enabled = true                      # Puddles (2026-11-08, restart; needs [Shaders.WetnessEffects.Status] Enabled): rain puddles that fill where water would gather (low spots, the land's crevices, flat open ground), grow while it rains and shrink back from their edges after it stops, over game hours. Inside a puddle a flat, mirror-like water layer with rain ripples; a soaked ring round it; water running down walls in the rain. Mirrored by the reflections too (SSR, and RT with the Vulkan reflection passes).
+
+[_Shaders.Puddles.Main]
+Quality = 2                         # [0-3] 0 off (Wetness Effects' own puddles), 1 low (puddles, water layer), 2 medium (+ the land's crevices fill first, soaked rings, ripples on the land), 3 high (+ ripples on objects, finer puddle edges).
+Coverage = 0.262                    # [0.0-1.0] Share of flat open ground under water when the puddles are full.
+Size = 250.0                        # [32-8192] Size of the puddle pattern, in game units.
+FillHours = 0.5                     # [0.01-48] Game hours of steady rain to fill the puddles (heavier rain fills faster).
+DryHours = 3.0                      # [0.01-96] Game hours for full puddles to dry in sunshine. They shrink from the edges in.
+NightDrying = 0.35                  # [0.0-1.0] How fast puddles dry at night, as a share of the sunny speed. Under cloud by day they dry at NightDrying + (1 - NightDrying) x 0.4 of it (0.61 at the defaults).
+Roughness = 0.03                    # [0.01-0.5] Roughness of the water's surface: how sharp or blurred puddle reflections (and sun glints) are. 0.02-0.04 is natural clear water.
+Darkening = 1.0                     # [0.0-2.0] How much deeper water darkens the ground under it.
+EdgeSoftness = 0.108                # [0.005-0.5] How soft a puddle's shore is.
+SlopeStart = 0.92                   # [0.5-0.999] How flat ground must be for a puddle to start (the up component of its normal).
+SlopeFull = 0.97                    # [0.5-1.0] How flat ground must be for a full puddle.
+Cavity = 1.993                      # [0.0-2.0] How strongly the ground's own relief places the water: hollows, cracks and ruts fill first, bumps stay dry islands (the land's height maps, else the colour texture's dark detail; objects: the colour texture). 0 = the noise pattern alone.
+WetRing = 0.12                      # [0.0-0.5] Width of the soaked, darker, glossy rim round each puddle (it wanders along the shore).
+Ripples = 2.0                       # [0.0-2.0] Strength of the rain ripples on the puddles.
+Mirror = 0.0                        # [0.0-1.0] PBR puddle reflection boost: 0 = true physical water Fresnel (IOR 1.33, F0 = 0.02: transparent looking straight down so wet mud and pebbles show through, mirroring sky and buildings at grazing angles). Above 0 adds an angle-biased grazing boost for a wetter stylised street look without turning top-down water into opaque chrome.
+TracedReflections = 1.0             # [0.0-2.0] UNOFFICIAL, live: full-resolution hybrid traced reflections on puddles, soaked rims and rain-wet pavement (merges full-res screen-space neon/scene trace with RT and 3D world cubemap, with organic rain-ripple breakup and stretched wet-road sheen). 0 = legacy reflections only.
+TracedBounce = 1.0                  # [0.0-3.0] UNOFFICIAL, live: multi-ray depth-occluded traced wet bounce light (RTGI-style colored indirect radiance from neon signs, marquees, lamps and walls onto wet streets, sidewalks and puddle rims, with 3D world cubemap off-screen fill and real contact shadows). 0 = off.
+BounceRadius = 1400.0               # [200.0-4000.0] UNOFFICIAL, live: trace reach in game units for TracedBounce and TracedReflections on wet ground.
+MapMode = true                      # Restart. The large-scale puddle terms (the field, the rim wander, the rain cover) in a world-space map built on the NVR DXVK extension (Compute\PuddleMap), so every surface gets the full puddles (no lean or dry fallbacks; 7-layer land gets its rain cover; its seventh layer's normal map is then flat). Without the extension: the in-shader path.
+ObjectPuddles = true                # Standing water and soaked rims on objects too (road pieces, concrete slabs, rocks). Off: only the land gets puddles; objects keep the rain's dampness and wall streaks. Characters and the first-person model never get them.
+ReflectionPuddles = true            # The reflection passes ([Shaders.Reflections], Vulkan: screen-space and ray-traced) mirror the puddles too, also after the rain.
+
+[_Shaders.Puddles.Debug]
+LevelOverride = -1.0                # [-1.0-1.0] Force the puddles' water level (for testing in dry weather). -1 off.
+DebugView = 0                       # [0-5] 1 where it is wet (red puddles, green soaked rings), 2 the ripples, 3 the levels (red rain wetness, green the puddles' water level, blue rain falling), 4 nothing (it was the wall streaks, removed 2026-11-18), 5 the puddle map's terms in map mode (red its field, green this point against its top surface: 0.5 = on it, blue it holds data). 0 off.

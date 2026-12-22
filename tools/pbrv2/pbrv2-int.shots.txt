@@ -1,0 +1,41 @@
+# PBR v2, interiors (docs/next/PBR-V2.md). Toml: tools/pbrv2/pbrv2-bench.toml. Scene: lucky22, then Vault 21 (the fd-merge spot).
+# Per spot: PbrV2 off, on, off again (the second off is the control: it must equal the first). The same list runs on the perf-2x
+# tree as the baseline (the key is unknown there and skipped), so its pictures must equal this build's "off" ones.
+# Read: the F10 profile lines for DeferredSun / DeferredLamps / FlashlightDeferred, and any "fallback" or "failed" log line.
+frames 150
+profile
+shot settle
+console tgm
+wait 1500
+shot l38-off
+set Shaders.PBR.Main PbrV2 false
+shot l38-on
+set Shaders.PBR.Main PbrV2 true
+shot l38-off2
+set Shaders.PBR.Main PbrV2 false
+shot l38-floor-off
+console player.setangle x 35
+set Shaders.PBR.Main PbrV2 false
+shot l38-floor-on
+set Shaders.PBR.Main PbrV2 true
+shot go-v21
+console player.moveto 0017A642
+wait 600
+shot place-v21
+console player.setpos x -232.6
+console player.setpos y 1789.6
+console player.setpos z 7425.0
+console player.setangle x 5.2
+console player.setangle z 236.8
+wait 600
+shot v21-off
+set Shaders.PBR.Main PbrV2 false
+shot v21-on
+set Shaders.PBR.Main PbrV2 true
+shot v21-floor-off
+console player.setangle x 35
+set Shaders.PBR.Main PbrV2 false
+shot v21-floor-on
+set Shaders.PBR.Main PbrV2 true
+shot v21-floor-off2
+set Shaders.PBR.Main PbrV2 false

@@ -1,0 +1,77 @@
+// Builds a 6-level hardware reversed-Z depth pyramid (8x8 min reduction) for GpuDrivenWorld Pass 2.
+// In reversed-Z: near = 1.0, far/sky = 0.0 -> conservative occluder depth per tile is MINIMUM depth (farthest pixel).
+//
+// Build:
+//   glslangValidator -V --target-env vulkan1.1 -o GpuWorldHizBase.spv GpuWorldHizBuild.comp
+//   glslangValidator -V --target-env vulkan1.1 -DMIP_PASS -o GpuWorldHizMip.spv GpuWorldHizBuild.comp
+#version 450
+#extension GL_EXT_samplerless_texture_functions : require
+
+#ifdef MIP_PASS
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(set = 0, binding = 0, std430) buffer HizBuf { float hiz[]; };
+
+layout(push_constant) uniform Push {
+    uvec4 src; // x = offset, y = w, z = h
+    uvec4 dst; // x = offset, y = w, z = h
+} pc;
+
+void main() {
+    const uint gx = gl_GlobalInvocationID.x;
+    const uint gy = gl_GlobalInvocationID.y;
+    if (gx >= pc.dst.y || gy >= pc.dst.z) return;
+
+    const uint x0 = min(gx * 2u, pc.src.y - 1u);
+    const uint x1 = min(x0 + 1u, pc.src.y - 1u);
+    const uint y0 = min(gy * 2u, pc.src.z - 1u);
+    const uint y1 = min(y0 + 1u, pc.src.z - 1u);
+
+    const float a = hiz[pc.src.x + y0 * pc.src.y + x0];
+    const float b = hiz[pc.src.x + y0 * pc.src.y + x1];
+    const float c = hiz[pc.src.x + y1 * pc.src.y + x0];
+    const float d = hiz[pc.src.x + y1 * pc.src.y + x1];
+    hiz[pc.dst.x + gy * pc.dst.y + gx] = min(min(a, b), min(c, d));
+}
+#else
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(set = 0, binding = 0) uniform texture2D t_depth;
+layout(set = 0, binding = 1, std430) writeonly buffer HizBuf { float hiz[]; };
+
+layout(push_constant) uniform Push {
+    uvec4 size; // x = rectW, y = rectH, z = gridW, w = gridH
+} pc;
+
+shared float s_minZ[64];
+
+void main() {
+    const uint gx = gl_WorkGroupID.x;
+    const uint gy = gl_WorkGroupID.y;
+    if (gx >= pc.size.z || gy >= pc.size.w) return;
+
+    const uint lx = gl_LocalInvocationID.x;
+    const uint ly = gl_LocalInvocationID.y;
+    const uint lid = ly * 8u + lx;
+
+    const uint px = gx * 8u + lx;
+    const uint py = gy * 8u + ly;
+
+    float z = 1.0;
+    if (px < pc.size.x && py < pc.size.y) {
+        z = texelFetch(t_depth, ivec2(int(px), int(py)), 0).r;
+    }
+    s_minZ[lid] = z;
+    barrier();
+
+    for (uint s = 32u; s > 0u; s >>= 1u) {
+        if (lid < s)
+            s_minZ[lid] = min(s_minZ[lid], s_minZ[lid + s]);
+        barrier();
+    }
+
+    if (lid == 0u) {
+        hiz[gy * pc.size.z + gx] = s_minZ[0];
+    }
+}
+#endif

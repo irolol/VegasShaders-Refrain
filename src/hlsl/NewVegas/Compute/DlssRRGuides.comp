@@ -1,0 +1,202 @@
+#version 450
+// UNOFFICIAL 2026-10-30 DLSS Ray Reconstruction (needs NVR DXVK; effects/TAAFSR.cpp RayReconstruct, docs/next/FORK2-DLSS-RR.md): the
+// pictures DLSS-D takes besides depth and motion (those are FSRPrep's, as DLSS SR gets them), from what NVR has at the RR point (after
+// the Reflections composite, before the fog). One thread per pixel, at the screen's size:
+//  o_color:     the noisy lit picture, decoded to linear: pow(max(c, 0), Linearization). The FP16 scene holds the stored (gamma) curve
+//               here, not linear light: LinearScene leaves it encoded, and the game's tonemap decodes it with TESR_ToneMapping.w.
+//  o_diffuse:   options.x 0 (RRAlbedo 0): flat grey 0.5, so RR denoises texture and light alike; 1: the picture's own colour at a fixed
+//               luminance 0.5 (its chroma kept as the albedo), grey where a pixel is too dark to have a colour worth keeping (its chroma
+//               would only be noise); 2 (UNOFFICIAL 2026-10-31 AlbedoBuffer, [Main.Main.Quality] AlbedoBuffer): the surface's own linear
+//               base colour from TESR_AlbedoBuffer where NVR's templates wrote it this frame (a 1), times (1 - metal) with the metal from
+//               TESR_MaterialBuffer.r's fraction; the chroma stand-in (1) where nothing was written (the game's own shaders, skin without
+//               the screen-space skin blur, the weapon).
+//  o_specular:  the integrated specular reflectance for this roughness and view angle: Karis' analytic fit of the split-sum environment
+//               BRDF ("Physically Based Shading on Mobile", 2014, after Lazarov 2013), EnvBRDFApprox exactly as Shaders/Includes/PBR.hlsl
+//               has it, of a dielectric (F0 0.04), or with options.x 2 of F0 = lerp(0.04, albedo, metal) where the albedo is written.
+//  o_normals:   the unit surface normal: TESR_NormalsBuffer's view-space normal turned into camera-relative world space by the camera's
+//               axes (options.y 1, RRNormals 1: left in view space); w = the roughness (DLSS-D's packed roughness mode reads it there,
+//               the unpacked default ignores it). The sky (no depth) points back at the camera.
+//  o_roughness: linear (perceptual) roughness, the one GGX squares: TESR_MaterialBuffer.b where this frame's material buffer holds one
+//               (a material class in r, b >= 0; options.z 1), else RRRoughness (view.w); 1 on the sky.
+// The first-person weapon is taken as rendered (its pixels are put back unchanged after RR: DlssRRComposite).
+// UNOFFICIAL 2026-11-07 (ptaaa-denoiser) options.w 1 / 2: the path tracer's picture is the scene (PTRealtime) and RR denoises its raw paths:
+// the guides are what the path tracer divided its light by (core\RtPathTrace.h RrGuides), where its first surface is: the diffuse albedo
+// = t_ptAlbedo.rgb x (1 - metal) (a = 1 + metal); with 2 (PTDenoiseSplit) also the specular albedo (t_ptSpecRG.rg, t_ptSpecB.r) and the
+// roughness (t_ptSpecB.g) instead of the G-buffer's guesses. The sky / the game's frame pixels (a < 0.5) keep the guides above.
+#extension GL_GOOGLE_include_directive : require
+#include "Common.glsl"
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 1, binding = 0) uniform texture2D t_color;       // the frame chain's current image (the stored curve)
+layout(set = 1, binding = 1) uniform texture2D t_normals;     // TESR_NormalsBuffer (view-space normal x 0.5 + 0.5)
+layout(set = 1, binding = 2) uniform texture2D t_depth;       // TESR_DepthBuffer (linear depth / far; 1 on the sky)
+layout(set = 1, binding = 3) uniform texture2D t_material;    // TESR_MaterialBuffer (r class, b roughness, -1 none; a placeholder while options.z is 0)
+layout(set = 1, binding = 4, rgba16f) writeonly uniform image2D o_color;
+layout(set = 1, binding = 5, rgba16f) writeonly uniform image2D o_diffuse;
+layout(set = 1, binding = 6, rgba16f) writeonly uniform image2D o_specular;
+layout(set = 1, binding = 7, rgba16f) writeonly uniform image2D o_normals;
+layout(set = 1, binding = 8, r16f) writeonly uniform image2D o_roughness;
+layout(set = 1, binding = 9) uniform texture2D t_albedo;      // TESR_AlbedoBuffer (rgb linear base colour, a 1 written; a placeholder while options.x is below 2)
+layout(set = 1, binding = 10) uniform texture2D t_ptAlbedo;   // (2026-11-07 ptaaa-denoiser) the path tracer's first-surface colour (placeholders while options.w is 0)
+layout(set = 1, binding = 11) uniform texture2D t_ptSpecRG;   // its specular albedo r, g
+layout(set = 1, binding = 12) uniform texture2D t_ptSpecB;    // b, roughness
+
+layout(set = 2, binding = 0, std140) uniform Constants {
+    vec4 right;                 // xyz: the camera's right axis in world space (TESR_ViewTransform's first column)
+    vec4 up;                    // xyz: its up axis (second column)
+    vec4 forward;               // xyz: its forward axis (third column)
+    vec4 view;                  // x: 1 / projection _11, y: 1 / _22 (the view ray per NDC unit), z: Linearization, w: RRRoughness
+    vec4 options;               // x: RRAlbedo (0 grey, 1 the picture's chroma, 2 t_albedo where written, else the chroma), y: 1 = normals in view space, z: 1 = t_material holds this frame's,
+                                // w: (2026-11-07) 1 the path tracer's diffuse albedo, 2 + its specular albedo and roughness
+    vec4 size;                  // xy: the screen size in pixels
+#ifdef NVR_RR_MIRROR_MOTION
+    vec4 prevRight;             // (2026-11-15 rt-denoise-inputs) the -mirror variant: last frame's camera axes (FSRPrep's prevViewTransform columns)
+    vec4 prevUp;
+    vec4 prevForward;
+    vec4 prevProjection;        // x, y: last frame's projMatrix._11, _22; z farZ
+    vec4 cameraDelta;           // xyz: the camera position now minus last frame's
+#endif
+} cb;
+#ifdef NVR_RR_MIRROR_MOTION
+// UNOFFICIAL 2026-11-15 (rt-denoise-inputs, docs/next/RT-DENOISE-INPUTS.md) [Main.Main.RayTracing] RRMirrorMotion, the -mirror variant
+// (variants.txt): PRIMARY SURFACE REPLACEMENT's motion for FLAT path-traced mirrors, as NVIDIA's DLSS-RR documentation recommends (the
+// nvpro-samples vk_denoise_dlssrr README: mirrors denoise better with PSR; specular motion vectors are better than a hit distance). Written
+// from that documentation, no code of theirs. A mirror's picture is the reflected thing, which moves with the VIRTUAL point behind the mirror
+// (the view ray lengthened by the reflection's hit distance), not with the glass: FSRPrep's motion there (the surface's) made RR reproject the
+// reflection from the wrong place. Where the path tracer marks a smooth metal as a mirror (PTDenoiseMirrorSurface: its specular image's
+// alpha = -hit distance) and the surface is flat (its 4 neighbours' normals within 1.8 degrees, same depth), the motion image (FSRPrep's,
+// already written this frame) gets the virtual point's motion. Curved mirrors, glass and water keep the surface's motion. The depth and the
+// normal guides stay the mirror's.
+layout(set = 1, binding = 13, rg16f) writeonly uniform image2D o_motion;   // FSRPrep's o_motion (rewritten at flat marked mirrors only)
+layout(set = 1, binding = 14) uniform texture2D t_ptSpec;                  // the path tracer's specular image (a: hit distance, < 0 a marked mirror)
+#endif
+
+layout(push_constant) uniform Push {
+    uint pointIndex;            // 0: POINT, CLAMP (the extension writes the heap index)
+} pc;
+
+#define POINT_S NVR_SAMPLER(pc.pointIndex)
+
+#include "SplitSumGGX.glsl"
+
+// Experimental fork (Wave 3): register-only 6-dot analytical fit to RayEngine's 16x16 exact split-sum GGX table
+// (replaces kReflectanceTable[512] dynamic array to eliminate local-memory spills while keeping 0.01 demodulation floor).
+vec3 EnvBRDFApprox(vec3 f0, float roughness, float NdotV) {
+    const vec2 ab = SplitSumGGX(NdotV, roughness);
+    return max(f0 * ab.x + ab.y, vec3(0.01));
+}
+
+void main() {
+    ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(pixel, ivec2(cb.size.xy)))) return;
+    vec2 uv = (vec2(pixel) + 0.5) / cb.size.xy;
+
+    vec3 color = pow(max(texelFetch(sampler2D(t_color, POINT_S), pixel, 0).rgb, vec3(0.0)), vec3(cb.view.z));
+    // (review 2026-10-30) the decode is fp32 but the guide is FP16: a stored value over ~154 (at 2.2) would become +Inf, and an Inf / NaN
+    // already in the chain would spread through DLSS-D's history. The game's tonemap never stored this value, so it is new here: cap it.
+    color = min(color, vec3(65000.0));
+    if (any(isnan(color))) color = vec3(0.0);
+    float linear01 = texelFetch(sampler2D(t_depth, POINT_S), pixel, 0).x;
+    bool sky = linear01 >= 0.9999;
+
+    // The view ray through this pixel (view space: +x right, +y up, +z forward), as FSRPrep's toWorld builds it.
+    vec3 toCamera = -normalize(vec3((2.0 * uv.x - 1.0) * cb.view.x, (1.0 - 2.0 * uv.y) * cb.view.y, 1.0));
+    vec3 n = texelFetch(sampler2D(t_normals, POINT_S), pixel, 0).xyz * 2.0 - 1.0;
+    float len = length(n);
+    n = (sky || len < 1e-3) ? toCamera : n / len;
+
+    float roughness = cb.view.w;
+    vec4 material = vec4(0.0);
+    if (cb.options.z > 0.5) {
+        material = texelFetch(sampler2D(t_material, POINT_S), pixel, 0);
+        if (material.r > 0.5 && material.b >= 0.0) roughness = material.b;
+        // (2026-11-12 ptbump) b in -3 .. -2: coded "no highlight on this mesh" for the path tracer (Shaders/Includes/CapturedNormals.hlsl):
+        // the same roughness as before the code, -2 - b
+        else if (material.r > 0.5 && material.b < -1.99 && material.b > -3.01) roughness = -2.0 - material.b;
+    }
+    roughness = sky ? 1.0 : saturate(roughness);
+
+    // UNOFFICIAL 2026-10-31 AlbedoBuffer (options.x 2): the written albedo splits into the diffuse and the specular guide by the material's metal
+    vec3 f0 = vec3(0.04);
+    vec3 diffuse = vec3(0.5);
+    bool albedoWritten = false;
+    if (cb.options.x > 1.5 && !sky) {
+        vec4 albedo = texelFetch(sampler2D(t_albedo, POINT_S), pixel, 0);
+        if (albedo.a > 0.5) {
+            float metal = material.r > 0.5 ? saturate(fract(material.r) / 0.49) : 0.0;
+            vec3 base = saturate(albedo.rgb);
+            diffuse = base * (1.0 - metal);
+            f0 = mix(vec3(0.04), base, metal);
+            albedoWritten = true;
+        }
+    }
+    if (cb.options.x > 0.5 && !albedoWritten) {
+        float l = luma(color);
+        diffuse = mix(vec3(0.5), saturate(color / max(l, 1e-4) * 0.5), smoothstep(0.0, 0.002, l));
+    }
+
+    // (saturate: the fit reaches about 1.04 at a grazing view on a mirror; a reflectance is at most 1)
+    vec3 specular = saturate(EnvBRDFApprox(f0, roughness, saturate(dot(n, toCamera))));
+
+    // (2026-11-07 ptaaa-denoiser) the path tracer's own albedos where its first surface is
+    if (cb.options.w > 0.5 && !sky) {
+        const vec4 pa = texelFetch(sampler2D(t_ptAlbedo, POINT_S), pixel, 0);
+        if (pa.a >= 0.5) {
+            diffuse = saturate(pa.rgb) * (1.0 - saturate(pa.a - 1.0));
+            if (cb.options.w > 1.5) {
+                const vec2 rg = texelFetch(sampler2D(t_ptSpecRG, POINT_S), pixel, 0).rg;
+                const vec2 br = texelFetch(sampler2D(t_ptSpecB, POINT_S), pixel, 0).rg;
+                specular = saturate(vec3(rg, br.x));
+                roughness = saturate(br.y);
+            }
+        }
+    }
+
+    vec3 normal = cb.options.y > 0.5 ? n : n.x * cb.right.xyz + n.y * cb.up.xyz + n.z * cb.forward.xyz;
+
+#ifdef NVR_RR_MIRROR_MOTION
+    if (sky && cb.cameraDelta.w > 0.5) {
+        // Experimental fork (RayEngine SpecularMotion.hlsli PreviousPixelOfDirection):
+        // Sky / clouds at infinite distance have pure rotational motion (zero translation parallax).
+        const vec3 ray = cb.forward.xyz + ((2.0 * uv.x - 1.0) * cb.view.x) * cb.right.xyz + ((1.0 - 2.0 * uv.y) * cb.view.y) * cb.up.xyz;
+        const float viewZ = dot(ray, cb.prevForward.xyz);
+        if (viewZ > 0.0) {
+            const vec2 ndc = vec2(dot(ray, cb.prevRight.xyz) * cb.prevProjection.x, dot(ray, cb.prevUp.xyz) * cb.prevProjection.y) / viewZ;
+            imageStore(o_motion, pixel, vec4(vec2(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5) - uv, 0.0, 0.0));
+        }
+    } else if (!sky && cb.cameraDelta.w > 0.5) {
+        const float a = texelFetch(sampler2D(t_ptSpec, POINT_S), pixel, 0).a;
+        if (a < -0.9) {   // a marked mirror whose hit is known this frame (-0.5: not known)
+            const vec3 n0 = texelFetch(sampler2D(t_normals, POINT_S), pixel, 0).xyz * 2.0 - 1.0;
+            bool isFlat = length(n0) > 1e-3;
+            int same = 0;
+            for (int k = 0; k < 4 && isFlat; k++) {
+                const ivec2 q = clamp(pixel + ivec2(k == 0 ? 1 : k == 1 ? -1 : 0, k == 2 ? 1 : k == 3 ? -1 : 0), ivec2(0), ivec2(cb.size.xy) - 1);
+                const float zq = texelFetch(sampler2D(t_depth, POINT_S), q, 0).x;
+                if (abs(zq - linear01) > 0.05 * linear01) continue;   // another surface: no say
+                const vec3 nq = texelFetch(sampler2D(t_normals, POINT_S), q, 0).xyz * 2.0 - 1.0;
+                if (dot(normalize(nq), normalize(n0)) < 0.9995) isFlat = false;
+                same++;
+            }
+            if (isFlat && same >= 2) {
+                // FSRPrep's toWorld: the view ray with view z 1 (camera-relative world), x the view depth = the mirror point
+                const vec3 ray = cb.forward.xyz + ((2.0 * uv.x - 1.0) * cb.view.x) * cb.right.xyz + ((1.0 - 2.0 * uv.y) * cb.view.y) * cb.up.xyz;
+                const vec3 point = ray * (linear01 * cb.prevProjection.z);
+                const float d = length(point);
+                const vec3 fromPrev = point * ((d - a) / max(d, 1e-4)) + cb.cameraDelta.xyz;   // the virtual point (a = -hit)
+                const float viewZ = dot(fromPrev, cb.prevForward.xyz);
+                if (viewZ > 0.0) {
+                    const vec2 ndc = vec2(dot(fromPrev, cb.prevRight.xyz) * cb.prevProjection.x, dot(fromPrev, cb.prevUp.xyz) * cb.prevProjection.y) / viewZ;
+                    imageStore(o_motion, pixel, vec4(vec2(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5) - uv, 0.0, 0.0));
+                }
+            }
+        }
+    }
+#endif
+    imageStore(o_color, pixel, vec4(color, 1.0));
+    imageStore(o_diffuse, pixel, vec4(diffuse, 1.0));
+    imageStore(o_specular, pixel, vec4(specular, 1.0));
+    imageStore(o_normals, pixel, vec4(normalize(normal), roughness));
+    imageStore(o_roughness, pixel, vec4(roughness, 0.0, 0.0, 0.0));
+}

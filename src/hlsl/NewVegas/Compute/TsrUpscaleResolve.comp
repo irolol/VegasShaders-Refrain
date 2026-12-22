@@ -1,0 +1,300 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_samplerless_texture_functions : require
+#include "Common.glsl"
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 1, binding = 0) uniform texture2D t_color;     // Up.Input (W x H, active rW x rH)
+layout(set = 1, binding = 1) uniform texture2D t_history;   // full-res W x H
+layout(set = 1, binding = 2) uniform texture2D t_depth;     // INTZ (W x H, active rW x rH)
+layout(set = 1, binding = 3) uniform texture2D t_viewmodel; // viewmodel depth (W x H, active rW x rH)
+layout(set = 1, binding = 4) uniform texture2D t_objmotion; // W x H, active rW x rH
+layout(set = 1, binding = 5) uniform texture2D t_reactive;  // W x H, active rW x rH
+layout(set = 1, binding = 6) uniform texture2D t_vmmotion;  // W x H, active rW x rH
+layout(set = 1, binding = 7, rgba16f) writeonly uniform image2D o_history;
+layout(set = 1, binding = 8, rgba16f) writeonly uniform image2D o_output;
+
+layout(set = 2, binding = 0, std140) uniform Constants {
+    mat4 projectionTransform;
+    mat4 viewTransform;
+    mat4 prevViewTransform;
+    vec4 cameraData;
+    vec4 prevProjection;
+    vec4 cameraDelta;
+    vec4 displaySize; // x: W, y: H, z: 1/W, w: 1/H
+    vec4 renderSize;  // x: rW, y: rH, z: 1/rW, w: 1/rH
+    vec4 extra;       // x: reactiveValid, y: reactiveMaxDist, z: vmMotionValid, w: weaponReactive
+    vec4 jitter;      // x: -JitterX (render px), y: +JitterY (render px), z: historyWeight, w: clipGamma
+} cb;
+
+layout(push_constant) uniform Push {
+    uint pointIndex;
+    uint linearIndex;
+    uint flags;     // bit 0: write o_output, bit 1: vmJittered, bit 2: reversedDepth, bit 3: reset, bit 4: hasViewModel
+    uint pad;
+} pc;
+
+#define POINT_S  NVR_SAMPLER(pc.pointIndex)
+#define LINEAR_S NVR_SAMPLER(pc.linearIndex)
+
+float Luma(vec3 c) {
+    return dot(c, vec3(0.2126, 0.7152, 0.0722));
+}
+
+vec3 HdrTonemap(vec3 c) {
+    c = max(c, vec3(0.0));
+    return c / (1.0 + Luma(c));
+}
+
+vec3 HdrInverseTonemap(vec3 c) {
+    return c / max(1.0 - Luma(c), 1e-4);
+}
+
+vec3 RGBToYCoCg(vec3 c) {
+    return vec3(
+        0.25 * c.r + 0.5 * c.g + 0.25 * c.b,
+        0.5 * c.r - 0.5 * c.b,
+        -0.25 * c.r + 0.5 * c.g - 0.25 * c.b);
+}
+
+vec3 YCoCgToRGB(vec3 c) {
+    return vec3(c.x + c.y - c.z, c.x + c.z, c.x - c.y - c.z);
+}
+
+float toVS(float depth, bool reversed) {
+    float nearZ = cb.cameraData.x;
+    float farZ  = cb.cameraData.y;
+    return reversed ? nearZ * farZ / (nearZ + depth * (farZ - nearZ))
+                    : nearZ * farZ / (farZ - depth * (farZ - nearZ));
+}
+
+vec3 toWorld(vec2 tex) {
+    vec3 v = vec3(cb.viewTransform[0][2], cb.viewTransform[1][2], cb.viewTransform[2][2]);
+    v += (1.0 / cb.projectionTransform[0][0] * (2.0 * tex.x - 1.0)) * vec3(cb.viewTransform[0][0], cb.viewTransform[1][0], cb.viewTransform[2][0]);
+    v += (-1.0 / cb.projectionTransform[1][1] * (2.0 * tex.y - 1.0)) * vec3(cb.viewTransform[0][1], cb.viewTransform[1][1], cb.viewTransform[2][1]);
+    return v;
+}
+
+vec3 SampleCatmullRom5(texture2D tex, vec2 texelCoord, vec2 invTexSize, vec2 loPx, vec2 hiPx) {
+    vec2 texPos1 = floor(texelCoord - 0.5) + 0.5;
+    vec2 f = texelCoord - texPos1;
+
+    vec2 w0 = f * (-0.5 + f * (1.0 - 0.5 * f));
+    vec2 w1 = 1.0 + f * f * (-2.5 + 1.5 * f);
+    vec2 w2 = f * (0.5 + f * (2.0 - 1.5 * f));
+    vec2 w3 = f * f * (-0.5 + 0.5 * f);
+
+    vec2 w12 = w1 + w2;
+    vec2 offset12 = w2 / max(w12, vec2(1e-5));
+
+    vec2 p0  = clamp(texPos1 - 1.0, loPx, hiPx) * invTexSize;
+    vec2 p3  = clamp(texPos1 + 2.0, loPx, hiPx) * invTexSize;
+    vec2 p12 = clamp(texPos1 + offset12, loPx, hiPx) * invTexSize;
+
+    vec3 result = vec3(0.0);
+    result += safeHdr3(textureLod(sampler2D(tex, LINEAR_S), vec2(p12.x, p0.y), 0.0).rgb) * (w12.x * w0.y);
+    result += safeHdr3(textureLod(sampler2D(tex, LINEAR_S), vec2(p0.x, p12.y), 0.0).rgb) * (w0.x * w12.y);
+    result += safeHdr3(textureLod(sampler2D(tex, LINEAR_S), vec2(p12.x, p12.y), 0.0).rgb) * (w12.x * w12.y);
+    result += safeHdr3(textureLod(sampler2D(tex, LINEAR_S), vec2(p3.x, p12.y), 0.0).rgb) * (w3.x * w12.y);
+    result += safeHdr3(textureLod(sampler2D(tex, LINEAR_S), vec2(p12.x, p3.y), 0.0).rgb) * (w12.x * w3.y);
+    float weights = w12.x * (w0.y + w12.y + w3.y) + w12.y * (w0.x + w3.x);
+
+    return max(result / max(weights, 1e-5), vec3(0.0));
+}
+
+vec3 ClipToBox(vec3 history, vec3 boxMin, vec3 boxMax) {
+    vec3 center = 0.5 * (boxMax + boxMin);
+    vec3 extents = 0.5 * (boxMax - boxMin) + 1e-4;
+    vec3 offset = history - center;
+    vec3 units = abs(offset / extents);
+    float maxUnit = max(units.x, max(units.y, units.z));
+    return maxUnit > 1.0 ? center + offset / maxUnit : history;
+}
+
+void StoreOut(ivec2 px, vec3 rgb, float conf) {
+    imageStore(o_history, px, vec4(rgb, conf));
+    if ((pc.flags & 1u) != 0u) {
+        imageStore(o_output, px, vec4(rgb, 1.0));
+    }
+}
+
+void main() {
+    ivec2 px = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 dSizeI = ivec2(cb.displaySize.xy);
+    if (any(greaterThanEqual(px, dSizeI))) return;
+
+    ivec2 rSizeI = ivec2(cb.renderSize.xy);
+    vec2 dTexel = cb.displaySize.zw;
+    vec2 uv = (vec2(px) + 0.5) * dTexel;
+    vec2 rCoord = uv * cb.renderSize.xy;
+    ivec2 rPx = clamp(ivec2(floor(rCoord)), ivec2(0), rSizeI - 1);
+
+    vec2 loColorPx = vec2(0.5);
+    vec2 hiColorPx = cb.renderSize.xy - 0.5;
+    vec2 unjitCoord = rCoord + cb.jitter.xy;
+    ivec2 baseRPx = clamp(ivec2(floor(unjitCoord)), ivec2(0), rSizeI - 1);
+
+    bool vmJittered   = (pc.flags & 2u) != 0u;
+    bool reversedDepth = (pc.flags & 4u) != 0u;
+    bool isReset      = (pc.flags & 8u) != 0u;
+    bool hasViewModel = (pc.flags & 16u) != 0u;
+
+    bool isWeapon = false;
+    if (hasViewModel) {
+        float vmRaw = texelFetch(t_viewmodel, baseRPx, 0).x;
+        isWeapon = reversedDepth ? (vmRaw > 0.0) : (vmRaw < 0.99999);
+    }
+    if (isWeapon && !vmJittered) {
+        vec3 fallback = clamp(max(textureLod(sampler2D(t_color, LINEAR_S), clamp(rCoord, loColorPx, hiColorPx) * dTexel, 0.0).rgb, vec3(0.0)), vec3(0.0), vec3(65000.0));
+        if (any(isnan(fallback))) fallback = vec3(0.0);
+        StoreOut(px, fallback, 0.0);
+        return;
+    }
+
+    // 5-tap linear view-space depth dilation around baseRPx for closest silhouette pixel
+    float zC = toVS(texelFetch(t_depth, baseRPx, 0).x, reversedDepth);
+    ivec2 bestRPx = baseRPx;
+    float bestZ = zC;
+    if (!isReset && !isWeapon) {
+        const ivec2 dOffs[4] = ivec2[4](ivec2(-1, -1), ivec2(1, -1), ivec2(-1, 1), ivec2(1, 1));
+        for (int i = 0; i < 4; i++) {
+            ivec2 np = clamp(baseRPx + dOffs[i], ivec2(0), rSizeI - 1);
+            float nz = toVS(texelFetch(t_depth, np, 0).x, reversedDepth);
+            if (nz < bestZ) { bestZ = nz; bestRPx = np; }
+        }
+    }
+
+    float viewZ = 1.0;
+    vec2 prevUV = uv;
+    if (!isReset) {
+        if (isWeapon) {
+            if (cb.extra.z > 0.5) {
+                vec4 vm = texelFetch(sampler2D(t_vmmotion, POINT_S), baseRPx, 0);
+                if (vm.z > 0.5) prevUV = uv + vm.xy;
+                else isReset = true;
+            }
+        } else {
+            vec2 dilDisplayUv = (vec2(bestRPx) + 0.5) * cb.renderSize.zw;
+            vec3 cameraVector = toWorld(dilDisplayUv) * bestZ;
+            if (cb.cameraDelta.w > 0.0) {
+                cameraVector -= texelFetch(sampler2D(t_objmotion, POINT_S), bestRPx, 0).xyz;
+            }
+            vec3 fromPrevCamera = cameraVector + cb.cameraDelta.xyz;
+            vec3 prevRight   = vec3(cb.prevViewTransform[0][0], cb.prevViewTransform[1][0], cb.prevViewTransform[2][0]);
+            vec3 prevUp      = vec3(cb.prevViewTransform[0][1], cb.prevViewTransform[1][1], cb.prevViewTransform[2][1]);
+            vec3 prevForward = vec3(cb.prevViewTransform[0][2], cb.prevViewTransform[1][2], cb.prevViewTransform[2][2]);
+            viewZ = dot(fromPrevCamera, prevForward);
+            vec2 ndc = vec2(dot(fromPrevCamera, prevRight) * cb.prevProjection.x,
+                            dot(fromPrevCamera, prevUp) * cb.prevProjection.y) / max(viewZ, 1e-4);
+            vec2 dilPrevUv = vec2(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
+            prevUV = uv + (dilPrevUv - dilDisplayUv);
+        }
+    }
+
+    // 3x3 unjittered-centered spatial reconstruction & Gaussian-weighted rectification box around baseRPx
+    vec3 curNum = vec3(0.0);
+    float curDen = 0.0;
+    vec3 m1 = vec3(0.0);
+    vec3 m2 = vec3(0.0);
+    float wBoxSum = 0.0;
+    vec3 minC = vec3(1e5);
+    vec3 maxC = vec3(-1e5);
+    vec3 min3 = vec3(1e5);
+    vec3 max3 = vec3(-1e5);
+    float minDist2 = 1e5;
+    for (int oy = -1; oy <= 1; oy++) {
+        for (int ox = -1; ox <= 1; ox++) {
+            ivec2 sp = clamp(baseRPx + ivec2(ox, oy), ivec2(0), rSizeI - 1);
+            vec3 yc = RGBToYCoCg(HdrTonemap(safeHdr3(texelFetch(t_color, sp, 0).rgb)));
+            vec2 d = (vec2(sp) + 0.5 - cb.jitter.xy) - rCoord;
+            float d2 = dot(d, d);
+            float kRec = max(1.0 - 0.50 * d2, 0.0);
+            float wRec = (kRec * kRec) * (kRec * kRec);
+            float wBox = max(1.0 - 0.20 * d2, 0.05);
+            curNum += yc * wRec;
+            curDen += wRec;
+            m1 += yc * wBox;
+            m2 += yc * yc * wBox;
+            wBoxSum += wBox;
+            min3 = min(min3, yc);
+            max3 = max(max3, yc);
+            if (abs(ox) + abs(oy) <= 1) {
+                minC = min(minC, yc);
+                maxC = max(maxC, yc);
+            }
+            minDist2 = min(minDist2, d2);
+        }
+    }
+    vec3 curY = clamp(curNum / max(curDen, 1e-5), min3, max3);
+
+    bool onScreen = all(greaterThanEqual(prevUV, vec2(0.0))) && all(lessThanEqual(prevUV, vec2(1.0)));
+    if (isReset || !onScreen || viewZ <= 0.0) {
+        vec3 fallback = clamp(HdrInverseTonemap(max(YCoCgToRGB(curY), vec3(0.0))), vec3(0.0), vec3(65000.0));
+        if (any(isnan(fallback))) fallback = vec3(0.0);
+        StoreOut(px, fallback, 0.0);
+        return;
+    }
+
+    m1 /= max(wBoxSum, 1e-5);
+    m2 /= max(wBoxSum, 1e-5);
+    vec3 sigma = sqrt(max(m2 - m1 * m1, vec3(0.0)));
+
+    float centerDepthMeters = zC;
+    float reactive = (cb.extra.x > 0.5 && !isWeapon && centerDepthMeters < cb.extra.y)
+        ? clamp(texelFetch(sampler2D(t_reactive, POINT_S), baseRPx, 0).x, 0.0, 1.0)
+        : 0.0;
+    if (isWeapon && !vmJittered) reactive = max(reactive, cb.extra.w);
+
+    float velPx = length((prevUV - uv) * cb.displaySize.xy);
+    float motionT = clamp(velPx * 0.125, 0.0, 1.0);
+
+    vec3 histRaw;
+    float histConf;
+    if (velPx < 0.002) {
+        vec4 hTap = texelFetch(t_history, px, 0);
+        histRaw = safeHdr3(hTap.rgb);
+        histConf = (isnan(hTap.a) || isinf(hTap.a)) ? 0.0 : clamp(hTap.a, 0.0, 1.0);
+    } else if (velPx < 0.25) {
+        vec4 hTap = textureLod(sampler2D(t_history, LINEAR_S), prevUV, 0.0);
+        histRaw = safeHdr3(hTap.rgb);
+        histConf = (isnan(hTap.a) || isinf(hTap.a)) ? 0.0 : clamp(hTap.a, 0.0, 1.0);
+    } else {
+        histRaw = SampleCatmullRom5(t_history, prevUV * cb.displaySize.xy, dTexel, vec2(0.5), cb.displaySize.xy - 0.5);
+        float hA = textureLod(sampler2D(t_history, LINEAR_S), prevUV, 0.0).a;
+        histConf = (isnan(hA) || isinf(hA)) ? 0.0 : clamp(hA, 0.0, 1.0);
+    }
+
+    float still = (1.0 - clamp(velPx * 2.5, 0.0, 1.0)) * (1.0 - clamp(reactive * 2.0, 0.0, 1.0));
+    float lock = still * histConf;
+    float gamma = mix(1.0, mix(max(cb.jitter.w * 1.5, 1.5), 3.0, lock), still);
+    gamma = mix(gamma, 0.85, smoothstep(0.30, 0.90, reactive));
+
+    vec3 aabbMin = mix(min3, minC, motionT);
+    vec3 aabbMax = mix(max3, maxC, motionT);
+    vec3 pad = (max3 - min3) * (0.20 * lock);
+    vec3 boxMin = max(aabbMin - pad, m1 - gamma * sigma);
+    vec3 boxMax = min(aabbMax + pad, m1 + gamma * sigma);
+
+    vec3 histYRaw = RGBToYCoCg(HdrTonemap(histRaw));
+    vec3 histY = ClipToBox(histYRaw, boxMin, boxMax);
+    float boxSpan = max(max3.x - min3.x, 0.02);
+    float clipAmt = clamp(abs(histY.x - histYRaw.x) / (boxSpan + 0.04), 0.0, 1.0);
+
+    float hitW = exp2(-4.0 * minDist2);
+    float alphaWarm = clamp(1.0 - cb.jitter.z, 0.10, 0.22) * mix(0.35, 1.0, hitW);
+    float alphaSteady = mix(0.008, 0.045, hitW);
+    float baseAlpha = mix(alphaWarm, alphaSteady, lock);
+    float reactFloor = smoothstep(0.45, 0.95, reactive) * 0.96;
+    float alpha = clamp(max(mix(baseAlpha, 0.30, motionT) + reactive * 0.65, reactFloor) + clipAmt * 0.35, 0.008, 1.0);
+    if (isWeapon) alpha = max(alpha, 0.15);
+
+    vec3 blended = mix(histY, curY, alpha);
+    vec3 outRgb = HdrInverseTonemap(max(YCoCgToRGB(blended), vec3(0.0)));
+    outRgb = clamp(outRgb, vec3(0.0), vec3(65000.0));
+    if (any(isnan(outRgb))) outRgb = clamp(HdrInverseTonemap(max(YCoCgToRGB(curY), vec3(0.0))), vec3(0.0), vec3(65000.0));
+
+    float decay = clamp(motionT * 0.6 + reactive * 0.85 + clipAmt * 0.75, 0.0, 1.0);
+    float newConf = clamp(histConf * (1.0 - decay) + (0.04 + 0.08 * hitW) * (1.0 - decay), 0.0, 1.0);
+    StoreOut(px, outRgb, newConf);
+}

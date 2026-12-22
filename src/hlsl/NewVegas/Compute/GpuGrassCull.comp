@@ -1,0 +1,267 @@
+// GPU grass: one thread per clump (effects/GpuGrass.cpp). A clump is a game grass tuft (the position, slope, size step and brightness
+// the game placed and packed into its instance table) or, with Density above 1, an extra clump of the same plant beside it on the
+// same slope. The thread keeps the game's own rule for which tufts the early grass draw shows (GrassFirst part 1: only those before
+// the fade start), culls the clump against the view, picks its strand count by distance (fewer, wider strands far away: the strands
+// together keep covering what the card's opaque texels cover), reserves that many records in the near list (5 triangles a strand)
+// or the far list (1 triangle) with ONE atomic, and writes each strand: root, Bezier control and tip (with the wind), width, colour
+// keys and the game's light amounts. The draw that follows reads the counts straight from the indirect arguments written here.
+//
+// Strand shape after NewGrass (core/NewGrass.h, NewGrass.vso.hlsl round 6): roots near the clump's centre, tips inside the card's own
+// silhouette at their height (its alpha edge per band, read from the card texture), lengths LengthMin..1 of the plant's height, bowed
+// out (Bend), drooping when they lean far (Droop). Ideas credited: Ghost of Tsushima's procedural grass (Eric Wohllaib, GDC 2021:
+// GPU-generated blades, hashed variation, fewer blades with distance), Jahrmann & Wimmer 2017 'Responsive Real-Time Grass
+// Rendering' (compute culling, width grows with distance).
+//
+// Build: glslangValidator -V --target-env vulkan1.1 -o GpuGrassCull.spv GpuGrassCull.comp (tools/nvr-dxvk/compile-compute.sh)
+//        glslangValidator -V --target-env vulkan1.1 -DGG_COUNT=1 -o GpuGrassCount.spv GpuGrassCull.comp
+//
+// UNOFFICIAL 2026-11-16 grass-cull (docs/next/GRASS-CULL.md): the strand lists never drop a clump. Before, a clump whose strands did not
+// fit in its list (MaxBlades) was simply not drawn, while its card had already been skipped (KeepCards off): whole grass types gone, which
+// ones depending on how much grass the camera saw. Now a count pass (GG_COUNT 1, the same code up to the strand count) first adds up what
+// every visible clump asks for in each list; this pass then, where a list would overflow, gives every clump its first strand and shares
+// what is left in proportion (fewer, wider strands: the clump keeps its coverage). Lists that fit are drawn exactly as before.
+#version 450
+#extension GL_GOOGLE_include_directive : enable
+#extension GL_EXT_samplerless_texture_functions : require   // (2026-11-17 t_cloud: texelFetch / textureSize on a texture2D)
+#include "GpuGrass.glsl"
+#ifndef GG_COUNT
+#define GG_COUNT 0
+#endif
+
+layout(local_size_x = 64) in;
+
+layout(set = 0, binding = 0, std140) uniform Frame { GG_FRAME_BLOCK } f;
+layout(set = 0, binding = 1, std430) readonly buffer Tufts { vec4 tufts[]; };       // the game's instance records, as uploaded
+layout(set = 0, binding = 2, std430) readonly buffer TuftDraw { uint tuftDraw[]; }; // which draw each tuft came from
+layout(set = 0, binding = 3, std430) readonly buffer Draws { GGDraw draws[]; };
+layout(set = 0, binding = 4, std430) writeonly buffer Blades { GGBlade blades[]; }; // near list [0, cap), far list [cap, 2 cap)
+// UNOFFICIAL 2026-11-17 fast-restart (the tester: "the volumetric cloud shadows do not hit the grass", GPU grass on): the volumetric clouds'
+// shadow map (VolumetricClouds ShadowMap: r the sunlight through the layer, 1 clear), read while f.cloud.w > 0 (ForwardShadows on: the
+// surfaces take the clouds themselves and SunFar leaves them out, so the strands, lit here and in GpuGrass.vert alone, must too)
+layout(set = 0, binding = 7) uniform texture2D t_cloud;
+layout(set = 0, binding = 8, std430) readonly buffer Hiz { vec2 hiz[]; };	// UNOFFICIAL 2026-12-02 Occlusion: prev-frame Hi-Z (far, near)
+layout(push_constant) uniform HizPush {
+    vec4 hizOrigin;     // xyz = curCam - prevCam (rel_prev = rel_cur + xyz), w > 0.5 active
+    vec4 hizSide;       // xyz = prevView.side * fu, w = Ou
+    vec4 hizUp;         // xyz = prevView.up * (-fv), w = Ow
+    vec4 hizFwd;        // xyz = prevView.fwd, w = prevView.n
+    vec4 hizDim;        // x = w0, y = h0
+    uvec4 hizLvl[6];    // x = offset, y = w, z = h
+} pc;
+layout(set = 0, binding = 5, std430) buffer Args {
+    uint nearArgs[4];   // VkDrawIndirectCommand: vertexCount 15, instanceCount (counted here), 0, 0
+    uint farArgs[4];    // vertexCount 3
+    uint stats[8];      // 0 clumps drawn, 1 clumps outside the view, 2 strands written, 3 strands that did not fit, 4 tufts past the fade start,
+                        // 5 clumps given fewer strands than they asked for (a list was full)
+    uint asked[4];      // (2026-11-16, the count pass) strands asked for near / far, clumps near / far
+};
+
+// Includes/Shadow.hlsl CloudSunAt at a camera-relative point (the strands' eye), bilinear by hand (no sampler here): 1 lit.
+float cloudSun(vec3 p) {
+    const vec2 suv = f.cloud.xy + (p.xy - f.cloudLight.xy * p.z) * f.cloud.z;
+    const vec2 edge = min(suv, 1.0 - suv);
+    const float inside = clamp(min(edge.x, edge.y) * 10.0, 0.0, 1.0);
+    const ivec2 size = textureSize(t_cloud, 0);
+    const vec2 q = clamp(suv, 0.0, 1.0) * vec2(size) - 0.5;
+    const ivec2 i0 = ivec2(floor(q));
+    const vec2 w = q - floor(q);
+    const ivec2 last = size - 1;
+    const float a = texelFetch(t_cloud, clamp(i0, ivec2(0), last), 0).r, b = texelFetch(t_cloud, clamp(i0 + ivec2(1, 0), ivec2(0), last), 0).r;
+    const float c = texelFetch(t_cloud, clamp(i0 + ivec2(0, 1), ivec2(0), last), 0).r, d = texelFetch(t_cloud, clamp(i0 + ivec2(1, 1), ivec2(0), last), 0).r;
+    return mix(1.0, mix(mix(a, b, w.x), mix(c, d, w.x), w.y), inside * f.cloud.w);
+}
+
+void main() {
+    const uint tuftCount = uint(f.cam.w);
+    const uint maxClumps = max(uint(ceil(f.fade.z)), 1u);
+    const uint id = gl_GlobalInvocationID.x;
+    if (id >= tuftCount * maxClumps) return;
+    const uint t = id / maxClumps;
+    const uint c = id - t * maxClumps;
+
+    const vec4 inst = tufts[t];
+    const uint di = tuftDraw[t];
+    const GGDraw d = draws[di];
+    uint seed = ggSeed(inst.xy, c * 7919u + 13u);
+
+    // a fractional Density: the last extra clump of a tuft exists with the fraction's chance
+    if (c > 0u && ggRand(seed) >= f.fade.z - float(c)) return;
+
+    vec3 rel = inst.xyz - f.cam.xyz;
+
+    // the early grass draw shows only the tufts before the fade start (the game's metric: length(clip.x, clip.y, clip.w) with the
+    // reversed depth buffer; NVR's GRASS23x00*.vso): the fading ones stay the game's cards, drawn after the land
+    vec4 clip = vec4(dot(f.rows[0].xyz, rel) + f.rows[0].w, dot(f.rows[1].xyz, rel) + f.rows[1].w,
+                     dot(f.rows[2].xyz, rel) + f.rows[2].w, dot(f.rows[3].xyz, rel) + f.rows[3].w);
+    const uint flags = uint(d.scaleMask.w + 0.5);
+    if ((flags & 1u) != 0u && length(vec3(clip.xy, clip.w)) > f.fade.x) {
+        if (GG_COUNT == 0 && c == 0u) atomicAdd(stats[4], 1u);   // (counted once: by the drawing pass)
+        return;
+    }
+
+    // packed per tuft: the slope normal (frac of xyz) and the light scale (frac of w), as the game's grass VS reads them
+    const vec4 fr = fract(inst);
+    const float lightScale = fr.w * 0.75 + 0.25;
+    const vec3 orient = normalize((fr.xyz - 0.5) * 2.0 + vec3(0.0, 0.0, 1e-4));
+    const vec3 up = (flags & 2u) != 0u ? normalize(vec3(0.0, 0.0, 1.0) + orient) : vec3(0.0, 0.0, 1.0);
+    const vec3 scale = (0.01 * inst.w) * d.scaleMask.xyz + 1.0;
+
+    // an extra clump stands beside its tuft, on the tuft's slope (the ground's tangent plane there)
+    if (c > 0u) {
+        float r = f.fade.w * sqrt(ggRand(seed));
+        float a = ggRand(seed) * 6.2831853;
+        vec2 o = vec2(cos(a), sin(a)) * r;
+        rel += vec3(o, -(orient.x * o.x + orient.y * o.y) / max(orient.z, 0.3));
+    }
+
+    const float plantH = d.shape.x * scale.z * f.shape.x * (c > 0u ? 0.8 + 0.4 * ggRand(seed) : 1.0);
+    const float halfW = d.shape.y * scale.x;
+
+    // outside the view (the side planes; a margin for the sway): nothing
+    const vec3 centre = rel + up * (plantH * 0.5);
+    const float radius = max(plantH, halfW * f.shape2.x) + 64.0;
+    for (int i = 0; i < 4; i++) {
+        if (dot(f.planes[i].xyz, centre) + f.planes[i].w < -radius) {
+            if (GG_COUNT == 0) atomicAdd(stats[1], 1u);
+            return;
+        }
+    }
+
+    // UNOFFICIAL 2026-12-02 Occlusion: conservative GPU Hi-Z cull using previous frame's grid
+    if (pc.hizOrigin.w > 0.5) {
+        const vec3 pRel = centre + pc.hizOrigin.xyz;
+        bool zOk = true;
+        float umin = 1e9, umax = -1e9, wmin = 1e9, wmax = -1e9, zmin = 1e30;
+        const float zNear = max(pc.hizFwd.w, 1.0) + 1.0;
+        for (int k = 0; k < 8; k++) {
+            const vec3 off = vec3((k & 1) != 0 ? radius : -radius, (k & 2) != 0 ? radius : -radius, (k & 4) != 0 ? radius : -radius);
+            const vec3 q = pRel + off;
+            const float z = dot(q, pc.hizFwd.xyz);
+            if (z < zNear) { zOk = false; break; }
+            const float iz = 1.0 / z;
+            const float u = dot(q, pc.hizSide.xyz) * iz + pc.hizSide.w;
+            const float w = dot(q, pc.hizUp.xyz) * iz + pc.hizUp.w;
+            umin = min(umin, u); umax = max(umax, u);
+            wmin = min(wmin, w); wmax = max(wmax, w);
+            zmin = min(zmin, z);
+        }
+        if (zOk && umin >= 0.0 && umax <= pc.hizDim.x && wmin >= 0.0 && wmax <= pc.hizDim.y) {
+            const int w0 = int(pc.hizDim.x), h0 = int(pc.hizDim.y);
+            int i0 = max(int(floor(umin - 1.0)), 0), i1 = min(int(floor(umax + 1.0)), w0 - 1);
+            int j0 = max(int(floor(wmin - 1.0)), 0), j1 = min(int(floor(wmax + 1.0)), h0 - 1);
+            int L = 0;
+            while (L < 5 && ((i1 >> L) - (i0 >> L) > 2 || (j1 >> L) - (j0 >> L) > 2)) L++;
+            const uint base = pc.hizLvl[L].x, lw = pc.hizLvl[L].y;
+            const float limit = zmin - (20.0 + zmin * 0.01);
+            bool cov = true;
+            for (int y = j0 >> L; y <= (j1 >> L) && cov; y++) {
+                for (int x = i0 >> L; x <= (i1 >> L); x++) {
+                    if (!(hiz[base + uint(y) * lw + uint(x)].x < limit)) { cov = false; break; }
+                }
+            }
+            if (cov) {
+                if (GG_COUNT == 0) atomicAdd(stats[1], 1u);
+                return;
+            }
+        }
+    }
+
+    // strands: all of them up to LodNear, falling to the far count at LodFar; the share for a sparse card; 5 triangles each nearer
+    // than DetailDistance (the near list), 1 farther (the far list)
+    const float dist = length(rel);
+    const float s = clamp((dist - f.lod.x) * f.lod.y, 0.0, 1.0);
+    const float kf = max(mix(f.lod.z, f.lod.w, s) * d.sun.w, 1.0);
+    const uint k = uint(ceil(kf));
+    const bool far = dist >= f.shape3.w;
+    const uint cap = uint(f.misc.y);
+#if GG_COUNT
+    // the count pass: what this clump asks of its list, nothing else
+    atomicAdd(asked[far ? 1 : 0], k);
+    atomicAdd(asked[far ? 3 : 2], 1u);
+    return;
+#else
+    // 2026-11-16: a list that would overflow (the count pass's sums): every clump keeps its first strand, the rest is shared in proportion.
+    // With s = (cap - 2 C) / (T - C) (T strands asked, C clumps) the reservations ceil(1 + (kf - 1) s) add up to at most cap.
+    float kfUse = kf;
+    {
+        const uint askedT = asked[far ? 1 : 0], askedC = asked[far ? 3 : 2];
+        if (askedT > cap && kf > 1.0) {
+            const float share = 2u * askedC < cap ? float(cap - 2u * askedC) / float(max(askedT - askedC, 1u)) : 0.0;
+            kfUse = 1.0 + (kf - 1.0) * clamp(share, 0.0, 1.0);
+            atomicAdd(stats[5], 1u);
+        }
+    }
+    const uint kUse = uint(ceil(kfUse));
+
+    uint base = far ? atomicAdd(farArgs[1], kUse) : atomicAdd(nearArgs[1], kUse);
+    atomicAdd(stats[0], 1u);
+    if (base >= cap) { atomicAdd(stats[3], kUse); return; }
+    const uint count = min(kUse, cap - base);
+    if (count < kUse) atomicAdd(stats[3], kUse - count);
+    atomicAdd(stats[2], count);
+    base += far ? cap : 0u;
+
+    // Width: the strands of a clump together cover Coverage x the card's opaque area (so fewer strands far away are wider and the
+    // field keeps its density), never thinner than the narrowest strand in pixels at this distance (no shimmer of sub-pixel strands).
+    const float meanLen = 0.5 * (1.0 + f.shape.z);
+    const float area = d.ambient.w * scale.x * scale.z * f.shape.y;
+    const float coverWidth = area / max(kfUse * plantH * meanLen * 0.66, 1.0);
+    const float pixelWidth = f.shape3.y * dist * f.shape3.z;
+
+    // the game's sway for this tuft: its phase from the tuft's place, its size from the weather (WindData), the card's weight by height
+    float phase = (inst.x + inst.y) * 0.0078125 + f.wind.w;
+    phase = fract(phase * 0.159154937 + 0.5) * 6.28318548 - 3.14159274;
+    const bool fieldWind = dot(f.lanes.xy, f.lanes.xy) > 0.0;
+
+    // the sun term exactly as the game lights its cards (the packed slope normal, the light scale, the grass dimmer)
+    float sunAmount = clamp(dot(orient, f.sunDir.xyz), 0.0, 1.0) * lightScale * f.sunDir.w;
+    if (f.cloud.w > 0.0) sunAmount *= cloudSun(rel);   // (2026-11-17) the clouds' shadow at the clump, ForwardShadows on
+    const uint lightPacked = packHalf2x16(vec2(lightScale, sunAmount));
+
+    for (uint i = 0u; i < count; i++) {
+        uint bs = ggSeed(inst.xy + vec2(float(c) * 3.7, float(c) * 1.9), i * 2654435761u + 1u);
+        const float h1 = ggRand(bs), h2 = ggRand(bs), h3 = ggRand(bs), h4 = ggRand(bs), h5 = ggRand(bs);
+        const float keep = clamp(kfUse - float(i), 0.0, 1.0);   // the last strand of a fractional count shrinks away (no popping)
+
+        const float len = mix(f.shape.z, 1.0, h1);
+        const float height = max(plantH * len * keep, 0.5);
+        // the tip lands inside the card's silhouette at that height: between half of and TipReach x its alpha edge
+        const float hb = len * 4.0 - 0.5;
+        const float rsil = hb < 1.0 ? mix(d.ramp[0].w, d.ramp[1].w, clamp(hb, 0.0, 1.0))
+                         : hb < 2.0 ? mix(d.ramp[1].w, d.ramp[2].w, hb - 1.0)
+                                    : mix(d.ramp[2].w, d.ramp[3].w, clamp(hb - 2.0, 0.0, 1.0));
+        const float rTip = halfW * rsil * f.shape2.x * (0.5 + 0.5 * h3);
+        const float ang = h2 * 6.2831853;
+        const vec3 away = vec3(cos(ang), sin(ang), 0.0);
+        const vec3 outDir = normalize(away - up * dot(away, up));
+        const vec3 side = normalize(cross(up, outDir));
+        const vec3 root = rel + outDir * (halfW * f.shape.w * h4);
+
+        // wind at the tip, as the card moves at that height (the game's sway, or the field wind), plus a flutter across
+        const float weight = clamp(d.shape.z + d.shape.w * height / scale.z, 0.0, 1.0);
+        const vec3 flutter = side * (sin(phase * 2.3 + h2 * 6.2831853) * f.wind.z * f.shape3.x * weight);
+        vec3 wind = fieldWind
+            ? ggWindMove(inst, f.lanes, f.misc.x, sin(phase), f.wind, weight, height)
+            : vec3(f.wind.xy * (sin(phase + h1 * 1.5) * f.wind.z * weight), 0.0);
+        wind += flutter;
+
+        // the Bezier: up and out to the tip on the silhouette, bowed (Bend), a far-leaning strand dropping its tip (Droop)
+        const float droop = f.shape2.z * clamp(rTip / height - 0.5, 0.0, 1.0) * height;
+        const vec3 tip = up * (height - droop) + outDir * rTip + wind;
+        const vec3 ctrl = up * (height * 0.6) + outDir * (rTip * f.shape2.w) + wind * 0.3;
+        const float width = max(coverWidth * (0.6 + 0.8 * h4) * keep, pixelWidth);
+
+        const uint angleQ = uint(h2 * 63.0 + 0.5) & 63u;
+        const uint seedQ = uint(h5 * 63.0 + 0.5) & 63u;
+        const uint lenQ = uint(len * 255.0 + 0.5) & 255u;
+
+        GGBlade b;
+        b.a = vec4(root, width);
+        b.tip = tip;
+        b.packed = (di & 0xFFFu) | (angleQ << 12) | (seedQ << 18) | (lenQ << 24);
+        b.ctrl = ctrl;
+        b.light = lightPacked;
+        blades[base + i] = b;
+    }
+#endif
+}

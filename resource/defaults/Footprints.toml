@@ -1,0 +1,8 @@
+[_Shaders.Footprints.Main]
+Enabled = true                      # UNOFFICIAL (2026-12-09), live: footprints from the feet themselves. A print falls where each foot lands, pointing the way that foot points (walking backwards or sideways leaves the right prints), for snow, blood and sand. Off: the old prints (one per stride, pointing the way you last moved).
+Shape = true                        # UNOFFICIAL (2026-12-09), live: the prints take the outline of the boots or feet you wear, read from the worn meshes. Off (or nothing readable): the drawn boot shape.
+Sand = true                         # UNOFFICIAL (2026-12-09), live, needs DeferredRenderer: your prints press into bare outdoor ground (dirt and sand, not grass); they fade after a while. Runs even with World surface detail off.
+SandStrength = 1.0                  # [0.0-3.0] UNOFFICIAL (2026-12-09), live: how deep the prints in the ground look.
+SandFadeSeconds = 90.0              # [5.0-3600.0] UNOFFICIAL (2026-12-09), live: real seconds until a print in the ground has faded away (the newest 48 are kept).
+Log = false                          # UNOFFICIAL (2026-12-09), live, test only: writes each step (foot, heading, facing) and each sole read to the log.
+

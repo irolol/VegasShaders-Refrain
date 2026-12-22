@@ -1,0 +1,106 @@
+nvr-sm6 1
+source VolumetricFog.fx.hlsl technique DedicatedFog pass 1 entry DedicatedFogCombine(false) vs FrameVS
+defines NVR_SM6=1 PHYSICAL_SKY_ON=0
+hash 887ebb2c49e669ea Effects/VolumetricFog.fx.hlsl
+hash f7533f7fd08f5119 Effects/Includes/Helpers.hlsl
+hash 157512b34669468a Effects/Includes/Depth.hlsl
+hash 8dc813f71e1582da Effects/Includes/RenderRect.hlsl
+hash 86c5fd833e0171af Effects/Includes/Shadows.hlsl
+hash d30fed4c35d4604d Effects/Includes/Sky.hlsl
+hash 949e22a95c815740 Effects/Includes/Normals.hlsl
+hash 7760cb3a937c1287 Effects/Includes/SkyTake.hlsl
+hash 9e95da808ffdbd24 Effects/Includes/InteriorShadowApply.hlsl
+const TESR_FogWeatherColor 0 16 float4
+const TESR_FogData 16 16 float4
+const TESR_ReciprocalResolution 32 16 float4
+const TESR_GameTime 48 16 float4
+const TESR_SmoothedSunDir 64 16 float4
+const TESR_SunPosition 80 16 float4
+const TESR_SunColor 96 16 float4
+const TESR_SunDiskColor 112 16 float4
+const TESR_SunAmbient 128 16 float4
+const TESR_FogHorizonColor 144 16 float4
+const TESR_FogSkyLowColor 160 16 float4
+const TESR_FogSkyColor 176 16 float4
+const TESR_SkyData 192 16 float4
+const TESR_SunsetColor 208 16 float4
+const TESR_SunAmount 224 16 float4
+const TESR_PBRData 240 16 float4
+const TESR_SkyIrradiance 256 144 float4[9]
+const TESR_SkyIrradianceGame 400 144 float4[9]
+const TESR_ShadowCameraToLightTransformNear 544 64 float4x4
+const TESR_ShadowCameraToLightTransformMiddle 608 64 float4x4
+const TESR_ShadowCameraToLightTransformFar 672 64 float4x4
+const TESR_ShadowCameraToLightTransformLod 736 64 float4x4
+const TESR_ShadowNearCenter 800 16 float4
+const TESR_ShadowMiddleCenter 816 16 float4
+const TESR_ShadowFarCenter 832 16 float4
+const TESR_ShadowLodCenter 848 16 float4
+const TESR_ShadowFormatData 864 16 float4
+const TESR_ShadowBlur 880 16 float4
+const TESR_ShadowFade 896 16 float4
+const TESR_VolumetricFogDensity 912 16 float4
+const TESR_VolumetricFogShape 928 16 float4
+const TESR_VolumetricFogWind 944 16 float4
+const TESR_VolumetricFogScatter 960 16 float4
+const TESR_VolumetricFogWeather 976 16 float4
+const TESR_VolumetricFogAerial 992 16 float4
+const TESR_VolumetricFogAerialTint 1008 16 float4
+const TESR_VolumetricFogDistant 1024 16 float4
+const TESR_VolumetricFogGlobal 1040 16 float4
+const TESR_VolumetricFogNight 1056 16 float4
+const TESR_VolumetricFogNightScatter 1072 16 float4
+const TESR_VolumetricFogSun 1088 16 float4
+const TESR_VolumetricFogNightTint 1104 16 float4
+const TESR_RenderScale 1120 16 float4
+const TESR_ProjectionTransform 1136 64 float4x4
+const TESR_InvProjectionTransform 1200 64 float4x4
+const TESR_ViewTransform 1264 64 float4x4
+const TESR_InvViewTransform 1328 64 float4x4
+const TESR_DepthConstants 1392 16 float4
+const TESR_CameraData 1408 16 float4
+const TESR_CameraPosition 1424 16 float4
+const NVR_FogGridFlags 1440 16 float4
+const TESR_VolumetricLightData 1456 16 float4
+const TESR_VolumetricLightData2 1472 16 float4
+const TESR_VolumetricLightGridLayout 1488 16 float4
+const TESR_VolumetricLightGridData 1504 16 float4
+const TESR_VolumetricFogLamps 1520 16 float4
+const TESR_VolumetricFogLow 1536 16 float4
+const TESR_VolumetricFogHigh 1552 16 float4
+const TESR_VolumetricFogSimple 1568 16 float4
+const TESR_VolumetricFogBlend 1584 16 float4
+const TESR_VolumetricFogHeight 1600 16 float4
+const TESR_VolumetricFogData 1616 16 float4
+const NVR_FogLayout 1632 16 float4
+const NVR_CompositeFlags 1648 16 float4
+const NVR_CompositeAOTexel 1664 16 float4
+const TESR_ShadowData 1680 16 float4
+const TESR_WaterSettings 1696 16 float4
+const TESR_AmbientOcclusionAOData 1712 16 float4
+const TESR_AmbientOcclusionData 1728 16 float4
+const NVR_SunFarFlags 1744 16 float4
+ubo 2 0 1760
+texture TESR_SourceBuffer 0 2D 0 used
+texture TESR_RenderedBuffer 1 2D 1 unused
+texture TESR_DepthBuffer 2 2D 0 used
+texture TESR_ShadowAtlas 3 2D 0 used
+texture NVR_FogNoise 4 3D 2 used
+texture TESR_NormalsBuffer 5 2D 0 used
+texture NVR_FogGrid 6 2D 3 used
+texture NVR_FogSkyCoverage 7 2D 1 used
+texture NVR_FogLamps 8 2D 1 used
+texture TESR_PointShadowBuffer 9 2D 0 unused
+texture NVR_FogBuffer 10 2D 1 used
+texture NVR_FogBufferAdd 11 2D 1 used
+texture NVR_AOBuffer 12 2D 3 unused
+texture NVR_SkyVis 13 2D 1 unused
+texture NVR_SunFar 14 2D 1 unused
+sampler 0 LINEAR_MIPMAPS CLAMP
+sampler 1 NEAREST CLAMP
+sampler 2 LINEAR_MIPMAPS WRAP
+sampler 3 LINEAR CLAMP
+vs FrameVS
+states 0
+push 16
+targets 1

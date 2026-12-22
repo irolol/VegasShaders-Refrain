@@ -1,0 +1,229 @@
+#version 460
+// UNOFFICIAL 2026-11-07 (ptaaa-fog) RT fog visibility ([Shaders.VolumetricLight.RT], core\RtFogVisibility.cpp; docs\next\RT-PATH-TRACING.md
+// "ptaaa-fog"): the sun's visibility in the AIR, per cell of the volumetric light's froxel grid, traced against the helper's scene
+// instead of read from the cascaded shadow maps. The froxel grid (Effects\VolumetricLight.fx.hlsl GridLightPS) is one column per 16 x 16
+// screen pixels, 64 slices deep out to MaxDistance (slice s's near side at MaxDistance (s / 64)^2), its slices in one 2D image as 8 x 8 tiles
+// of columns x rows (slice z in tile (z mod 8, z / 8)). This pass writes the same layout texel for texel: GridLightPS reads the cell's
+// visibility at its own texel (and the march, Froxels off, looks it up by position), so the shafts and the fog's sun shading (FogVolume:
+// the grid's a channel) follow the traced shadows: far geometry the cascades end before, alpha-tested cards, actors, the far LOD (mask 0x80)
+// and the same casters the RT sun shadows and the path tracer see.
+// Runs in the 64-bit helper (NvrRtHelper.exe; the binding layout is the helper's: FORK-RT-CORE.md), one thread per cell.
+//   rays.x rays per cell: points in the cell (a rank-1 lattice across the column, stratified in depth; one ray: the cell's centre), each
+//          one ray toward the sun (TerminateOnFirstHit; alpha-tested casters as candidates, decals never block: rtAlphaPassShadow);
+//          the cell's value = the share of them that reach the sun. A point inside a solid (under the ground, in a wall) meets the back
+//          face at once: shadowed, as the cascades have it.
+//   trace.y 1: the points move every frame (a Cranley-Patterson shift per cell and frame) and rays.y > 0 blends in last frame's value at
+//          the cell's centre, reprojected through last frame's camera (trilinear in the old grid): the cells' values converge to the
+//          fraction of the cell that sees the sun (soft shaft edges, no binary steps) at a few rays a cell and frame. A cell that moved
+//          a whole cell or more in the grid since last frame keeps at most trace.w of it (the resampling blurs, a moving edge lags).
+//   Cells farther than forward.w (the RT range) from the eye: 1 (the game fades to the cascades over the last FadeLength there).
+// Output: R16F visibility 0 .. 1 (binding 2); binding 3 last frame's output (the ping-pong pair; read only when rays.y > 0).
+// Compile: glslangValidator -V --target-env vulkan1.2 -o RtFogVisibility.spv RtFogVisibility.comp
+#extension GL_EXT_ray_query : require
+#extension GL_GOOGLE_include_directive : enable
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(set = 0, binding = 0) uniform accelerationStructureEXT scene;
+layout(set = 0, binding = 1, std140) uniform Pass {
+	vec4 grid;          // x columns, y rows (the froxel grid's; the image is 8 x 8 tiles of them), z slices (64), w MaxDistance (the last slice's far side, planar depth)
+	vec4 forward;       // xyz camera forward (scene space, unit), w the RT range (distance from the eye; farther cells: 1)
+	vec4 right;         // xyz camera right / projection[0][0]
+	vec4 up;            // xyz camera up / projection[1][1]
+	vec4 origin;        // xyz the eye in scene space (RtCore::Eye(): 0), w the frame (the points' shift)
+	vec4 sun;           // xyz toward the sun (scene space, unit; the moon at night, as the cascades), w 1: it casts shadows this frame
+	vec4 rays;          // x rays per cell (1-8), y last frame's weight (0: no history this frame), z cull mask, w 1: alpha-tested casters tested (binding 4 the atlas)
+	vec4 trace;         // x ray length, y 1: the points move every frame (0: fixed points), z debug (1: no history, the frame's own rays),
+	                    // w the largest history weight of a cell that moved a whole cell since last frame (TemporalMoving)
+	vec4 prevForward;   // last frame's camera: xyz forward (unit), w its MaxDistance
+	vec4 prevRight;     // xyz right * projection[0][0] (onto NDC x), w its columns
+	vec4 prevUp;        // xyz up * projection[1][1] (onto NDC y), w its rows
+	vec4 prevOrigin;    // xyz last frame's eye in this frame's scene space (camera then - camera now), w unused
+	// UNOFFICIAL 2026-11-13 (rtvol2) ExpandedClouds ([Shaders.VolumetricLight.RT] Expanded): the volumetric clouds' shadow map (binding 5) in
+	// the air's visibility, as RtSunShadow.comp cloudTransmittance reads it. cloud.x 0 = none (binding 5 not bound, never read): as before.
+	vec4 cloud;         // x strength, y map width (m), z map size (texels), w cloud base (m)
+	vec4 cloudCentre;   // xy the map's centre (m, on the cloud base), z metres per unit (1 / 70), w unused
+	vec4 cloudLight;    // xyz the light the map was drawn along (z >= 0.25), w unused
+	vec4 camera;        // xyz the camera's world position (units): the scene is camera relative; w > 0.5: binding 6 holds tileDepthImage
+} p;
+layout(set = 0, binding = 2, rg16f) uniform writeonly image2D visibilityImage;
+layout(set = 0, binding = 3, rg16f) uniform readonly image2D historyImage;
+layout(set = 0, binding = 4, r16f) uniform readonly image2D alphaAtlas;      // RtCore::AlphaAtlasImage() (or a stand-in, rays.w 0)
+layout(set = 0, binding = 5, rgba16f) uniform readonly image2D cloudImage;   // (rtvol2) the clouds' shadow map, red = sunlight let through (cloud.x > 0)
+layout(set = 0, binding = 6, r32f) uniform readonly image2D tileDepthImage;  // Experimental fork: per-column farthest linear depth (VolumetricLightTileDepth)
+#define RT_ALPHA_ATLAS alphaAtlas
+#include "RtAlpha.glsl"
+
+// Planar depth of slice coordinate s (0 .. 64; VolumetricLight.fx.hlsl GridDepth)
+float gridDepth(float s, float maxDistance) { s /= 64.0; return maxDistance * s * s; }
+
+// The scene-space direction through screen uv whose point at planar depth d is origin + direction * d (Depth.hlsl toWorld)
+vec3 viewRay(vec2 uv) { return p.forward.xyz + p.right.xyz * (2.0 * uv.x - 1.0) - p.up.xyz * (2.0 * uv.y - 1.0); }
+
+// Sample k of n in the cell, as (column uv offset in cells, depth share of the slice): n = 1 the centre (0.5, 0.5, 0.5)
+vec3 cellPoint(int k, int n, ivec3 cell) {
+	vec3 o = vec3(fract(0.5 + float(k) * 0.7548777), fract(0.5 + float(k) * 0.5698403), (float(k) + 0.5) / float(n));
+	if (p.trace.y > 0.5) {
+		const float h = fract(52.9829189 * fract(0.06711056 * float(cell.x + 13 * cell.z) + 0.00583715 * float(cell.y + 29 * cell.z)));
+		const vec3 j = fract(vec3(h, fract(h * 1.618034), fract(h * 2.236068)) + p.origin.w * vec3(0.7548777, 0.5698403, 0.6180340));
+		o.xy = fract(o.xy + j.xy);
+		o.z = (float(k) + j.z) / float(n);
+	}
+	return o;
+}
+
+// One ray toward the sun from a scene-space point: 1 free, 0 blocked
+float sunRay(vec3 position) {
+	const bool testAlpha = p.rays.w > 0.5;
+	// (ptaaa-hangfix) a ray that is not finite (the constants' sun or range, a NaN point) is not traced: lit, as past the RT range. Sane
+	// rays: unchanged
+	const vec3 a = abs(position) + abs(p.sun.xyz);
+	if (!(a.x < 1.0e30 && a.y < 1.0e30 && a.z < 1.0e30 && dot(p.sun.xyz, p.sun.xyz) > 1.0e-12 && p.trace.x >= 0.0 && p.trace.x < 1.0e30)) return 1.0;
+	const vec3 dEye = position - p.origin.xyz;
+	const uint cullMask = (uint(p.rays.z) & (testAlpha ? 0xFFu : 0xEFu)) & (dot(dEye, dEye) < 6400.0 ? ~0x01u : 0xFFu);
+	rayQueryEXT q;
+	rayQueryInitializeEXT(q, scene, gl_RayFlagsTerminateOnFirstHitEXT | (testAlpha ? 0u : gl_RayFlagsOpaqueEXT),
+		cullMask, position, 0.0, p.sun.xyz, p.trace.x);
+	// (2026-11-07 rtgap-decals) a shadow ray: decals (NVR_RT_CUSTOM_DECAL) never block it (RtAlpha.glsl rtAlphaPassShadow)
+	// (ptaaa-hangfix) at most 256 candidates (rayQueryTerminateEXT: a confirmed one still blocks); a sun ray meets a few dozen at most
+	uint candidates = 0u;
+	while (rayQueryProceedEXT(q))
+		if (++candidates > 256u) { rayQueryTerminateEXT(q); break; }
+		else if (rayQueryGetIntersectionTypeEXT(q, false) == gl_RayQueryCandidateIntersectionTriangleEXT &&
+			rtAlphaPassShadow(rayQueryGetIntersectionInstanceCustomIndexEXT(q, false), rayQueryGetIntersectionInstanceIdEXT(q, false), rayQueryGetIntersectionPrimitiveIndexEXT(q, false),
+				rayQueryGetIntersectionBarycentricsEXT(q, false)))
+			rayQueryConfirmIntersectionEXT(q);
+	return rayQueryGetIntersectionTypeEXT(q, true) != gl_RayQueryCommittedIntersectionNoneEXT ? 0.0 : 1.0;
+}
+
+// UNOFFICIAL 2026-11-13 (rtvol2) ExpandedClouds: the sunlight the clouds let through to a scene-space point, times their strength
+// (RtSunShadow.comp cloudTransmittance: the map where the light from the point meets the cloud base, bilinear, 1 outside it faded in over
+// its last tenth). Only called with cloud.x > 0.
+float cloudTransmittance(vec3 position) {
+	const vec3 world = (p.camera.xyz + position) * p.cloudCentre.z;
+	const vec2 q = world.xy + p.cloudLight.xy * ((p.cloud.w - world.z) / p.cloudLight.z);
+	const vec2 suv = (q - p.cloudCentre.xy) / p.cloud.y + 0.5;
+	const vec2 edge = min(suv, 1.0 - suv);
+	const float inside = clamp(min(edge.x, edge.y) * 10.0, 0.0, 1.0);
+	if (inside <= 0.0) return 1.0;
+	const int n = int(p.cloud.z);
+	const vec2 t = suv * p.cloud.z - 0.5;
+	const ivec2 i0 = ivec2(floor(t));
+	const vec2 f = t - vec2(i0);
+	const float a = imageLoad(cloudImage, clamp(i0, ivec2(0), ivec2(n - 1))).r;
+	const float b = imageLoad(cloudImage, clamp(i0 + ivec2(1, 0), ivec2(0), ivec2(n - 1))).r;
+	const float c = imageLoad(cloudImage, clamp(i0 + ivec2(0, 1), ivec2(0), ivec2(n - 1))).r;
+	const float d = imageLoad(cloudImage, clamp(i0 + ivec2(1, 1), ivec2(0), ivec2(n - 1))).r;
+	return mix(1.0, mix(1.0, mix(mix(a, b, f.x), mix(c, d, f.x), f.y), inside), clamp(p.cloud.x, 0.0, 1.0));
+}
+
+// Helper: read one cell (r = visibility, g = 1 traced / 0 occluded-skipped) from historyImage
+vec2 historyLoad(ivec3 t, ivec2 size) {
+	t = clamp(t, ivec3(0), ivec3(size - 1, 63));
+	return imageLoad(historyImage, ivec2(t.z % 8, t.z / 8) * size + t.xy).rg;
+}
+
+// Last frame's value at a scene-space point: skipped-cell-aware trilinear + 1D Catmull-Rom sharpening
+// along X/Y/Z clamped to the 8-corner AABB (eliminates trilinear smearing on camera pans and stale occluded bleed).
+bool history(vec3 position, ivec3 cell, out float value, out float moved) {
+	value = 0.0;
+	moved = 0.0;
+	const vec3 q = position - p.prevOrigin.xyz;
+	const float planar = dot(q, p.prevForward.xyz);
+	if (!(planar > 0.01) || planar > p.prevForward.w) return false;
+	const vec2 ndc = vec2(dot(q, p.prevRight.xyz), dot(q, p.prevUp.xyz)) / planar;
+	const vec2 uv = vec2(ndc.x * 0.5 + 0.5, 0.5 - 0.5 * ndc.y);
+	if (any(lessThan(uv, vec2(0.0))) || any(greaterThan(uv, vec2(1.0)))) return false;
+	const ivec2 size = ivec2(p.prevRight.w, p.prevUp.w);
+	const vec3 g = vec3(uv * vec2(size), sqrt(planar / p.prevForward.w) * 64.0) - 0.5;   // texel / slice centres at k + 0.5
+	moved = length(g - vec3(cell));
+	const ivec3 base = ivec3(floor(g));
+	const vec3 f = g - vec3(base);
+	float sum = 0.0;
+	float lo = 1.0, hi = 0.0;
+	for (int c = 0; c < 8; c++) {
+		const ivec3 o = ivec3(c & 1, (c >> 1) & 1, c >> 2);
+		const vec2 h = historyLoad(base + o, size);
+		if (h.g < 0.5) return false;   // occluded/skipped cell last frame: use fresh rays instead of stale history
+		const float w = (o.x == 1 ? f.x : 1.0 - f.x) * (o.y == 1 ? f.y : 1.0 - f.y) * (o.z == 1 ? f.z : 1.0 - f.z);
+		sum += w * h.r;
+		lo = min(lo, h.r);
+		hi = max(hi, h.r);
+	}
+	// Lightweight 6-tap axis Catmull-Rom sharpening correction (prevents multi-frame trilinear blur when camera moves)
+	if (moved > 0.02 && hi > lo + 1e-4) {
+		const ivec3 ctr = clamp(ivec3(round(g)), ivec3(0), ivec3(size - 1, 63));
+		float sharp = 0.0;
+		// Catmull-Rom negative lobe weights at outer taps (-1, +2) for fractional offset t:
+		// w0 = -0.5 * t * (1 - t)^2, w3 = -0.5 * t^2 * (1 - t); add correction relative to local center
+		const vec3 w0 = -0.5 * f * (1.0 - f) * (1.0 - f);
+		const vec3 w3 = -0.5 * f * f * (1.0 - f);
+		const vec2 xm = historyLoad(ivec3(base.x - 1, ctr.yz), size);
+		const vec2 xp = historyLoad(ivec3(base.x + 2, ctr.yz), size);
+		if (xm.g > 0.5 && xp.g > 0.5) sharp += w0.x * (xm.r - sum) + w3.x * (xp.r - sum);
+		const vec2 ym = historyLoad(ivec3(ctr.x, base.y - 1, ctr.z), size);
+		const vec2 yp = historyLoad(ivec3(ctr.x, base.y + 2, ctr.z), size);
+		if (ym.g > 0.5 && yp.g > 0.5) sharp += w0.y * (ym.r - sum) + w3.y * (yp.r - sum);
+		const vec2 zm = historyLoad(ivec3(ctr.xy, base.z - 1), size);
+		const vec2 zp = historyLoad(ivec3(ctr.xy, base.z + 2), size);
+		if (zm.g > 0.5 && zp.g > 0.5) sharp += w0.z * (zm.r - sum) + w3.z * (zp.r - sum);
+		sum = clamp(sum + sharp, lo, hi);
+	}
+	value = sum;
+	return true;
+}
+
+void main() {
+	const ivec2 texel = ivec2(gl_GlobalInvocationID.xy);
+	const ivec2 size = ivec2(p.grid.xy);
+	if (texel.x >= size.x * 8 || texel.y >= size.y * 8)
+		return;
+	const ivec2 tile = texel / size;
+	const ivec3 cell = ivec3(texel - tile * size, tile.y * 8 + tile.x);
+	const float near = gridDepth(float(cell.z), p.grid.w), far = gridDepth(float(cell.z) + 1.0, p.grid.w);
+
+	// Experimental fork (RayEngine FogTileDepth + FogLight F4e):
+	// 1) Skip all sun rays for froxels strictly behind the 3x3 widened max depth (with 1-slice trilinear safety margin).
+	// 2) Clamp jittered sample depth in front of this column's farthest surface so wall-straddling froxels never sample inside solids.
+	float sampleFar = far;
+	if (p.camera.w > 0.5) {
+		const float ownFarthest = imageLoad(tileDepthImage, cell.xy).r;
+		float nearFarthest = ownFarthest;
+		for (int dy = -1; dy <= 1; dy++) {
+			for (int dx = -1; dx <= 1; dx++) {
+				if (dx == 0 && dy == 0) continue;
+				const ivec2 at = clamp(cell.xy + ivec2(dx, dy), ivec2(0), size - 1);
+				nearFarthest = max(nearFarthest, imageLoad(tileDepthImage, at).r);
+			}
+		}
+		const float cullDepth = cell.z > 0 ? gridDepth(float(cell.z) - 1.0, p.grid.w) : 0.0;
+		if (cullDepth > nearFarthest) {
+			imageStore(visibilityImage, texel, vec4(1.0, 0.0, 0.0, 0.0));
+			return;
+		}
+		if (ownFarthest < far) {
+			sampleFar = clamp(ownFarthest, near + 1.0, far);
+		}
+	}
+
+	float result = 1.0;
+	if (p.sun.w > 0.5) {
+		const int n = clamp(int(p.rays.x + 0.5), 1, 8);
+		float lit = 0.0;
+		for (int k = 0; k < n; k++) {
+			const vec3 o = cellPoint(k, n, cell);
+			const vec3 position = p.origin.xyz + viewRay((vec2(cell.xy) + o.xy) / p.grid.xy) * mix(near, sampleFar, o.z);
+			float v = length(position - p.origin.xyz) > p.forward.w ? 1.0 : sunRay(position);
+			if (p.cloud.x > 0.0 && v > 0.0) v *= cloudTransmittance(position);	// (rtvol2) ExpandedClouds; cloud.x 0: as before
+			lit += v;
+		}
+		result = lit / float(n);
+	}
+	if (p.rays.y > 0.0 && p.trace.z < 0.5) {
+		// the cell's centre in the grid's own coordinates (slice coordinate z + 0.5: a still camera reads its own cell back exactly)
+		float last, moved;
+		if (history(p.origin.xyz + viewRay((vec2(cell.xy) + 0.5) / p.grid.xy) * gridDepth(float(cell.z) + 0.5, p.grid.w), cell, last, moved))
+			result = mix(result, last, mix(p.rays.y, min(p.rays.y, p.trace.w), clamp(moved, 0.0, 1.0)));
+	}
+	imageStore(visibilityImage, texel, vec4(result, 1.0, 0.0, 0.0));
+}

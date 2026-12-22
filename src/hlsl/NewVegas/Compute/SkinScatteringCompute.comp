@@ -1,0 +1,158 @@
+// UNOFFICIAL: Bounded-AABB Vulkan compute port of SkinScattering.frag (both separable passes).
+// Dispatched only over the screen-space bounding box of visible skin geometry.
+#version 450
+#extension GL_GOOGLE_include_directive : enable
+#extension GL_EXT_samplerless_texture_functions : require
+#include "Common.glsl"
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+#define SAMPLES 21
+#define farZ (cb.cameraData.y)
+
+layout(set = 1, binding = 0) uniform texture2D t_passIn;   // RenderedTexture (pass 1) or extTempTex (pass 2)
+layout(set = 1, binding = 1) uniform texture2D t_depth;    // CombinedDepthTexture
+layout(set = 1, binding = 2) uniform texture2D t_scatter;  // TESR_SkinScatterBuffer
+layout(set = 1, binding = 3) uniform texture2D t_albedo;   // TESR_SkinAlbedoBuffer
+layout(set = 1, binding = 4) uniform texture2D t_source;   // Original RenderedTexture
+layout(set = 1, binding = 5, rgba16f) uniform writeonly image2D i_out;
+
+layout(set = 2, binding = 0, std140) uniform Constants {
+    vec4  scatterData;
+    vec4  scatterKernel[SAMPLES];
+    vec4  reciprocalResolution;
+    vec4  scatterDebug;
+    vec4  cameraData;
+    mat4  projectionTransform;
+    mat4  viewTransform;
+    vec4  renderScale;
+    ivec4 rect; // xy = minX, minY, zw = width, height
+    ivec4 dims; // xy = texW, texH, zw = rw, rh
+} cb;
+
+layout(push_constant) uniform Push {
+    uint firstPass;
+    uint pad0;
+    uint pad1;
+    uint pad2;
+} pc;
+
+vec4 fetchPoint(texture2D tex, vec2 uv) {
+    const ivec2 p = clamp(ivec2(floor(uv * vec2(cb.dims.xy))), ivec2(0), max(cb.dims.zw - ivec2(1), ivec2(0)));
+    return texelFetch(tex, p, 0);
+}
+
+vec2 clampToRectIfOn(vec2 coord, vec2 px) {
+    const vec2 hi = cb.renderScale.xy - 0.5 * px;
+    return (cb.renderScale.x < 0.9999 || cb.renderScale.y < 0.9999) ? clamp(coord, 0.5 * px, max(hi, 0.5 * px)) : coord;
+}
+
+vec3 toWorld(vec2 tex) {
+    const vec2 s = tex * cb.renderScale.zw;
+    vec3 v = vec3(cb.viewTransform[0][2], cb.viewTransform[1][2], cb.viewTransform[2][2]);
+    v += (1.0 / cb.projectionTransform[0][0] * (2.0 * s.x - 1.0)) * vec3(cb.viewTransform[0][0], cb.viewTransform[1][0], cb.viewTransform[2][0]);
+    v += (-1.0 / cb.projectionTransform[1][1] * (2.0 * s.y - 1.0)) * vec3(cb.viewTransform[0][1], cb.viewTransform[1][1], cb.viewTransform[2][1]);
+    return v;
+}
+
+bool ColourStillSkin(float sceneLuma, float drawnLuma) {
+    return sceneLuma > drawnLuma * 0.97 - 0.01 && sceneLuma < drawnLuma * 1.6 + 0.02;
+}
+
+bool DistanceStillSkin(float skinDistance, float sceneDistance) {
+    const float gap = skinDistance - sceneDistance;
+    return abs(gap) < sceneDistance * cb.scatterData.z + 0.02 || (gap > 0.0 && gap < 1.5);
+}
+
+bool HighlightsStillThere(vec3 share, vec3 sceneColor) {
+    return all(lessThanEqual(share, sceneColor + share * 0.25 + vec3(0.02)));
+}
+
+bool IsSkin(vec4 scatter, float drawnLuma, vec3 sceneColor, float viewDepth, vec2 coord) {
+    const float dist = viewDepth * length(toWorld(coord));
+    return scatter.a > 0.0
+        && DistanceStillSkin(scatter.a, dist)
+        && ColourStillSkin(luma(sceneColor), drawnLuma)
+        && HighlightsStillThere(scatter.rgb, sceneColor);
+}
+
+vec3 Decode(vec3 c) { return c * c; }
+vec3 Encode(vec3 c) { return sqrt(max(c, vec3(0.0))); }
+vec3 Participation(vec3 albedo) { return smoothstep(vec3(0.01), vec3(0.04), albedo); }
+vec3 AlbedoFactor(vec3 albedo) { return pow(max(albedo, vec3(1e-4)), vec3(cb.scatterData.w)); }
+
+vec3 ToLight(vec3 color, vec3 highlights, vec3 albedoGamma) {
+    const vec3 albedo = Decode(albedoGamma);
+    const vec3 light = Decode(max(color - highlights, vec3(0.0))) * Participation(albedo) / AlbedoFactor(albedo);
+    return min(light, vec3(16.0));
+}
+
+vec3 Pack(vec3 x) { return x / (1.0 + x); }
+vec3 Unpack(vec3 x) { return x / max(1.0 - x, vec3(1e-4)); }
+
+void main() {
+    const ivec2 localPx = ivec2(gl_GlobalInvocationID.xy);
+    if (localPx.x >= cb.rect.z || localPx.y >= cb.rect.w) return;
+    const ivec2 px = cb.rect.xy + localPx;
+
+    const bool firstPass = pc.firstPass != 0u;
+    const vec4 colorM = texelFetch(t_passIn, px, 0);
+    const vec4 scatterM = texelFetch(t_scatter, px, 0);
+    if (!(scatterM.a > 0.0)) {
+        imageStore(i_out, px, colorM);
+        return;
+    }
+
+    const vec2 invTex = 1.0 / vec2(cb.dims.xy);
+    const vec2 ruv = (vec2(px) + 0.5) * invTex;
+    const vec4 albedoM = texelFetch(t_albedo, px, 0);
+    const float depthM = texelFetch(t_depth, px, 0).r * farZ;
+    const vec4 sceneM = firstPass ? colorM : texelFetch(t_source, px, 0);
+
+    if (!IsSkin(scatterM, albedoM.a, sceneM.rgb, depthM, ruv)) {
+        imageStore(i_out, px, firstPass ? colorM : sceneM);
+        return;
+    }
+
+    const vec3 lightM = firstPass ? ToLight(colorM.rgb, scatterM.rgb, albedoM.rgb) : Unpack(colorM.rgb);
+    vec2 dir = firstPass ? vec2(1.0, 0.0) : vec2(0.0, 1.0);
+    if (cb.scatterDebug.y > 0.5) {
+        const vec2 pixel = vec2(px) + 5.588238 * cb.scatterDebug.z;
+        const float angle = fract(52.9829189 * fract(dot(pixel, vec2(0.06711056, 0.00583715)))) * 6.2831853;
+        const float c = cos(angle), s = sin(angle);
+        dir = vec2(dir.x * c - dir.y * s, dir.x * s + dir.y * c);
+    }
+
+    vec2 stepUV = dir * vec2(cb.projectionTransform[0][0], cb.projectionTransform[1][1]) * (0.5 * cb.scatterData.x / max(depthM, 1.0));
+    stepUV *= cb.renderScale.xy;
+
+    vec3 blurred = lightM * cb.scatterKernel[0].rgb;
+    for (int i = 1; i < SAMPLES; i++) {
+        const vec2 sampleUV = clampToRectIfOn(ruv + cb.scatterKernel[i].a * stepUV, invTex);
+        const vec4 color = fetchPoint(t_passIn, sampleUV);
+        const vec4 scatter = fetchPoint(t_scatter, sampleUV);
+        const vec4 albedo = fetchPoint(t_albedo, sampleUV);
+        const float depth = fetchPoint(t_depth, sampleUV).r * farZ;
+        const vec3 scene = firstPass ? color.rgb : fetchPoint(t_source, sampleUV).rgb;
+
+        vec3 light = firstPass ? ToLight(color.rgb, scatter.rgb, albedo.rgb) : Unpack(color.rgb);
+        const float follow = saturate(cb.scatterData.y * cb.projectionTransform[1][1] * abs(depthM - depth));
+        light = mix(light, lightM, follow * follow);
+        light = IsSkin(scatter, albedo.a, scene, depth, sampleUV) ? light : lightM;
+
+        blurred += cb.scatterKernel[i].rgb * light;
+    }
+
+    if (firstPass) {
+        imageStore(i_out, px, vec4(Pack(blurred), colorM.a));
+        return;
+    }
+
+    const vec4 original = sceneM;
+    const vec3 albedo = Decode(albedoM.rgb);
+    const vec3 participation = Participation(albedo);
+    const vec3 highlights = min(scatterM.rgb, original.rgb);
+    const vec3 light = blurred * AlbedoFactor(albedo) * participation
+                     + Decode(original.rgb - highlights) * (1.0 - participation * participation);
+    imageStore(i_out, px, vec4(Encode(light) + highlights, original.a));
+}

@@ -1,0 +1,87 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: adeesababa <263047020+adeesababa@users.noreply.github.com>
+Date: Sun, 6 Dec 2026 12:34:00 -0500
+Subject: [PATCH] NVR: HDR blitter fallback descriptors and metadata guards
+
+---
+diff --git a/src/d3d9/d3d9_nvr_hdr.cpp b/src/d3d9/d3d9_nvr_hdr.cpp
+index b263228..5ad615e 100755
+--- a/src/d3d9/d3d9_nvr_hdr.cpp
++++ b/src/d3d9/d3d9_nvr_hdr.cpp
+@@ -222,28 +222,32 @@ namespace dxvk {
+     state.flags          = pOutput->Flags;
+ 
+     if (state.mode != NVR_EXT_HDR_OFF) {
+-      // Rec.2020 primaries + D65 for HDR10, Rec.709 for scRGB (what the content uses)
+-      VkHdrMetadataEXT metadata = { VK_STRUCTURE_TYPE_HDR_METADATA_EXT };
+-      if (state.mode == NVR_EXT_HDR_HDR10) {
+-        metadata.displayPrimaryRed   = { 0.708f, 0.292f };
+-        metadata.displayPrimaryGreen = { 0.170f, 0.797f };
+-        metadata.displayPrimaryBlue  = { 0.131f, 0.046f };
+-      } else {
+-        metadata.displayPrimaryRed   = { 0.640f, 0.330f };
+-        metadata.displayPrimaryGreen = { 0.300f, 0.600f };
+-        metadata.displayPrimaryBlue  = { 0.150f, 0.060f };
++      if (changed || !swapchain->m_hdrMetadata.has_value()) {
++        // Rec.2020 primaries + D65 for HDR10, Rec.709 for scRGB (what the content uses)
++        VkHdrMetadataEXT metadata = { VK_STRUCTURE_TYPE_HDR_METADATA_EXT };
++        if (state.mode == NVR_EXT_HDR_HDR10) {
++          metadata.displayPrimaryRed   = { 0.708f, 0.292f };
++          metadata.displayPrimaryGreen = { 0.170f, 0.797f };
++          metadata.displayPrimaryBlue  = { 0.131f, 0.046f };
++        } else {
++          metadata.displayPrimaryRed   = { 0.640f, 0.330f };
++          metadata.displayPrimaryGreen = { 0.300f, 0.600f };
++          metadata.displayPrimaryBlue  = { 0.150f, 0.060f };
++        }
++        metadata.whitePoint                = { 0.3127f, 0.3290f };
++        metadata.maxLuminance              = peak;
++        metadata.minLuminance              = 0.0f;
++        metadata.maxContentLightLevel      = peak;
++        metadata.maxFrameAverageLightLevel = maxFall;
++
++        swapchain->m_hdrMetadata = metadata;
++        presenter->setHdrMetadata(metadata);
+       }
+-      metadata.whitePoint                = { 0.3127f, 0.3290f };
+-      metadata.maxLuminance              = peak;
+-      metadata.minLuminance              = 0.0f;
+-      metadata.maxContentLightLevel      = peak;
+-      metadata.maxFrameAverageLightLevel = maxFall;
+-
+-      swapchain->m_hdrMetadata = metadata;
+-      presenter->setHdrMetadata(metadata);
+     } else {
+-      swapchain->m_hdrMetadata = std::nullopt;
+-      presenter->setHdrMetadata(VkHdrMetadataEXT());   // no sType: clears it
++      if (swapchain->m_hdrMetadata.has_value()) {
++        swapchain->m_hdrMetadata = std::nullopt;
++        presenter->setHdrMetadata(VkHdrMetadataEXT());   // no sType: clears it
++      }
+       state.ref = nullptr;
+       state.gain = nullptr;
+       state.marked = false;
+diff --git a/src/dxvk/dxvk_swapchain_blitter.cpp b/src/dxvk/dxvk_swapchain_blitter.cpp
+index 9fcf40b..73e4002 100644
+--- a/src/dxvk/dxvk_swapchain_blitter.cpp
++++ b/src/dxvk/dxvk_swapchain_blitter.cpp
+@@ -361,6 +361,10 @@ namespace dxvk {
+     if (nvrGain) {
+       nvrRefDescriptor.descriptor = m_nvrHdr.ref->getDescriptor();
+       nvrGainDescriptor.descriptor = m_nvrHdr.gain->getDescriptor();
++    } else if (nvrHdr) {
++      // Never leave VK_NULL_HANDLE sampled image views on the first HDR present or menu frames
++      nvrRefDescriptor.descriptor = srcView->getDescriptor();
++      nvrGainDescriptor.descriptor = srcView->getDescriptor();
+     }
+ 
+     PushConstants args = { };
+@@ -781,7 +785,7 @@ namespace dxvk {
+ 
+     // Avoid redundant color space conversions if color spaces
+     // and images properties match and we don't do a resolve
+-    if (key.srcSpace == key.dstSpace && key.srcSamples == VK_SAMPLE_COUNT_1_BIT
++    if (!key.nvrHdr && key.srcSpace == key.dstSpace && key.srcSamples == VK_SAMPLE_COUNT_1_BIT
+      && !key.compositeCursor && !key.compositeHud) {
+       specConstants.srcSpace = VK_COLOR_SPACE_PASS_THROUGH_EXT;
+       specConstants.dstSpace = VK_COLOR_SPACE_PASS_THROUGH_EXT;

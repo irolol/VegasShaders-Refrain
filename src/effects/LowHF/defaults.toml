@@ -1,0 +1,11 @@
+[_Shaders.LowHF.Main]
+BlurMultiplier = 0.2                    # [0.0-2.0] Low-health screen blur strength.
+DarknessMultiplier = 1.0                # [0.0-2.0] Vignette brightness floor offset at low health (higher = lighter/less dark).
+FatigueLimit = 0.25
+HealthLimit = 0.5                       # [0.01-1.0] Fraction of health below which the low-health effect starts.
+LumaMultiplier = 1.0
+VignetteMultiplier = 1.0                # [0.0-3.0] Low-health vignette strength.
+
+[_Shaders.LowHF.Status]
+Enabled = false                       # Screen and sound effects when the player health is low.
+

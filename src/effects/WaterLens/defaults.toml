@@ -1,0 +1,10 @@
+[_Shaders.WaterLens.Main]
+Amount = 0.1                        # [0.0-1.0] Refraction drop strength when exiting water.
+Time = 180.0
+TimeMultA = 0.1
+TimeMultB = 0.2
+Viscosity = 0.05                    # [0.0-1.0] Refraction normal bend multiplier.
+
+[_Shaders.WaterLens.Status]
+Enabled = true                      # Short refraction water drop animation on the lens when exiting water.
+

@@ -1,0 +1,314 @@
+#version 460
+// UNOFFICIAL 2026-10-31 RT lamp shadows, ManyLights with ManyLightsOneRay ([Shaders.ShadowsInteriors.RT]; core\RtLampShadows.h;
+// docs\next\RT-MANY-LIGHTS.md "One ray a pixel"). The same table, result packing and lamp shaders as RtLampTraceMany.comp, but ONE
+// shadow ray a pixel a frame (today's trace casts two, RtLampTraceMany three):
+//   - each pixel keeps three answers: its strongest lamp's visibility V0, the second's V1, and R (the unshadowed share of all its
+//     other lamps' light, the ratio estimator);
+//   - a frame it traces one of them, in turn over a 3 x 3 pattern ((x + 2y + frame) mod 3: every 3 x 3 holds all three jobs):
+//     V0 / V1 one ray to that lamp, R one ray to a lamp of the rest drawn by a weighted reservoir (probability w / sum w);
+//   - spatial reuse: the 8 x 8 group shares what each pixel traced (lamp id, visibility) in shared memory; a pixel takes the
+//     neighbours' rays to ITS lamps (same id, same surface), and their rest rays for R;
+//   - temporal reuse: two history images (V0 V1 R viewZ / id0 id1 counts) at the point's place last frame, found with the
+//     camera's reprojection less ObjectMotion's per-pixel world move (B1); a lamp's history is kept while its id matches
+//     (V0's lamp may have been V1's last frame), a running mean over up to ManyLightsHistory (max 31) frames.
+// Compile: glslangValidator -V --target-env vulkan1.2 -o RtLampTraceRestir.spv RtLampTraceRestir.comp
+#extension GL_EXT_ray_query : require
+#extension GL_GOOGLE_include_directive : require
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(set = 0, binding = 0) uniform accelerationStructureEXT scene;
+layout(set = 0, binding = 1, std140) uniform Pass {
+	vec4 size;          // as RtLampTrace.comp
+	vec4 forward;
+	vec4 right;
+	vec4 up;
+	vec4 origin;
+	vec4 params;        // x rays per exact lamp (unused: one ray), y StartOffset, z LampStop, w noise offset (0..1)
+	vec4 params2;       // x LampModelDistance, y far cull mask, z near cull mask, w lamps in the table (ids 0 .. w-1)
+	vec4 flags;         // x OneSided (diagnostic)
+	vec4 mask;          // z RankBy, w StartOffsetPerUnit
+	vec4 many;          // x 1 = ManyLightsSampleFix (2026-11-09; was unused), y history frames (1-31), z spatial radius (0-2), w 1 = the history is valid
+	vec4 reproject[4];  // rows: scene-space point -> the previous trace's clip space (x, y, -, w = view z), PointShadowForward's matrix
+	vec4 many2;         // x frame number (random seed), y history depth tolerance (relative), w 1 = the motion image is this frame's
+	vec4 jitter;        // (2026-11-03) xy the depth's jitter (TAA / FSR / DLSS, screen uv): the depth pixel lies on the unjittered ray
+	                    // through uv + this (the rebuilt point stays on the surface; the lookup's Reproject takes the same jitter off)
+	vec4 rect;          // UNOFFICIAL 2026-11-04 RenderScale < 1: xy the images' full size (reproject's uv is pre-scaled into the previous
+	                    // trace's rect of them; the history is used only at the same scale, so that rect is size.xy). Native: = size.xy
+	                    // (2026-11-07) z MovingCasterHistory: frames of history kept where people cast the shadow (0 = no limit), w the
+	                    // people's cull mask (0x60: actors 0x20, the player's parts 0x40; 0 = never tested)
+	vec4 slack;         // (2026-11-07 rtgap-tess; core/RtTessContact.h) the tessellated bumps: x Strength, y FadeStart, z FadeEnd (0: none)
+	vec4 contact;       // (2026-11-07 1b) ContactShadows: x Range, y Steps, z Thickness, w Strength (0: off)
+	vec4 contactGate;   // x FadeStart, y FadeEnd, z StartBias, w TexelStep
+} p;
+layout(set = 0, binding = 2, r32f) uniform readonly image2D depthImage;
+layout(set = 0, binding = 3, rgba16f) uniform readonly image2D normalImage;
+layout(set = 0, binding = 4, rg32f) uniform writeonly image2D resultImage;
+layout(set = 0, binding = 5, rg32f) uniform readonly image2D lampTable;
+layout(set = 0, binding = 6, rgba16f) uniform readonly image2D historyIn;     // V0, V1, R, view z (the previous trace's pixels)
+layout(set = 0, binding = 7, rgba16f) uniform writeonly image2D historyOut;
+layout(set = 0, binding = 8, rgba16f) uniform readonly image2D historyIdsIn;  // id0, id1 (255 none), n0 + 32 n1, nR (frames averaged)
+layout(set = 0, binding = 9, rgba16f) uniform writeonly image2D historyIdsOut;
+layout(set = 0, binding = 12, rgba16f) uniform readonly image2D motionImage;  // ObjectMotion: xyz the world move since last frame
+// (2026-11-03 rtalpha) the core's alpha atlas (pass image 9; a 1 x 1 stand-in with jitter.z 0)
+layout(set = 0, binding = 13, r16f) uniform readonly image2D alphaAtlas;
+#define RT_ALPHA_ATLAS alphaAtlas
+#include "RtAlpha.glsl"
+#include "RtHidden.glsl"   // (2026-11-07 ptaaa-firstperson)
+#define RT_CONTACT_DEPTH depthImage
+#include "RtContact.glsl"
+
+const int MaxLamps = 255;
+shared vec4 lampA[MaxLamps];    // x y z (scene space), reach
+shared vec4 lampB[MaxLamps];    // intensity, the game's radius, stop, disc radius
+shared int groupLamp[64];       // the lamp this pixel traced (-1 none)
+shared float groupV[64], groupRest[64], groupZ[64];
+shared vec3 groupN[64];
+shared float groupPeople[64];   // (2026-11-07) this pixel's ray was blocked by a person this frame
+
+float hash12(vec2 q) {
+	vec3 h = fract(vec3(q.xyx) * 0.1031);
+	h += dot(h, h.yzx + 33.33);
+	return fract((h.x + h.y) * h.z);
+}
+uint state;
+float random01() {
+	state = state * 747796405u + 2891336453u;
+	uint w = ((state >> ((state >> 28u) + 4u)) ^ state) * 277803737u;
+	return float((w >> 22u) ^ w) * (1.0 / 4294967296.0);
+}
+
+// UNOFFICIAL 2026-11-19: detect moving actor blockers directly on the committed shadow hit (NVR_RT_CUSTOM_ACTOR) with zero extra shadow rays.
+bool peopleBlock = false;
+bool blocked(vec3 origin, vec3 segment, float tMin, float tMax, uint mask) {
+	if (!(tMax > tMin)) return false;
+	rayQueryEXT q;
+	bool oneSided = p.flags.x > 0.5;
+	// (2026-11-03 rtalpha) jitter.z 1: alpha-tested casters (foliage cards, fences, chain link, wires: non-opaque, mask 0x10) come as
+	// candidates and their diffuse alpha decides (RtAlpha.glsl, as the sun's rays); 0: they are skipped (mask without 0x10), as before
+	const bool testAlpha = p.jitter.z > 0.5;
+	const bool trackPeople = uint(p.rect.w) != 0u;
+	// (2026-11-07 ptaaa-firstperson) from (the view model, a counter you stand at) or toward (the Pip-Boy light, the flashlight moved
+	// onto the beam) a point within arm's reach of the eye: the hidden first-person body is passed over (RtHidden.glsl)
+	if (rtHiddenPassOver(origin, origin + segment, p.origin.xyz)) {
+		float tHit; uint ci;
+		const bool hit = rtBlockedPassHidden(origin, segment, tMin, tMax, testAlpha ? (mask | 0x10u) : mask, testAlpha, oneSided ? kRtOneSided : kRtAnyHit, tHit, ci);
+		if (hit && trackPeople && (ci & NVR_RT_CUSTOM_ACTOR) != 0u) peopleBlock = true;
+		return hit;
+	}
+	rayQueryInitializeEXT(q, scene, (oneSided ? 0u : gl_RayFlagsTerminateOnFirstHitEXT) | (testAlpha ? 0u : gl_RayFlagsOpaqueEXT),
+		testAlpha ? (mask | 0x10u) : mask, origin, tMin, segment, tMax);
+	// (2026-11-07 rtgap-decals) a shadow ray: decals (NVR_RT_CUSTOM_DECAL) never block it (RtAlpha.glsl rtAlphaPassShadow)
+	for (uint rtCap_ = 0u; rayQueryProceedEXT(q); ) if (++rtCap_ > 256u) { rayQueryTerminateEXT(q); break; } else
+		if (rayQueryGetIntersectionTypeEXT(q, false) == gl_RayQueryCandidateIntersectionTriangleEXT &&
+			rtAlphaPassShadow(rayQueryGetIntersectionInstanceCustomIndexEXT(q, false), rayQueryGetIntersectionInstanceIdEXT(q, false), rayQueryGetIntersectionPrimitiveIndexEXT(q, false),
+				rayQueryGetIntersectionBarycentricsEXT(q, false)))
+			rayQueryConfirmIntersectionEXT(q);
+	if (rayQueryGetIntersectionTypeEXT(q, true) == gl_RayQueryCommittedIntersectionNoneEXT) return false;
+	if (oneSided && rayQueryGetIntersectionFrontFaceEXT(q, true)) return false;
+	if (trackPeople && (rayQueryGetIntersectionInstanceCustomIndexEXT(q, true) & NVR_RT_CUSTOM_ACTOR) != 0u) peopleBlock = true;
+	return true;
+}
+
+// One ray from the point to a point of lamp s's disc (radius rr, angle ang): true when it reaches the lamp (as RtLampTrace.comp)
+bool reaches(vec3 origin, float offset, int s, float rr, float ang) {
+	vec3 toLamp = lampA[s].xyz - origin;
+	float dist = length(toLamp);
+	float stop = max(p.params.z, lampB[s].z);
+	if (!(dist > stop + offset)) return true;
+	vec3 dir = toLamp / dist;
+	vec3 t = normalize(cross(dir, abs(dir.z) < 0.9 ? vec3(0.0, 0.0, 1.0) : vec3(1.0, 0.0, 0.0)));
+	vec3 bt = cross(dir, t);
+	vec3 segment = toLamp + (t * cos(ang) + bt * sin(ang)) * rr;
+	float invLen = inversesqrt(dot(segment, segment));
+	float tEnd = clamp(1.0 - stop * invLen, 0.0, 1.0);
+	float tMin = min(offset * invLen, tEnd);
+	uint farMask = uint(p.params2.y), nearMask = uint(p.params2.z);
+	if (farMask == nearMask) return !blocked(origin, segment, tMin, tEnd, farMask);
+	float tSplit = clamp(1.0 - p.params2.x * invLen, tMin, tEnd);
+	return !blocked(origin, segment, tMin, tSplit, farMask) && !blocked(origin, segment, tSplit, tEnd, nearMask);
+}
+
+// The light lamp s brings the point unshadowed (RtLampTrace.comp's ranking weight), 0 when none
+float lampWeight(int s, vec3 origin, vec3 normal) {
+	vec4 a = lampA[s];
+	if (!(a.w > 0.0)) return 0.0;
+	vec3 toLamp = a.xyz - origin;
+	float d2 = dot(toLamp, toLamp);
+	if (d2 >= a.w * a.w) return 0.0;
+	float ndl = dot(toLamp, normal);
+	if (ndl <= 0.0) return 0.0;
+	float falloff = clamp(1.0 - d2 / max(lampB[s].y * lampB[s].y, 1.0), 0.0, 1.0);
+	if (p.mask.z > 0.5) return falloff > 0.0 ? falloff + 1e-3 : 0.0;
+	return lampB[s].x * max(falloff, 0.02) * ndl * inversesqrt(d2);
+}
+
+void main() {
+	// The table into shared memory (every thread of the group helps; no early return before the barriers below)
+	int count = min(int(p.params2.w), MaxLamps);
+	uint local = gl_LocalInvocationIndex;
+	for (int s = int(local); s < count; s += 64) {
+		vec4 a = imageLoad(lampTable, ivec2(4 * s, 0)), b = imageLoad(lampTable, ivec2(4 * s + 1, 0));
+		vec4 c = imageLoad(lampTable, ivec2(4 * s + 2, 0)), e = imageLoad(lampTable, ivec2(4 * s + 3, 0));
+		lampA[s] = vec4(a.xy, b.x, b.y);
+		lampB[s] = vec4(c.x, c.y, e.x, e.y);
+	}
+	barrier();
+
+	ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
+	bool inside = pixel.x < int(p.size.x) && pixel.y < int(p.size.y);
+	float linear01 = inside ? imageLoad(depthImage, pixel).r : 0.0;
+	float viewZ = linear01 * p.forward.w;
+	bool valid = inside && linear01 > 0.0 && linear01 < 0.9999 && viewZ >= 1.0;
+
+	vec3 position = vec3(0.0), normal = vec3(0.0, 0.0, 1.0), origin = vec3(0.0);
+	float offset = 0.0;
+	if (valid) {
+		vec2 uv = (vec2(pixel) + 0.5) * p.size.zw + p.jitter.xy;
+		position = p.origin.xyz + (p.forward.xyz + p.right.xyz * (2.0 * uv.x - 1.0) - p.up.xyz * (2.0 * uv.y - 1.0)) * viewZ;
+		vec3 n = imageLoad(normalImage, pixel).xyz * 2.0 - 1.0;
+		normal = normalize(normalize(p.right.xyz) * n.x + normalize(p.up.xyz) * n.y + normalize(p.forward.xyz) * n.z);
+		offset = p.params.y + p.mask.w * viewZ + rtTessSlack(p.slack, viewZ);   // (2026-11-07 rtgap-tess 1a: + the bumps' Strength)
+		origin = position + normal * offset;
+	}
+	const float contactNoise = fract(hash12(vec2(pixel) + 7.0) + p.params.w);
+#define LAMP_CONTACT(lampPos) rtContactShadow(position, normal, normalize((lampPos) - position), length((lampPos) - position), viewZ, \
+		p.forward, p.right.xyz, p.up.xyz, p.origin.xyz, p.jitter.xy, p.size.xy, p.contact, p.contactGate, contactNoise)
+
+	// One pass over the table: the two strongest lamps, and one weighted reservoir over all the others (a lamp is offered to it
+	// when it fails to enter the top two or is pushed out of it)
+	state = uint(hash12(vec2(pixel)) * 16777216.0) ^ (uint(p.many2.x) * 2654435761u);
+	int best0 = -1, best1 = -1, chosen = -1;
+	float weight0 = 0.0, weight1 = 0.0, restSum = 0.0;
+	if (valid) {
+		for (int s = 0; s < count; s++) {
+			float w = lampWeight(s, origin, normal);
+			if (!(w > 0.0)) continue;
+			int pushed = s;
+			float pushedWeight = w;
+			if (w > weight1) {
+				pushed = best1; pushedWeight = weight1;
+				if (w > weight0) { best1 = best0; weight1 = weight0; best0 = s; weight0 = w; }
+				else { best1 = s; weight1 = w; }
+			}
+			if (pushed < 0) continue;
+			restSum += pushedWeight;
+			if (random01() < pushedWeight / restSum) chosen = pushed;
+		}
+	}
+	bool hasRest = valid && restSum > 0.0 && chosen >= 0;
+
+	// This frame's job: 0 V0, 1 V1, 2 R, in turn over a 3 x 3; an empty job falls back to the one below
+	int job = (pixel.x + 2 * pixel.y + int(p.many2.x)) % 3;
+	if (job == 2 && !hasRest) job = 1;
+	if (job == 1 && best1 < 0) job = 0;
+	int target = !valid || best0 < 0 ? -1 : job == 0 ? best0 : job == 1 ? best1 : chosen;
+	float v = 1.0;
+	if (target >= 0) {
+		// UNOFFICIAL 2026-11-09 (rt-review; docs/next/RT-PT-REVIEW-2026-11-09.md R1) ManyLightsSampleFix (many.x 1): the point on the lamp's
+		// disc. The radius number and the angle number both moved by params.w a frame, so their difference never changed at a pixel: over
+		// the history a pixel's points lay on ONE spiral arm of the disc, another arm per pixel, a stipple in the penumbra that no number
+		// of frames averages out. Now each moves by its own step (R2's pair, from the frame number in whole-number arithmetic: a float
+		// frame x 0.75 has no fraction left after a few hours) while the pattern turns (params.w not 0); a held pattern stays held.
+		// many.x 0: the old pair, bit for bit.
+		float u = fract(hash12(vec2(pixel) + 17.0) + p.params.w);
+		float turn = fract(hash12(vec2(pixel)) + p.params.w);
+		if (p.many.x > 0.5 && p.params.w != 0.0) {
+			const uint f = uint(p.many2.x);
+			u = fract(hash12(vec2(pixel) + 17.0) + float(f * 3242174889u) * (1.0 / 4294967296.0));     // 0.7548777 a frame
+			turn = fract(hash12(vec2(pixel)) + float(f * 2447445414u) * (1.0 / 4294967296.0));        // 0.5698403 a frame
+		}
+		float rr = lampB[target].w * sqrt(job == 2 ? random01() : u);
+		float ang = 6.2831853 * (job == 2 ? random01() : turn);
+		v = reaches(origin, offset, target, rr, ang) ? 1.0 : 0.0;
+		if (v > 0.0 && p.contact.w > 0.0) v *= LAMP_CONTACT(lampA[target].xyz);
+	}
+
+	// Spatial reuse inside the group: the neighbours' rays to this pixel's lamps (same id), their rest rays for R; same surface only
+	groupLamp[local] = target;
+	groupV[local] = v;
+	groupRest[local] = target >= 0 && job == 2 ? 1.0 : 0.0;
+	groupZ[local] = viewZ;
+	groupN[local] = normal;
+	groupPeople[local] = peopleBlock ? 1.0 : 0.0;
+	barrier();
+	bool peopleNear = false;   // (2026-11-07) people's shadow at or next to this pixel this frame (the 3 x 3 inside the group)
+	{
+		ivec2 at = ivec2(gl_LocalInvocationID.xy);
+		for (int dy = -1; dy <= 1; dy++)
+			for (int dx = -1; dx <= 1; dx++) {
+				ivec2 q = at + ivec2(dx, dy);
+				if (q.x >= 0 && q.y >= 0 && q.x <= 7 && q.y <= 7 && groupPeople[q.y * 8 + q.x] > 0.5) peopleNear = true;
+			}
+	}
+	float sum0 = 0.0, tot0 = 0.0, sum1 = 0.0, tot1 = 0.0, sumR = 0.0, totR = 0.0;
+	int radius = clamp(int(p.many.z), 0, 2);
+	if (valid && best0 >= 0) {
+		ivec2 at = ivec2(gl_LocalInvocationID.xy);
+		for (int dy = -radius; dy <= radius; dy++)
+			for (int dx = -radius; dx <= radius; dx++) {
+				ivec2 q = at + ivec2(dx, dy);
+				if (q.x < 0 || q.y < 0 || q.x > 7 || q.y > 7) continue;
+				int i = q.y * 8 + q.x;
+				int lamp = groupLamp[i];
+				if (lamp < 0 || abs(groupZ[i] - viewZ) > 0.05 * viewZ) continue;
+				float nw = max(dot(groupN[i], normal), 0.0);
+				nw *= nw; nw *= nw;
+				if (!(nw > 0.0)) continue;
+				if (lamp == best0) { sum0 += groupV[i] * nw; tot0 += nw; }
+				else if (lamp == best1) { sum1 += groupV[i] * nw; tot1 += nw; }
+				else if (groupRest[i] > 0.5 && hasRest) { sumR += groupV[i] * nw; totR += nw; }
+			}
+	}
+
+	// Temporal reuse: the point's place in the previous trace (the camera's reprojection, less the surface's own move)
+	float h0 = 1.0, h1 = 1.0, hR = 1.0, n0 = 0.0, n1 = 0.0, nR = 0.0;
+	// (2026-11-07) people's shadow here now or in the last 8 frames (counting down, kept as nR + 64 x recent in the ids history's w):
+	// V0, V1 and R keep at most MovingCasterHistory (rect.z) frames there (up to 31 otherwise: a person's moving shadow smeared)
+	float recent = peopleNear ? 8.0 : 0.0;
+	if (valid && best0 >= 0 && p.many.w > 0.5) {
+		vec3 was = position;
+		if (p.many2.w > 0.5) was -= imageLoad(motionImage, pixel).xyz;
+		vec4 clip = p.reproject[0] * was.x + p.reproject[1] * was.y + p.reproject[2] * was.z + p.reproject[3];
+		if (clip.w > 1.0) {
+			vec2 prevUv = clip.xy / clip.w * vec2(0.5, -0.5) + 0.5;
+			ivec2 prev = ivec2(floor(prevUv * p.rect.xy));   // (2026-11-04) the full size: prevUv is already in the rect's part
+			if (all(greaterThanEqual(prev, ivec2(0))) && prev.x < int(p.size.x) && prev.y < int(p.size.y)) {
+				vec4 ha = imageLoad(historyIn, prev), hb = imageLoad(historyIdsIn, prev);
+				if (abs(ha.w - clip.w) <= p.many2.y * clip.w) {
+					int id0 = int(hb.x + 0.5), id1 = int(hb.y + 0.5);
+					float c1 = floor(hb.z / 32.0 + 0.01), c0 = hb.z - 32.0 * c1;
+					if (id0 == best0) { h0 = ha.x; n0 = c0; } else if (id1 == best0) { h0 = ha.y; n0 = c1; }
+					if (best1 >= 0) { if (id1 == best1) { h1 = ha.y; n1 = c1; } else if (id0 == best1) { h1 = ha.x; n1 = c0; } }
+					float wasRecent = floor(hb.w / 64.0 + 0.01);
+					recent = max(recent, wasRecent - 1.0);
+					if (hasRest) { hR = ha.z; nR = hb.w - 64.0 * wasRecent; }
+				}
+			}
+		}
+	}
+	float cap = clamp(p.many.y, 1.0, 31.0);
+	if (recent > 0.5 && p.rect.z > 0.5) { cap = min(cap, p.rect.z); n0 = min(n0, cap); n1 = min(n1, cap); nR = min(nR, cap); }
+	if (tot0 > 0.0) { n0 = min(n0 + 1.0, cap); h0 = mix(h0, sum0 / tot0, 1.0 / n0); }
+	if (tot1 > 0.0) { n1 = min(n1 + 1.0, cap); h1 = mix(h1, sum1 / tot1, 1.0 / n1); }
+	if (totR > 0.0) { nR = min(nR + 1.0, cap); hR = mix(hR, sumR / totR, 1.0 / nR); }
+	if (best0 < 0) n0 = 0.0;
+	if (best1 < 0) n1 = 0.0;
+	if (!hasRest) nR = 0.0;
+	if (inside) {
+		imageStore(historyOut, pixel, vec4(h0, h1, hR, valid ? viewZ : 0.0));
+		imageStore(historyIdsOut, pixel, vec4(best0 >= 0 ? float(best0) : 255.0, best1 >= 0 ? float(best1) : 255.0, n0 + 32.0 * n1, nR + 64.0 * recent));
+	}
+
+	if (!inside) return;
+	const float none = 4095.0;                // id 255, visibility 15
+	if (!valid) {
+		imageStore(resultImage, pixel, vec4(none + 4096.0 * none, none, 0.0, 0.0));   // depth code 0 never matches
+		return;
+	}
+	float entry0 = best0 >= 0 ? float(best0) + 256.0 * floor(15.0 * h0 + 0.5) : none;
+	float entry1 = best1 >= 0 ? float(best1) + 256.0 * floor(15.0 * h1 + 0.5) : none;
+	float restCode = hasRest ? clamp(floor(hR * 4095.0 + 0.5), 0.0, 4095.0) : 4095.0;
+	float depthCode = clamp(floor(log2(viewZ) * p.origin.w + 0.5), 1.0, 4095.0);
+	imageStore(resultImage, pixel, vec4(entry0 + 4096.0 * entry1, restCode + 4096.0 * depthCode, 0.0, 0.0));
+}

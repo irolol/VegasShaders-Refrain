@@ -1,0 +1,83 @@
+// UNOFFICIAL: Vulkan compute port of FdIndirect::ShadingNormals (core/FdIndirectShaders.h kShadingNormalsPS).
+// Runs in a single pass with zero D3D9 state/constant save-restore overhead.
+#version 450
+#extension GL_EXT_samplerless_texture_functions : require
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 1, binding = 0) uniform texture2D t_normals; // TESR_NormalsBuffer (view space, 0..1)
+layout(set = 1, binding = 1) uniform texture2D t_cap;     // CapturedNormals::Texture (COLOR3)
+layout(set = 1, binding = 2) uniform texture2D t_mat;     // CapturedNormals::MaterialTexture (COLOR2)
+layout(set = 1, binding = 3) uniform texture2D t_depth;   // TESR_DepthBuffer
+layout(set = 1, binding = 4) uniform texture2D t_vmDepth; // ViewModel depth (or t_depth placeholder)
+layout(set = 1, binding = 5, rgba16f) uniform writeonly image2D i_out;
+
+layout(set = 2, binding = 0, std140) uniform Constants {
+    vec4  P;      // 1/proj._11, 1/proj._22, leastCos, farZ
+    vec4  R;      // TESR_RenderScale
+    vec4  V0;     // view row 0
+    vec4  V1;     // view row 1
+    vec4  V2;     // view row 2
+    vec4  V3;     // view row 3
+    vec4  G;      // distShare, distUnits, bumpFadeStart, bumpFadeEnd
+    vec4  Q;      // vmFovInv (0 if none), depthReversed, 0, 0
+    ivec4 dims;   // activeW, activeH, texW, texH
+} cb;
+
+vec3 OctDecode(vec2 e) {
+    vec3 n = vec3(e, 1.0 - abs(e.x) - abs(e.y));
+    float t = clamp(-n.z, 0.0, 1.0);
+    n.xy += vec2(n.x >= 0.0 ? -t : t, n.y >= 0.0 ? -t : t);
+    return normalize(n);
+}
+
+vec3 MulView3x3(vec3 n) {
+    return normalize(vec3(
+        n.x * cb.V0.x + n.y * cb.V1.x + n.z * cb.V2.x,
+        n.x * cb.V0.y + n.y * cb.V1.y + n.z * cb.V2.y,
+        n.x * cb.V0.z + n.y * cb.V1.z + n.z * cb.V2.z));
+}
+
+void main() {
+    const ivec2 px = ivec2(gl_GlobalInvocationID.xy);
+    if (px.x >= cb.dims.x || px.y >= cb.dims.y) return;
+
+    const vec4 nb = texelFetch(t_normals, px, 0);
+    const vec4 c  = texelFetch(t_cap, px, 0);
+    if (c.a <= 0.99) {
+        imageStore(i_out, px, nb);
+        return;
+    }
+
+    const vec4 m = texelFetch(t_mat, px, 0);
+    const float z = texelFetch(t_depth, px, 0).x * cb.P.w;
+    const float vmRaw = cb.Q.x > 0.0 ? texelFetch(t_vmDepth, px, 0).x : (cb.Q.y > 0.5 ? 0.0 : 1.0);
+    const bool vm = cb.Q.x > 0.0 && (cb.Q.y > 0.5 ? vmRaw > 0.0 : vmRaw < 0.99999);
+
+    const vec2 uv = (vec2(px) + 0.5) / vec2(cb.dims.zw);
+    const vec2 s = uv * cb.R.zw;
+    vec3 vp = vec3((s.x * 2.0 - 1.0) * cb.P.x, (1.0 - s.y * 2.0) * cb.P.y, 1.0) * z;
+    if (vm) vp.xy *= cb.Q.x;
+    const float d = length(vp);
+    const float distTol = vm ? (d * max(cb.G.x, 0.12) + max(cb.G.y, 4.0)) : (d * cb.G.x + cb.G.y);
+    const bool vmValid = vm && abs(c.b - d) <= distTol;
+
+    const vec3 vs = MulView3x3(OctDecode(c.rg));
+    const bool canTakeMat = m.r > 0.5 && abs(m.g) <= 1.001 && abs(c.b - d) <= distTol && z < cb.P.w * 0.99;
+    if (!canTakeMat) {
+        imageStore(i_out, px, vmValid ? vec4(vs * 0.5 + 0.5, nb.a) : nb);
+        return;
+    }
+
+    const vec3 vb = normalize(nb.xyz * 2.0 - 1.0);
+    const vec3 vn = MulView3x3(OctDecode(vec2(m.g, m.a)));
+    const vec3 smoothFallback = vmValid ? vs : vb;
+    const float ndv = dot(vn, vp);
+    const bool take = (vmValid || dot(vb, vs) > cb.P.z) && ndv < -0.02 * d;
+
+    const float fade = cb.G.w > cb.G.z ? max(smoothstep(cb.G.z, cb.G.w, d), smoothstep(-0.12, -0.02, ndv / max(d, 1.0e-4))) : 0.0;
+    const vec3 bl = fade > 0.0 ? mix(vn, smoothFallback, fade) : vn;
+    const vec3 outN = fade > 0.0 ? (dot(bl, bl) > 1.0e-5 ? normalize(bl) : smoothFallback) : vn;
+
+    imageStore(i_out, px, take ? vec4(outN * 0.5 + 0.5, nb.a) : (vmValid ? vec4(vs * 0.5 + 0.5, nb.a) : nb));
+}
