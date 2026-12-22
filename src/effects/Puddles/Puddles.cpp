@@ -38,6 +38,8 @@ void PuddlesShaders::UpdateSettings() {
 			? std::clamp(node.FloatValue, lo, hi) : def;
 	};
 	Settings.TracedReflections = readOptF("TracedReflections", 1.0f, 0.0f, 2.0f);
+	Settings.TracedReflectionsDay = readOptF("TracedReflectionsDay", -1.0f, -1.0f, 2.0f);
+	Settings.TracedReflectionsNight = readOptF("TracedReflectionsNight", -1.0f, -1.0f, 2.0f);
 	Settings.TracedBounce = readOptF("TracedBounce", 1.0f, 0.0f, 3.0f);
 	Settings.BounceRadius = readOptF("BounceRadius", 1400.0f, 200.0f, 4000.0f);
 	Settings.ReflectionPuddles = TheSettingManager->GetSettingI(main, "ReflectionPuddles") != 0;
@@ -114,6 +116,14 @@ bool PuddlesShaders::Active() const {
 
 bool PuddlesShaders::ReflectionsWanted() const {
 	return Enabled && Settings.Quality > 0 && Settings.ReflectionPuddles && TheShaderManager->GameState.isExterior && Constants.Data.x > 0.001f;
+}
+
+float PuddlesShaders::EffectiveTracedReflections() const {
+	const float dayVal = Settings.TracedReflectionsDay >= 0.0f ? Settings.TracedReflectionsDay : Settings.TracedReflections;
+	const float nightVal = Settings.TracedReflectionsNight >= 0.0f ? Settings.TracedReflectionsNight : Settings.TracedReflections;
+	if (dayVal == nightVal) return dayVal;
+	const float day = std::clamp(TheShaderManager->ShaderConst.SunAmount.x, 0.0f, 1.0f);
+	return nightVal + (dayVal - nightVal) * day;
 }
 
 void PuddlesShaders::ReflectionData(D3DXVECTOR4& puddle, D3DXVECTOR4& puddle2) const {

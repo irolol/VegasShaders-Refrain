@@ -2278,7 +2278,7 @@ bool ReflectionsEffect::ExtRender(IDirect3DDevice9* Device, IDirect3DSurface9* R
 			pud && pud->Enabled && pud->Settings.Quality > 0 &&
 			(film != nullptr || Constants.Data.y > 0.001f || PuddlesActive || Constants.WetFx.x > 0.5f);
 		uniforms.puddleTrace = wetActive
-			? D3DXVECTOR4(pud->Settings.TracedReflections, pud->Settings.TracedBounce, pud->Settings.BounceRadius, pud->Settings.Ripples)
+			? D3DXVECTOR4(pud->EffectiveTracedReflections(), pud->Settings.TracedBounce, pud->Settings.BounceRadius, pud->Settings.Ripples)
 			: D3DXVECTOR4(0.0f, 0.0f, 1400.0f, 0.0f);
 	}
 	// 2026-11-19 WetnessEffects consolidation + AlbedoBuffer/GBufferV2 F0 parity

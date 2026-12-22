@@ -320,6 +320,13 @@ void main() {
     Wetness wet = GetWetness(worldPos, worldN, worldNs);
     float gloss = wet.gloss;
     float rough = wet.roughness;
+    // UNOFFICIAL 2026-12-22: match D3D9 WetnessReflections.fx.hlsl ReflectionsWetReach (cb.wetBump.w) so Vulkan SSR
+    // never double-reflects wet floors already owned by Unified Reflections.
+    float reflKeep = 1.0;
+    if (cb.wetBump.w > 0.0) {
+        reflKeep = 1.0 - saturate((worldN.z - 0.75) / 0.2) * (1.0 - smoothstep(0.7 * cb.wetBump.w, cb.wetBump.w, P.z));
+    }
+    if (reflKeep <= 0.001) { o_color = Result(scene, gloss, vec3(0.0)); return; }
     float glossy = gloss * (1.0 - smoothstep(cb.wetFade.x * 0.5, cb.wetFade.x, rough));
     if (glossy <= 0.01) { o_color = Result(scene, gloss, vec3(0.0)); return; }
 
@@ -387,7 +394,7 @@ void main() {
     vec3 skySeen = LinEncode(max(WetSkyReflection(worldR), vec3(0.0)));
 
     vec3 hitColor = textureLod(sampler2D(t_rendered, NVR_SAMPLER(pc.linearSampler)), hitUV, 0.0).rgb;
-    float weight = reflectance * confidence * cb.wetData.x;
+    float weight = reflectance * confidence * cb.wetData.x * reflKeep;
 
     if (cb.wetFade.z > 0.5) { o_color = Result(scene, gloss, hitColor * confidence); return; }
 

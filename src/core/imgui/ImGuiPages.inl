@@ -2523,6 +2523,7 @@ static const char* const kScopeUnderDev = "Main.Main.Quality:GearWeather, Main.M
 	"Main.Main.Quality:GearWeatherScale, Main.Main.Quality:GearWeatherForce, "
 	"Shaders.WorldSurface.Status:Enabled, Shaders.WorldSurface.Main, Shaders.WorldSurface.Dust, "
 	"Shaders.WorldSurface.Rust, Shaders.WorldSurface.Waterline, Shaders.WorldSurface.Moss, "
+	"Shaders.Lightning.Status:Enabled, Shaders.Lightning.Main, "
 	"Main.Main.Quality:MaterialSSS, "
 	"Shaders.ShadowsExteriors.Deferred:RealSunPath, Shaders.ShadowsExteriors.Deferred:SunNoonElevation, "
 	"Shaders.ShadowsExteriors.Deferred:SunAzimuthOffset, Shaders.ShadowsExteriors.Deferred:PhysicalSun, "
@@ -2579,6 +2580,25 @@ static void RenderGearWeatherPage() {
 
 static void RenderUnderDevelopmentPage() {
 	PageTitle("Under Development", "Experimental features currently in active development. Changes here edit the same settings as their own sections.");
+
+	const bool ltMarked = ScopeMarked("Shaders.Lightning.Status:Enabled, Shaders.Lightning.Main");
+	if (MenuWidgets::SubHeader("Storm lightning (RDR2-style)###underdev_lightning", true, ltMarked)) {
+		DrawVisualEffectSwitch("Lightning", "Storm lightning (RDR2-style)");
+		if (TheSettingManager && TheSettingManager->GetSettingI("Shaders.Lightning.Status", "Enabled") != 0) {
+			if (ImGui::Button("Strike##lt_mid")) StormLightning::RequestTestStrike(0);
+			ImGui::SameLine();
+			if (ImGui::Button("Plume##lt_plume")) StormLightning::RequestTestStrike(1);
+			ImGui::SameLine();
+			if (ImGui::Button("Plume + Strike##lt_combo")) StormLightning::RequestTestStrike(2);
+			ImGui::SameLine();
+			if (ImGui::Button("Triple Volley##lt_triple")) StormLightning::RequestTestStrike(3);
+			ImGui::SameLine();
+			if (ImGui::Button("Near##lt_near")) StormLightning::RequestTestStrike(4);
+			if (ImGui::IsItemHovered()) WrappedTooltip("Fires an immediate test lightning event in front of your camera.");
+		}
+		DrawVisualItem({ "Shaders.Lightning.Main", nullptr, nullptr }, false);
+		ImGui::Dummy(ImVec2(0.0f, ImGui::GetStyle().ItemSpacing.y * 0.35f));
+	}
 
 	if (MenuWidgets::SubHeader("First-person gear weather###underdev_gw", true, ScopeMarked(kScopeGearWeather))) {
 		ImGui::PushID("ud_gw");

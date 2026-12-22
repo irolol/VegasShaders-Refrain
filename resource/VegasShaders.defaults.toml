@@ -2552,6 +2552,32 @@ ReflectionDebug = 0                    # UNOFFICIAL [0-2]: checking only. 1: in 
 [_Shaders.VolumetricClouds.Status]
 Enabled = false                        # UNOFFICIAL, EXPERIMENTAL (2026-10-11): real 3D clouds high above the ground, lit by the sun and the sky, moving with the wind and following the weather, in place of the game's flat cloud pictures. About 1 ms at 2560x1440 on a GTX 1070. Exteriors only.
 
+[_Shaders.Lightning.Main]
+ReplaceWeatherFlash = true          # UNOFFICIAL (2026-12-21), live: suppresses the weather mod's flat full-sky lightning flash while keeping its native thunder audio active.
+SyncToWeatherThunder = true         # UNOFFICIAL (2026-12-21), live: triggers a synced primary lightning strike whenever the weather mod fires a thunder/flash event.
+RainTransitionStart = 0.05          # [0.0-0.5] UNOFFICIAL (2026-12-21), live: weather transition percentage into rain at which distant approach plumes and far strikes begin activating.
+Frequency = 1.0                     # [0.0-3.0] UNOFFICIAL (2026-12-21), live: overall ambient lightning strike and cloud-plume rate during rain and storms.
+PlumeChance = 0.40                  # [0.0-1.0] UNOFFICIAL (2026-12-21), live: share of events that stay as intra-cloud sheet-lightning plumes without forming a ground bolt.
+MultiStrikeChance = 0.30            # [0.0-1.0] UNOFFICIAL (2026-12-21), live: chance to spawn simultaneous plume+strike combos or double/triple horizon strike volleys.
+Branching = 1.0                     # [0.0-2.0] UNOFFICIAL (2026-12-21), live: density and spread of forked secondary lightning branches.
+RestrikeChance = 0.75               # [0.0-1.0] UNOFFICIAL (2026-12-21), live: probability of multi-flicker restrikes re-illuminating the main ionized trunk after the initial return stroke.
+NearWeight = 0.45                   # [0.0-2.0] UNOFFICIAL (2026-12-21), live: relative probability of close strikes (~180-550 m, intense flash; set to 0 to disable near strikes).
+MidWeight = 1.0                     # [0.0-2.0] UNOFFICIAL (2026-12-21), live: relative probability of mid-distance strikes (~550 m - 2.2 km).
+FarWeight = 1.0                     # [0.0-2.0] UNOFFICIAL (2026-12-21), live: relative probability of distant horizon strikes (~2.2 - 6.5 km).
+BoltBrightness = 1.5                # [0.0-4.0] UNOFFICIAL (2026-12-21), live: HDR brightness multiplier for lightning bolt plasma cores and coronas.
+BoltThickness = 1.0                 # [0.3-3.0] UNOFFICIAL (2026-12-21), live: angular width multiplier for bolt trunks and branches.
+CloudGlowStrength = 1.4             # [0.0-4.0] UNOFFICIAL (2026-12-21), live: intensity of volumetric cloud-deck illumination around bolt origins and intra-cloud plumes.
+CloudGlowRadius = 1.0               # [0.3-3.0] UNOFFICIAL (2026-12-21), live: spread radius of the illuminated cloud plume halo.
+GroundPoolStrength = 1.35           # [0.0-4.0] UNOFFICIAL (2026-12-21), live: strength of the localized RDR2-style illuminated terrain/hill patch beneath each strike or plume.
+WorldFlashStrength = 0.85           # [0.0-3.0] UNOFFICIAL (2026-12-21), live: strength of directional cool-white lightning flash across facing terrain, buildings, and wet surfaces.
+ColorR = 0.78                       # [0.0-1.0] UNOFFICIAL (2026-12-21), live: red tint of the lightning plasma corona and atmospheric glow.
+ColorG = 0.88                       # [0.0-1.0] UNOFFICIAL (2026-12-21), live: green tint of the lightning plasma corona and atmospheric glow.
+ColorB = 1.00                       # [0.0-1.0] UNOFFICIAL (2026-12-21), live: blue tint of the lightning plasma corona and atmospheric glow.
+ForceActive = false                 # UNOFFICIAL (2026-12-21), live: allows storm lightning to fire in any exterior weather for live tuning and preview.
+TestTrigger = 0                     # [0-5] UNOFFICIAL (2026-12-21), live, test only: 1 mid strike, 2 cloud plume, 3 plume+strike combo, 4 triple volley, 5 near strike.
+
+[_Shaders.Lightning.Status]
+Enabled = false                     # UNOFFICIAL (2026-12-21), live, Under Development: RDR2-inspired 3D volumetric storm lightning with branched cloud-to-ground strikes, intra-cloud plumes, behind-ridge depth occlusion, and localized terrain illumination.
 [_Shaders.Bodycam.Main]
 FreeViewRestore = true               # UNOFFICIAL BUG FIX (2026-11-02), live: WideView remembers your field of view only while you are not aiming or in a menu, so switching Bodycam off gives back your own FOV. false = as before (switched on while aiming, the zoomed FOV stayed after switching it off).
 Fisheye = 0.45                         # UNOFFICIAL [0-1]: how much the wide lens bends straight lines outward towards the edges. Main = by day; Night and Interiors have their own value of every setting here (all but TextSize).
@@ -3391,6 +3417,8 @@ WetRing = 0.12                      # [0.0-0.5] Width of the soaked, darker, glo
 Ripples = 2.0                       # [0.0-2.0] Strength of the rain ripples on the puddles.
 Mirror = 0.0                        # [0.0-1.0] PBR puddle reflection boost: 0 = true physical water Fresnel (IOR 1.33, F0 = 0.02: transparent looking straight down so wet mud and pebbles show through, mirroring sky and buildings at grazing angles). Above 0 adds an angle-biased grazing boost for a wetter stylised street look without turning top-down water into opaque chrome.
 TracedReflections = 1.0             # [0.0-2.0] UNOFFICIAL, live: full-resolution hybrid traced reflections on puddles, soaked rims and rain-wet pavement (merges full-res screen-space neon/scene trace with RT and 3D world cubemap, with organic rain-ripple breakup and stretched wet-road sheen). 0 = legacy reflections only.
+TracedReflectionsDay = -1.0         # [-1.0-2.0] UNOFFICIAL, live: daytime strength for TracedReflections (-1 = follow TracedReflections). Keep lower in daylight so puddles do not blow out while boosting night light reflections.
+TracedReflectionsNight = -1.0       # [-1.0-2.0] UNOFFICIAL, live: nighttime strength for TracedReflections (-1 = follow TracedReflections). Raise at night for stronger neon, streetlamp, and wet-road trace glow without over-brightening daytime puddles.
 TracedBounce = 1.0                  # [0.0-3.0] UNOFFICIAL, live: multi-ray depth-occluded traced wet bounce light (RTGI-style colored indirect radiance from neon signs, marquees, lamps and walls onto wet streets, sidewalks and puddle rims, with 3D world cubemap off-screen fill and real contact shadows). 0 = off.
 BounceRadius = 1400.0               # [200.0-4000.0] UNOFFICIAL, live: trace reach in game units for TracedBounce and TracedReflections on wet ground.
 MapMode = true                      # Restart. The large-scale puddle terms (the field, the rim wander, the rain cover) in a world-space map built on the NVR DXVK extension (Compute\PuddleMap), so every surface gets the full puddles (no lean or dry fallbacks; 7-layer land gets its rain cover; its seventh layer's normal map is then flat). Without the extension: the in-shader path.

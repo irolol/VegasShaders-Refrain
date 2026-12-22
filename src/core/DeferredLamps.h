@@ -1101,6 +1101,9 @@ namespace DeferredLamps {
 			ManyLamps::TableFrame == ManyLamps::FrameId && ManyLamps::ListsFrame == ManyLamps::FrameId &&
 			(ManyLamps::ActiveLamps.empty() || ManyLamps::LastFroxelEntries == 0)) {
 			if (Shadows) ShadowedThisFrame = true;
+			// UNOFFICIAL 2026-12-22: Zero active lamps on screen means zero wet lamp streaks are missing; mark LampFilmDrawn
+			// so WetnessReflections does not misfire on 0-lamp exterior frames and flash legacy SSR puddles over terrain.
+			if (DeferredWetness::FilmLive) DeferredWetness::LampFilmDrawn = true;
 			StatZeroLamps++;
 			return;
 		}

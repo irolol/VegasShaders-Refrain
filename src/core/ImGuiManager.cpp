@@ -27,6 +27,7 @@
 #include "GpuDrivenWorld.h"
 #include "AssetBank.h"
 #include "BloodFluid.h"
+#include "StormLightning.h"
 #include "../effects/Reflections/Reflections.h"
 #include "../effects/AmbientOcclusion/AmbientOcclusion.h"
 #include "../effects/AmbientLight/AmbientLight.h"
@@ -397,6 +398,7 @@ void ImGuiManager::Shutdown() {
 	GpuDrivenWorld::ReleaseResources();
 	MaterialEditor::OnDeviceLost();
 	AssetBank::Shutdown();
+	StormLightning::Shutdown();
 	if (TheShaderManager && TheShaderManager->Effects.VolumetricClouds) TheShaderManager->Effects.VolumetricClouds->OnDeviceLost();
 	CompileProgress::Finish();
 	if (!gOverlay.ready) return;
@@ -636,6 +638,7 @@ static bool FollowDeviceState() {
 			GpuDrivenWorld::ReleaseResources();
 			MaterialEditor::OnDeviceLost();
 			AssetBank::Shutdown();
+			StormLightning::Shutdown();
 			if (TheShaderManager && TheShaderManager->Effects.VolumetricClouds) TheShaderManager->Effects.VolumetricClouds->OnDeviceLost();
 		}
 		gOverlay.deviceLost = true;
