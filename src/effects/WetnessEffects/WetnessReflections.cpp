@@ -46,12 +46,16 @@ bool WetnessReflectionsEffect::ShouldRender() {
 	WetnessEffectsShaders* Wetness = TheShaderManager->Shaders.Wetness;
 	if (!Wetness || !Wetness->Enabled) return false;
 	if (Settings.DebugView) return true;
-	// UNOFFICIAL 2026-11-30 unified reflections step 3: when Unified Reflections owns all wet surfaces (floors + wet walls) and the
-	// land lamp film already drew (or lamp film is off), skip the redundant WetnessEffects SSR pass completely.
+	// UNOFFICIAL 2026-11-30 unified reflections step 3: when Unified Reflections owns all wet surfaces (floors + wet walls),
+	// skip the redundant WetnessEffects SSR pass completely:
+	//  - On Vulkan (WetnessReflections.frag), lamp-film streaks are not implemented anyway so running when !LampFilmDrawn
+	//    only flashed legacy SSR puddles onto terrain on 0-lamp exterior frames.
+	//  - On D3D9, also skip when no lamps are active in the frustum (0 lamp streaks to draw).
+	const bool vulkanPass = !ExtFailed && DxvkCompute::PassesOn() && !DxvkCompute::KeptOnD3D9(Name);
 	if (DeferredWetness::ReflectionsWetReach() > 0.0f && DeferredWetness::ReflectionsWetWalls() >= 0.99f &&
-		(!Settings.LampFilm || DeferredWetness::LampFilmDrawn)) return false;
+		(vulkanPass || !Settings.LampFilm || DeferredWetness::LampFilmDrawn || ManyLamps::ActiveLamps.empty() || ManyLamps::LastFroxelEntries == 0)) return false;
 	// Fallback D3D9 technique only supports SkylightingMode 0; Vulkan pass supports both.
-	if ((ExtFailed || !DxvkCompute::PassesOn() || DxvkCompute::KeptOnD3D9(Name)) &&
+	if (!vulkanPass &&
 		TheSettingManager->GetSettingI("Shaders.PBR.Main", "SkylightingMode") != 0) return false;
 	return Wetness->Constants.Flags.x > 0.5f && Settings.Strength > 0.0f;
 }

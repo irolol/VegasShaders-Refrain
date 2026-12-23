@@ -3798,8 +3798,14 @@ namespace GrassFirst {
 		float scale[4] = {};
 		if (FAILED(TheRenderManager->device->GetVertexShaderConstantF(2, scale, 1))) return;
 		NiDX9RenderState* state = TheRenderManager->renderState;
-		RtCore::NoteGrass(geometry, state->GetTexture(0), (const float*)shader->pInstanceData, (std::min)((UINT)shader->ucInstanceCount, (UINT)NewGrass::kTufts),
-			NewGrass::GetModel(geometry).VertsPerModel, scale, state->GetRenderState(D3DRS_ALPHAREF));
+		const UINT vpm = NewGrass::GetModel(geometry).VertsPerModel;
+		UINT rtTufts = (std::min)((UINT)shader->ucInstanceCount, (UINT)NewGrass::kTufts);
+		if (vpm > 0u && geometry->geomData->m_usVertices >= vpm) {
+			const UINT byVerts = (UINT)geometry->geomData->m_usVertices / vpm;
+			if (byVerts > 0u && rtTufts > byVerts) rtTufts = byVerts;
+		}
+		RtCore::NoteGrass(geometry, state->GetTexture(0), (const float*)shader->pInstanceData, rtTufts,
+			vpm, scale, state->GetRenderState(D3DRS_ALPHAREF));
 	}
 
 	static void NoteGpuGrass(void* pass, UInt32 passId) {
@@ -4413,6 +4419,7 @@ namespace GrassFirst {
 				LARGE_INTEGER t0 = prof ? MainListProf::Now() : LARGE_INTEGER{};
 				ShaderSplit::MarkStage("GPU WORLD");
 				GpuDrivenWorld::RenderWorld(TheRenderManager->device);
+				if (ShaderSplit::CurrentContext == ShaderSplit::World) TAAEffect::NoteGpuWorldDraw();
 				if (prof) MainListProf::GpuRndSum += MainListProf::DiffMs(t0, MainListProf::Now());
 			}
 			{
@@ -7712,8 +7719,10 @@ void __fastcall RenderFirstPersonHook(Main* This, UInt32 edx, NiDX9Renderer* Ren
 			}
 		}
 		const NiMatrix33& axes = This->camera->m_worldTransform.rot;
+		// UNOFFICIAL 2026-12-19: _14 = 1.0f flags first-person camera space to VS (ObjectVertex / SkinTemplate) so viewDir is
+		// reconstructed from MVP + fpInvProj instead of FNV's world-camera c16 EyePosition (fixes B42 True Leaning B42TLTrn ADS chrome snap).
 		D3DXMATRIX fpInvView(
-			axes.data[0][2], axes.data[1][2], axes.data[2][2], 0.0f,
+			axes.data[0][2], axes.data[1][2], axes.data[2][2], 1.0f,
 			axes.data[0][1], axes.data[1][1], axes.data[2][1], 0.0f,
 			axes.data[0][0], axes.data[1][0], axes.data[2][0], 0.0f,
 			0.0f, 0.0f, 0.0f, 1.0f);

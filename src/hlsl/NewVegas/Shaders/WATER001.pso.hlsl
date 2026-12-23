@@ -74,16 +74,16 @@ PS_OUTPUT main(PS_INPUT pa, float2 pixel_pos : VPOS) {
     float3 surface_normal = getWaveTexture(pa, flat_dist, TESR_PlacedWaveParams).xyz;
     surface_normal = getRipples(pa, TESR_RippleSampler, surface_normal, flat_dist, TESR_WetnessData.z);
 
-    float refraction_coeff = (water_depth.y * depth_fog) * ((saturate(flat_dist * 0.002) * (-4 + VarAmounts.w)) + 4);
+    float shore_damp = smoothstep(0.0f, 0.14f, water_depth.x);
+    float refraction_coeff = (water_depth.y * depth_fog * shore_damp) * ((saturate(flat_dist * 0.002) * (-4 + VarAmounts.w)) + 4);
     float4 reflection_pos = getReflectionSamplePosition(pa, surface_normal, refraction_coeff * placed_water_refraction_modifier );
     //float4 reflection = linearize(tex2Dproj(ReflectionMap, reflectionPos));
     float4 refraction_pos = reflection_pos;
     refraction_pos.y = refraction_pos.w - reflection_pos.y;
     float3 refracted_depth = tex2Dlod(DepthMap, float4(waterDepthUV(refraction_pos, TESR_WaterJitter), 0.0f, 0.0f)).rgb * placed_water_depth_modifier;
-    if (refracted_depth.x < 0.001f) {
-        refraction_pos = screen_pos;
-        refracted_depth = unbent_depth * placed_water_depth_modifier;
-    }
+    float ref_valid = smoothstep(0.001f, 0.02f, refracted_depth.x);
+    refraction_pos = lerp(screen_pos, refraction_pos, ref_valid);
+    refracted_depth = lerp(unbent_depth * placed_water_depth_modifier, refracted_depth, ref_valid);
 
     float4 refr_c = linearize(tex2Dproj(RefractionMap, refractionLookup(refraction_pos, TESR_RenderScale, TESR_ReciprocalResolution)));
     float4 pix = refr_c;
@@ -98,6 +98,7 @@ PS_OUTPUT main(PS_INPUT pa, float2 pixel_pos : VPOS) {
     pix = lerp(refr_c, pix, depth_fog);
     pix = getFresnel(surface_normal, eye_direction, lin_horizon_color, TESR_PlacedWaveParams.w, pix);
     pix = getSpecular(surface_normal, TESR_SunDirection.xyz, eye_direction, lin_sun_color.rgb, pix);
+    pix.rgb += getWaterGlints(pa, surface_normal, TESR_SunDirection.xyz, eye_direction, lin_sun_color.rgb, is_day_time);
 
     pix = delinearize(pix);
     

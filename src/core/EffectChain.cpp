@@ -164,6 +164,7 @@
 #include "DeferredLamps.h"	// UNOFFICIAL 2026-11-16 fd-batchA item 2 (LampShadowsDrawn)
 #include "DeferredWetness.h"	// UNOFFICIAL 2026-11-20 DeferredWetness::Fallback before PreStep_RtCore
 #include "FlashlightDeferred.h"	// UNOFFICIAL 2026-12-08 post-blended volumetric flashlight beam pass
+#include "StormLightning.h"		// UNOFFICIAL 2026-12-21 RDR2-style 3D volumetric storm lightning (Under Development)
 #include "CapsuleShadows.h"	// UNOFFICIAL 2026-10-31 CapsuleShadows
 #include "BackDepth.h"	// UNOFFICIAL 2026-10-31 BackDepth
 #include "EffectSelfTest.h"
@@ -608,6 +609,9 @@ void ShaderManager::PreStep_VolumetricClouds(ChainContext& ctx) {
 		GpuProfileScope gpu(cloudsTimer, Device);
 		Effects.VolumetricClouds->RenderClouds(Device, RenderTarget, TheTextureManager->RenderedSurface, SourceSurface);
 	}
+	// UNOFFICIAL 2026-12-21 StormLightning (Under Development): runs right after VolumetricClouds (reads TESR_CloudHistory)
+	// and before Reflections, VolumetricFog, Bloom, and PrecipitationsWorld so puddles reflect bolts/plumes and bloom halos cores.
+	StormLightning::Render(Device, RenderTarget, TheTextureManager->RenderedSurface);
 }
 
 void ShaderManager::PreStep_AmbientLightTakeover(ChainContext& ctx) {
@@ -1145,11 +1149,14 @@ void ShaderManager::PreStep_SunGlare(ChainContext& ctx) {
 	IDirect3DDevice9* Device = ctx.Device;
 	IDirect3DSurface9* RenderTarget = ctx.RenderTarget;
 	IDirect3DSurface9* SourceSurface = ctx.SourceSurface;
-	if (!Effects.SunGlare) return;
-	{
+	if (Effects.SunGlare) {
 		GpuProfileScope gpu(sunGlareTimer, Device);
-		{ Effects.SunGlare->Render(Device, RenderTarget, TheTextureManager->RenderedSurface, 0, true, SourceSurface); PixelInspector::AfterFrame(Effects.SunGlare); }
+		{ Effects.SunGlare->Render(Device, RenderTarget, TheTextureManager->RenderedSurface, 0, false, SourceSurface); PixelInspector::AfterFrame(Effects.SunGlare); }
 	}
+	// UNOFFICIAL 2026-12-22 StormLightning Pass 2: runs AFTER Shadows, AO, Puddles/Wetness, Reflections, VolumetricFog,
+	// and GodRays (and BEFORE RayReconstruction + LumaExposureBloom) so world skylight, wet/puddle sky & bolt reflections,
+	// aerial haze, and post-flash HDR camera/eye auto-exposure preserve traced reflections & emissive lights!
+	StormLightning::RenderPostWorld(Device, RenderTarget, TheTextureManager->RenderedSurface);
 }
 
 void ShaderManager::PreStep_RayReconstruction(ChainContext& ctx) {
@@ -1294,13 +1301,15 @@ void ShaderManager::PostStep_TonemapProbes(ChainContext& ctx) {
 }
 
 void ShaderManager::PostStep_FusedPassPlan(ChainContext& ctx) {
-	// UNOFFICIAL 2026-10-14: neighbouring per-pixel passes in one. Coloring then the LUT (Coloring.fx.hlsl's ColoringLUT), and Cinema
-	// then the sky dither (Cinema.fx.hlsl's CinemaSkyDither) when nothing renders between them (image adjust idle, no body camera).
-	// Same maths; the colour is just not rounded to the buffer's precision in between.
-	const bool colorLUT = renders(Effects.Coloring) && !Effects.LUT->Settings.PreTonemapping && renders(Effects.LUT) &&
+	// UNOFFICIAL 2026-10-14: neighbouring per-pixel passes in one. Coloring then the LUT (Coloring.fx.hlsl's ColoringLUT)
+	// when the early post-tonemap LUT runs, and Cinema then the sky dither (Cinema.fx.hlsl's CinemaSkyDither) when nothing
+	// renders between them (image adjust, late post-tonemap LUT, body camera, dream all idle).
+	const bool earlyLUT = Effects.LUT && Effects.LUT->ShouldRenderEarly();
+	const bool lateLUT  = Effects.LUT && Effects.LUT->ShouldRenderLate();
+	const bool colorLUT = renders(Effects.Coloring) && earlyLUT &&
 		Effects.Coloring->Effect->GetTechniqueByName("ColoringLUT");
 	const bool cinemaDither = renders(Effects.Cinema) && renders(Effects.SkyDither) && !renders(Effects.ImageAdjust) &&
-		!renders(Effects.Bodycam) && !renders(Effects.Dream) && Effects.Cinema->Effect->GetTechniqueByName("CinemaSkyDither");
+		!lateLUT && !renders(Effects.Bodycam) && !renders(Effects.Dream) && Effects.Cinema->Effect->GetTechniqueByName("CinemaSkyDither");
 	ctx.colorLUT = colorLUT;
 	ctx.cinemaDither = cinemaDither;
 }
@@ -1308,19 +1317,26 @@ void ShaderManager::PostStep_FusedPassPlan(ChainContext& ctx) {
 void ShaderManager::PostStep_FinalEffect(ChainContext& ctx) {
 	const bool colorLUT = ctx.colorLUT;
 	const bool cinemaDither = ctx.cinemaDither;
+	const bool earlyLUT = Effects.LUT && Effects.LUT->ShouldRenderEarly();
+	const bool lateLUT  = Effects.LUT && Effects.LUT->ShouldRenderLate();
 	// Name the effect that will render last so its final pass writes the game target directly and
 	// the chain ends without a copy (FrameChain::SetFinalEffect). Same order as the calls below; the
 	// tests are the ones EffectRecord::Render applies. A wrong guess is repaired in FrameChain::Owns.
 	{
 		EffectRecord* const order[] = {
-			Effects.Rain, Effects.Snow, Effects.BloomLegacy, Effects.HeatHaze, Effects.Coloring, Effects.LUT, Effects.DepthOfField,
-			Effects.MotionBlur, Effects.WaterLens, Effects.LowHF, Effects.DitherBuster,
-			Effects.SMAA, Effects.FXAA, Effects.Sharpening, Effects.Cinema, Effects.ImageAdjust, Effects.Bodycam, Effects.Dream, Effects.SkyDither, Effects.Debug,
+			Effects.Rain, Effects.Snow, Effects.BloomLegacy, Effects.HeatHaze, Effects.Coloring,
+			(earlyLUT && !lateLUT) ? Effects.LUT : nullptr,
+			Effects.DepthOfField, Effects.MotionBlur, Effects.WaterLens, Effects.LowHF, Effects.DitherBuster,
+			Effects.SMAA, Effects.FXAA, Effects.Sharpening, Effects.Cinema, Effects.ImageAdjust,
+			lateLUT ? Effects.LUT : nullptr,
+			Effects.Bodycam, Effects.Dream, Effects.SkyDither, Effects.Debug,
 			TheCoverMap };	// UNOFFICIAL 2026-10-27: the cover map's debug view (PersistentDebugView), last
 		EffectRecord* last = nullptr;
 		for (EffectRecord* effect : order)
 			if (effect && effect->Enabled && effect->Effect && effect->ShouldRender() &&
 				!(colorLUT && effect == Effects.LUT) && !(cinemaDither && effect == Effects.SkyDither)) last = effect;
+		// During an exterior split transition (both early and late LUT active), do not let the early pass claim FinalEffect.
+		if (last == Effects.LUT && earlyLUT && lateLUT) last = nullptr;
 		if (Effects.Debug->ClipViewActive()) last = Effects.Debug; // UNOFFICIAL: the clipping view draws after everything
 		Chain.SetFinalEffect(last);
 	}
@@ -1348,7 +1364,7 @@ void ShaderManager::PostStep_WeatherAndLegacyBloom(ChainContext& ctx) {
 	IDirect3DSurface9* SourceSurface = ctx.SourceSurface;
 	{
 		GpuProfileScope gpu(weatherTimer, Device);
-		{ Effects.Rain->Render(Device, RenderTarget, TheTextureManager->RenderedSurface, 0, false, SourceSurface); PixelInspector::AfterFrame(Effects.Rain); }
+		{ Effects.Rain->Render(Device, RenderTarget, TheTextureManager->RenderedSurface, Effects.Rain->Technique(), false, SourceSurface); PixelInspector::AfterFrame(Effects.Rain); }
 		{ Effects.Snow->Render(Device, RenderTarget, TheTextureManager->RenderedSurface, Effects.Snow->Technique(), false, SourceSurface); PixelInspector::AfterFrame(Effects.Snow); }
 		// UNOFFICIAL 2026-10-26: GPU-simulated rain / snow drops (off by default; needs NVR DXVK 1.5-particles, nothing without it)
 		{
@@ -1379,11 +1395,13 @@ void ShaderManager::PostStep_ColoringLUT(ChainContext& ctx) {
 	IDirect3DSurface9* RenderTarget = ctx.RenderTarget;
 	IDirect3DSurface9* SourceSurface = ctx.SourceSurface;
 	const bool colorLUT = ctx.colorLUT;
+	const bool earlyLUT = Effects.LUT && Effects.LUT->ShouldRenderEarly();
 	// screenspace coloring/blurring effects get rendered last
 	{
 		GpuProfileScope gpu(colorTimer, Device);
+		if (earlyLUT) Effects.LUT->PreparePass(false);
 		{ Effects.Coloring->Render(Device, RenderTarget, TheTextureManager->RenderedSurface, colorLUT ? 1 : 0, false, SourceSurface); PixelInspector::AfterFrame(Effects.Coloring); }
-		if (!Effects.LUT->Settings.PreTonemapping && !colorLUT)
+		if (earlyLUT && !colorLUT)
 			{ Effects.LUT->Render(Device, RenderTarget, TheTextureManager->RenderedSurface, 0, false, SourceSurface); PixelInspector::AfterFrame(Effects.LUT); }
 	}
 }
@@ -1517,6 +1535,12 @@ void ShaderManager::PostStep_ImageAdjust(ChainContext& ctx) {
 	{
 		GpuProfileScope gpu(imageAdjustTimer, Device);
 		{ Effects.ImageAdjust->Render(Device, RenderTarget, TheTextureManager->RenderedSurface, 0, false, SourceSurface); PixelInspector::AfterFrame(Effects.ImageAdjust); }
+	}
+	if (Effects.LUT && Effects.LUT->ShouldRenderLate()) {
+		static GpuTimer lutTimer("LUT (post-ImageAdjust)");
+		GpuProfileScope gpu(lutTimer, Device);
+		Effects.LUT->PreparePass(true);
+		{ Effects.LUT->Render(Device, RenderTarget, TheTextureManager->RenderedSurface, 0, false, SourceSurface); PixelInspector::AfterFrame(Effects.LUT); }
 	}
 }
 

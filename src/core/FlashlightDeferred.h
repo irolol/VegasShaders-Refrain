@@ -408,9 +408,14 @@ namespace FlashlightDeferred {
 			cb.flFwd[3] = sceneIsLinear ? 1.0f : 0.0f;
 			const bool muzzleAttached = f && f->Settings.attachToWeapon && f->Settings.attachToMuzzle;
 			const bool fromEye = !muzzleAttached && (TheSettingManager->GetSettingI("Shaders.Flashlight.Deferred", "ViewModelFromEye") != 0);
-			cb.flPos[0] = fromEye ? -16.0f * Vm.rows[2][0] : fs.pos.x - Vm.shift.x;
-			cb.flPos[1] = fromEye ? -16.0f * Vm.rows[2][1] : fs.pos.y - Vm.shift.y;
-			cb.flPos[2] = fromEye ? -16.0f * Vm.rows[2][2] : fs.pos.z - Vm.shift.z;
+			D3DXVECTOR3 vmPosRel = fs.pos;
+			if (muzzleAttached && f->hasVmLightPos) {
+				const D3DXVECTOR4& cam = TheRenderManager->CameraPosition;
+				vmPosRel = D3DXVECTOR3(f->vmLightPos.x - cam.x, f->vmLightPos.y - cam.y, f->vmLightPos.z - cam.z);
+			}
+			cb.flPos[0] = fromEye ? -16.0f * Vm.rows[2][0] : vmPosRel.x - Vm.shift.x;
+			cb.flPos[1] = fromEye ? -16.0f * Vm.rows[2][1] : vmPosRel.y - Vm.shift.y;
+			cb.flPos[2] = fromEye ? -16.0f * Vm.rows[2][2] : vmPosRel.z - Vm.shift.z;
 			cb.flPos[3] = fs.reach;
 			cb.flDir[0] = fs.axis.x; cb.flDir[1] = fs.axis.y; cb.flDir[2] = fs.axis.z; cb.flDir[3] = fs.cosOuter;
 			cb.flColor[0] = fs.linearColor.x; cb.flColor[1] = fs.linearColor.y; cb.flColor[2] = fs.linearColor.z; cb.flColor[3] = fs.cosInner;

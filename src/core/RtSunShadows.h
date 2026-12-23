@@ -41,4 +41,5 @@ namespace RtSunShadows {
 	D3DXVECTOR4* ForwardConstant(int Index);	// 0-3: TESR_RtSunRowX, RowY, RowW, TESR_RtSunData
 	void	UpdateForward(bool Exterior, bool LookupsRun);	// ShadowsExteriorEffect::UpdateConstants, every frame: this frame's constants
 	void	ReleaseResources();
+	UInt32	ForwardAge();							// UNOFFICIAL 2026-12-18: frames since TESR_RtSunForward was traced (1 normal, 2 OverlapExchange)
 }

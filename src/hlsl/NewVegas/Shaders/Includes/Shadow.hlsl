@@ -952,6 +952,22 @@ float4 GetShadowSmoothNormal(float4x4 modelViewProj, float3 position, float3 nor
     return float4(len2 > 1.0e-12f ? worldN * rsqrt(len2) : 0.0f, SHADOW_VS_SENTINEL);
 }
 
+// UNOFFICIAL 2026-12-19: First-person tangent-space view vector reconstructed from MVP + fpInvProj when
+// RenderFirstPersonHook sets TESR_InvViewTransform[0][3] = 1.0f. Immune to FNV's world-camera c16 EyePosition
+// becoming stale/inverted when B42 True Leaning translates B42TLTrn (e.g. Y = -50 during lean+ADS).
+float3 GetShadowViewDirTS(float4x4 modelViewProj, float3x3 toTangent, float4 clip) {
+    float4 vp = mul(clip, TESR_InvProjectionTransform);
+    vp /= vp.w;
+    float3 toEyeV = -(vp.xyz * (clip.w / (abs(vp.z) > 1e-6f ? vp.z : 1e-6f)));
+    float4 dT = mul(modelViewProj, float4(toTangent[0], 0.0f));
+    float4 dB = mul(modelViewProj, float4(toTangent[1], 0.0f));
+    float4 dN = mul(modelViewProj, float4(toTangent[2], 0.0f));
+    float3 vT = mul(float4(dT.x, dT.y, 0.0f, dT.w), TESR_InvProjectionTransform).xyz;
+    float3 vB = mul(float4(dB.x, dB.y, 0.0f, dB.w), TESR_InvProjectionTransform).xyz;
+    float3 vN = mul(float4(dN.x, dN.y, 0.0f, dN.w), TESR_InvProjectionTransform).xyz;
+    return float3(dot(vT, toEyeV), dot(vB, toEyeV), dot(vN, toEyeV));
+}
+
 // UNOFFICIAL 2026-10-24 SmoothObjectNormals ([Shaders.PBR.Main] SmoothObjectNormals, restart: OBJECT_SMOOTH_NORMALS from
 // ShaderRecord::BuildDefines; user 2026-10-24: in lamp-lit interiors every triangle of a character's clothes showed, flat with hard
 // edges). The object shaders get their normal in tangent space and had no world normal in the pixel shader, so GetShadowGeometricNormal

@@ -85,7 +85,7 @@ namespace EffectSelfTest {
 	// numbers. slug: the shot's file name part.
 	struct Config { const char* name; const char* slug; void (*apply)(BounceValues&); bool bloomOff = false; bool pictureOnly = false; };
 	// critic-notes 13's list. (9, "defaults + PanelGlow", goes in only once B-16 is approved and merged.)
-	inline const Config Configs[] = {
+	inline constexpr Config Configs[] = {
 		{ "spill off", "spill-off", [](BounceValues& v) { v.neonSpill = 0.0f; } },
 		{ "your settings", "yours", [](BounceValues&) {} },
 		{ "your settings, half strength", "yours-half", [](BounceValues& v) { v.neonSpill *= 0.5f; } },

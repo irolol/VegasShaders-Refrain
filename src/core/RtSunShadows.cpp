@@ -106,8 +106,14 @@ namespace {
 	char		forwardWhy[200] = "not checked yet";
 	IDirect3DTexture9*	forwardTexture = nullptr;
 	IDirect3DSurface9*	forwardSurface = nullptr;
+	// UNOFFICIAL 2026-12-18: previous frame's depth + camera so OverlapExchange=3 (RtCore::OutputsLate) packs
+	// frame N-1's visibility with frame N-1's matching depth and camera instead of frame N's mismatched depth.
+	IDirect3DTexture9*	prevDepthTexture = nullptr;
+	IDirect3DSurface9*	prevDepthSurface = nullptr;
+	UINT				prevDepthW = 0, prevDepthH = 0;
+	bool				prevDepthValid = false;
 	struct ForwardCamera { D3DXMATRIX view; D3DXVECTOR3 location; float p11, p22, sx, sy, jx, jy; bool valid; UInt32 frame; };
-	ForwardCamera forwardPending = {}, forwardTraced = {};
+	ForwardCamera forwardPending = {}, forwardPrev = {}, forwardTraced = {};
 	bool		forwardThisFrame = false;		// this frame's Record traced for the lookup (Apply packs instead of multiplying)
 	D3DXVECTOR4	forwardConstants[4] = {};		// TESR_RtSunRowX, RowY, RowW, TESR_RtSunData
 	ID3D9NvrExtPipeline* forwardPipeline = nullptr;
@@ -388,8 +394,10 @@ namespace {
 				lastW = tw; lastH = th; lastFrame = frameNow;
 				IDirect3DBaseTexture9* motion = Texture("TESR_ObjectMotionBuffer");
 				const D3DXVECTOR4* motionData = Constant("TESR_ObjectMotionData");
-				// (ObjectMotion is full size: only with a full-size trace, where the denoiser's pixels are its pixels)
-				const bool moved = imageMotion >= 0 && tw == rw && th == rh && motion && motionData && motionData->x > 0.0f && RtCore::CopyIn(imageMotion, motion);
+				// UNOFFICIAL 2026-12-18: RtShadowDenoiseTemporal / Stabilize / Ffx all sample motionImage at full-res sourceOf(pixel)
+				// and imageMotion is allocated at full screen size, so ObjectMotion works at HalfResolution=true as well (fixes
+				// moving 3rd-person Power Armor / actor shadow smear and flicker at half-res).
+				const bool moved = imageMotion >= 0 && motion && motionData && motionData->x > 0.0f && RtCore::CopyIn(imageMotion, motion);
 				RtShadowDenoise::Settings ds;
 				ds.maxHistory = S.denoiserHistory; ds.maxRadius = S.denoiserMaxRadius / (float)scale; ds.stabilize = S.denoiserStabilize;
 				ds.debugView = S.denoiserDebugView;
@@ -608,9 +616,9 @@ namespace {
 		return forwardPipeline;
 	}
 
-	// The traced visibility (Source: what Apply would have multiplied in) and the frame's view depth into TESR_RtSunForward. False: not drawn.
-	bool PackForward(IDirect3DDevice9* Device, IDirect3DTexture9* Source) {
-		IDirect3DBaseTexture9* depth = Texture("TESR_DepthBuffer");
+	// The traced visibility (Source: what Apply would have multiplied in) and the matching view depth into TESR_RtSunForward. False: not drawn.
+	bool PackForward(IDirect3DDevice9* Device, IDirect3DTexture9* Source, IDirect3DBaseTexture9* DepthOverride = nullptr) {
+		IDirect3DBaseTexture9* depth = DepthOverride ? DepthOverride : Texture("TESR_DepthBuffer");
 		const D3DXVECTOR4* cameraData = Constant("TESR_CameraData");
 		ID3D9NvrExtPipeline* pipeline = ForwardPipeline();
 		ID3D9NvrExtSampler* point = DxvkCompute::PointClamp();
@@ -691,14 +699,43 @@ namespace RtSunShadows {
 		const bool forward = forwardThisFrame;
 		forwardThisFrame = false;
 		if (forward) {
-			if (traced && signalTexture && PackForward(Device, signalTexture)) {
-				forwardTraced = forwardPending;
-				forwardTraced.frame = TheFrameRateManager ? TheFrameRateManager->FrameNumber : 0;
+			const UInt32 frameNow = TheFrameRateManager ? TheFrameRateManager->FrameNumber : 0;
+			const bool outputsLate = RtCore::OutputsLate();
+			const bool usePrev = outputsLate && prevDepthValid && prevDepthTexture && forwardPrev.valid && (frameNow - forwardPrev.frame <= 2u);
+			if (traced && signalTexture && PackForward(Device, signalTexture, usePrev ? static_cast<IDirect3DBaseTexture9*>(prevDepthTexture) : nullptr)) {
+				if (usePrev) {
+					forwardTraced = forwardPrev;
+				} else {
+					forwardTraced = forwardPending;
+					forwardTraced.frame = frameNow;
+				}
 				if (forwardPacks++ == 0)
 					Logger::Log("UNOFFICIAL Vegas Shaders DXVK: RT sun shadows Mode 1 through the shaders' own sun lookup (ForwardLookup): the traced visibility + depth packed "
 						"for the next frame's draws (%.0f%% x %.0f%% of %ux%u, depth tolerance %.3f); the deferred apply keeps the contact shadows only.",
 						100.0f * forwardTraced.sx, 100.0f * forwardTraced.sy, TheRenderManager->width, TheRenderManager->height, S.forwardTolerance);
 			}
+			// Snapshot this frame's depth + camera for next frame in case OverlapExchange leaves next frame's exchange open.
+			IDirect3DBaseTexture9* curDepthBase = Texture("TESR_DepthBuffer");
+			if (curDepthBase && curDepthBase->GetType() == D3DRTYPE_TEXTURE) {
+				IDirect3DTexture9* curDepth = static_cast<IDirect3DTexture9*>(curDepthBase);
+				D3DSURFACE_DESC dd = {};
+				if (SUCCEEDED(curDepth->GetLevelDesc(0, &dd)) && dd.Width > 0 && dd.Height > 0) {
+					if (!prevDepthTexture || prevDepthW != dd.Width || prevDepthH != dd.Height) {
+						if (prevDepthSurface) { prevDepthSurface->Release(); prevDepthSurface = nullptr; }
+						if (prevDepthTexture) { prevDepthTexture->Release(); prevDepthTexture = nullptr; }
+						prevDepthW = dd.Width; prevDepthH = dd.Height;
+						if (SUCCEEDED(Device->CreateTexture(dd.Width, dd.Height, 1, D3DUSAGE_RENDERTARGET, dd.Format, D3DPOOL_DEFAULT, &prevDepthTexture, nullptr)) && prevDepthTexture)
+							prevDepthTexture->GetSurfaceLevel(0, &prevDepthSurface);
+					}
+					IDirect3DSurface9* srcSurf = nullptr;
+					if (prevDepthSurface && SUCCEEDED(curDepth->GetSurfaceLevel(0, &srcSurf)) && srcSurf) {
+						prevDepthValid = SUCCEEDED(Device->StretchRect(srcSurf, nullptr, prevDepthSurface, nullptr, D3DTEXF_POINT));
+						srcSurf->Release();
+					}
+				}
+			}
+			forwardPrev = forwardPending;
+			forwardPrev.frame = frameNow;
 			return;
 		}
 		if (!traced || S.debugView == 2 || S.debugView >= 4 || !signalTexture) return;
@@ -897,5 +934,12 @@ namespace RtSunShadows {
 		DxvkCompute::Drop(penumbraPipeline);
 		penumbraTried = false;
 		RtDenoise::Release(denoiser);
+	}
+
+	UInt32 ForwardAge() {
+		if (!forwardTraced.valid) return 1u;
+		const UInt32 now = TheFrameRateManager ? TheFrameRateManager->FrameNumber : 0;
+		const UInt32 age = now > forwardTraced.frame ? (now - forwardTraced.frame) : 1u;
+		return age > 2u ? 2u : age;
 	}
 }

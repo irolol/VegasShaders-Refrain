@@ -283,9 +283,9 @@ namespace {
 		c[ImGuiCol_ResizeGripActive] = Alpha(acc, 0.8f);
 		c[ImGuiCol_Tab] = Mix(bg, field, 0.5f);
 		c[ImGuiCol_TabHovered] = Mix(field, acc, 0.3f);
-		c[ImGuiCol_TabActive] = Mix(field, acc, 0.18f);
-		c[ImGuiCol_TabUnfocused] = Mix(bg, field, 0.4f);
-		c[ImGuiCol_TabUnfocusedActive] = Mix(bg, field, 0.8f);
+		c[ImGuiCol_TabSelected] = Mix(field, acc, 0.18f);
+		c[ImGuiCol_TabDimmed] = Mix(bg, field, 0.4f);
+		c[ImGuiCol_TabDimmedSelected] = Mix(bg, field, 0.8f);
 		c[ImGuiCol_DockingPreview] = Alpha(acc, 0.5f);
 		c[ImGuiCol_DockingEmptyBg] = bg;
 		c[ImGuiCol_PlotLines] = Mix(text, bg, 0.3f);

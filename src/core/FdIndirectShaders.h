@@ -67,6 +67,7 @@ namespace FdIndirectShaders {
 		"  float metal = abs(model - 4.0f) < 0.5f ? 0.0f : saturate((m.r - floor(m.r + 0.004f)) / 0.484375f);"
 		"  if (model > 4.5f && model < 9.5f) return float4(1.0f, 0.0f, 0.5f, 0.0f);"
 		"  float b = m.b < -1.99f && m.b > -3.01f ? -2.0f - m.b : m.b; clip(b);"
+		"  if (abs(model - 15.0f) < 0.5f && spec > 0.5f) return float4(saturate(b), 0.0f, 1.0f, 0.0f);"
 		"  return float4(saturate(b), metal, (spec > 0.5f || metal > 0.02f) && (model < 3.5f || model > 10.5f) ? 1.0f : 0.5f, 0.0f); }";
 
 	// AmbientLight's albedo (NVR_ALAlbedo, s12 of its Apply and balance passes): validates COLOR1 against TESR_DepthBuffer
@@ -96,7 +97,8 @@ namespace FdIndirectShaders {
 		"  float metal = 0.0f;"
 		"  if (G.y > 0.5f) {"
 		"    float4 m = tex2D(M, uv);"
-		"    metal = (m.r > 0.5f && abs(floor(m.r + 0.01f) - 4.0f) >= 0.5f && abs(floor(m.r + 0.01f) - 20.0f) >= 0.5f) ? saturate((m.r - floor(m.r + 0.004f)) / 0.484375f) : 0.0f;"
+		"    float mc = floor(m.r + 0.01f); float mMod = mc >= 15.5f ? mc - 16.0f : mc;"
+		"    metal = (m.r > 0.5f && abs(mMod - 4.0f) > 0.5f && abs(mMod - 15.0f) > 0.5f) ? saturate((m.r - floor(m.r + 0.004f)) / 0.484375f) : 0.0f;"
 		"  }"
 		"  float gain = G.y > 0.5f ? G.x : 1.0f;"
 		"  return float4(max(a.rgb, 0.0f) * (1.0f - metal) * gain, a.a); }";

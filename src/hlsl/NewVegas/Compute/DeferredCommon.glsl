@@ -512,6 +512,12 @@ float FDFoliageHighlightEnc(float g) {
 float FoliageSunWeightOf(float b) { return LinColor(vec3(max(b - kFoliageSunCode, 0.0))).x; }
 float FoliageHighlightOf(float enc) { return kFoliageHighlightMax * LinColor(vec3(saturate(enc))).x; }
 
+float SunDiscAreaNorm(float r) {
+    const float alpha = max(r * r, 0.002);
+    const float ratio = alpha / clamp(alpha + 0.5 * kSunRadius, 0.0, 1.0);
+    return ratio * ratio;
+}
+
 vec3 PBRSun(float metal, float r, vec3 baseColor, vec3 N, vec3 V, vec3 L, vec3 radiance, float specF0Diel, bool allowSmith, float clearcoat, float pearl) {
     const float dielDiff = min(specF0Diel, 0.04);
     const vec3 nrm = normalize(N);
@@ -546,6 +552,10 @@ vec3 PBRSun(float metal, float r, vec3 baseColor, vec3 N, vec3 V, vec3 L, vec3 r
         fresSpec = Fresnel(f0Spec, max(RoughReflectivityF90(f0Spec, r, metal) * pearlF90Tint, f0Spec), LdotH);
     }
     vec3 specOut = BRDFPi(r, fresSpec, NdotV, NdotS, NdotH, allowSmith) * MultiScatterMetalBoost(f0Base, r, NdotV, metal);
+    if (allowSmith && (HasFlag(kFlagSmithCorrelated) || HasFlag(kFlagSmithCorrTest))) {
+        const float areaNorm = SunDiscAreaNorm(r);
+        specOut *= HasFlag(kFlagSmithCorrTest) ? mix(1.0, areaNorm, cb.pbrMath.x) : areaNorm;
+    }
     if (clearcoat > 0.001 && metal > 0.05) {
         specOut *= CandyCoatAbsorption(metalCol, NdotV, clearcoat, metal);
     }
@@ -555,7 +565,11 @@ vec3 PBRSun(float metal, float r, vec3 baseColor, vec3 N, vec3 V, vec3 L, vec3 r
         const float omc = 1.0 - LdotH;
         const float omc2 = omc * omc;
         const float Fc = 0.04 + 0.96 * (omc2 * omc2 * omc);
-        const float coatSpec = BRDFPi(0.06, vec3(Fc), NdotV, NdotS, NdotH, allowSmith).x * rawNdotS;
+        float coatSpec = BRDFPi(0.06, vec3(Fc), NdotV, NdotS, NdotH, allowSmith).x * rawNdotS;
+        if (allowSmith && (HasFlag(kFlagSmithCorrelated) || HasFlag(kFlagSmithCorrTest))) {
+            const float coatAreaNorm = SunDiscAreaNorm(0.06);
+            coatSpec *= HasFlag(kFlagSmithCorrTest) ? mix(1.0, coatAreaNorm, cb.pbrMath.x) : coatAreaNorm;
+        }
         total = total * (1.0 - 0.25 * coatW * Fc) + radiance * (coatSpec * coatW);
     }
     return total;

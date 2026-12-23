@@ -158,12 +158,18 @@ void main() {
 			// (2026-11-07 rtgap-tess 1a) + the bumps' Strength while they are drawn: a point in a hollow of the depth buffer lies under the
 			// flat RT surface, and its ray was blocked at once
 			vec3 start = position + normal * ((turned ? 0.25 : 1.0) * (p.bias.x + p.bias.y * viewZ + rtTessSlack(p.slack, viewZ))) + p.sun.xyz * p.bias.z;
-			if (traceFixes) {	// (TraceFixes, fork F6) the sun's side of the geometric face; offsets by the pixel's footprint and 1 / cos (capped at 4x)
-				const vec3 sunSide = facingGeo >= 0.0 ? geo : -geo;
-				const float slope = min(1.0 / max(abs(facingGeo), 0.05), 4.0);
-				const float footprint = 2.0 * viewZ * length(p.up.xyz) / max(p.full.y, 1.0);
-				const float normalOffset = p.bias.x + p.bias.y * viewZ + rtTessSlack(p.slack, viewZ) + 0.5 * footprint * slope;
-				start = position + sunSide * normalOffset + p.sun.xyz * (p.bias.z * slope);
+			if (traceFixes) {	// (TraceFixes, fork F6) outward geometric normal when facing sun; UNOFFICIAL 2026-12-18: never flip -geo into curved/grazing armor
+				if (facingGeo >= 0.0) {
+					const float slope = min(1.0 / max(facingGeo, 0.05), 4.0);
+					const float footprint = 2.0 * viewZ * length(p.up.xyz) / max(p.full.y, 1.0);
+					const float normalOffset = p.bias.x + p.bias.y * viewZ + rtTessSlack(p.slack, viewZ) + 0.5 * footprint * slope;
+					start = position + geo * normalOffset + p.sun.xyz * (p.bias.z * slope);
+				} else if (!turned) {
+					const float slope = min(1.0 / max(facing, 0.10), 2.5);
+					const float footprint = 2.0 * viewZ * length(p.up.xyz) / max(p.full.y, 1.0);
+					const float normalOffset = p.bias.x + p.bias.y * viewZ + rtTessSlack(p.slack, viewZ) + 0.5 * footprint * slope;
+					start = position + normal * normalOffset + p.sun.xyz * (p.bias.z * slope);
+				}
 			}
 			rayQueryEXT q;
 			// Soft shadows: one ray a pixel toward a point of the sun's disc, a different one each pixel and frame (the denoiser averages)

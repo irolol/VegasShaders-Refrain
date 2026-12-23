@@ -254,7 +254,9 @@ namespace FdIndirect {
 	inline IDirect3DBaseTexture9* ALAlbedo(IDirect3DDevice9* d, IDirect3DBaseTexture9* depth = nullptr) {
 		IDirect3DBaseTexture9* plain = CapturedNormals::AlbedoTexture;
 		const bool metalSplit = ALAlbedoOn();
-		const bool depthValidate = false;
+		// UNOFFICIAL 2026-12-16: Re-enable depth validation against TESR_DepthBuffer (COLOR3.b vs depth) so non-G-buffer
+		// foreground meshes (tents, curtains, tarps, foliage overlays, hair) never inherit stale background albedo.
+		const bool depthValidate = depth != nullptr && CapturedNormals::Texture != nullptr && CapturedNormals::Data.x > 0.0f;
 		if (!d || !plain || ALPSFailed || (!metalSplit && !depthValidate)) return plain;
 		const UInt32 frame = TheFrameRateManager->FrameNumber;
 		if (frame == ALFrame) return ALMade ? (IDirect3DBaseTexture9*)ALAlbedoTarget.Texture : plain;

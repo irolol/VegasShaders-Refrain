@@ -181,8 +181,18 @@ namespace BloodFluid {
 		GpuSplat     splats[kMaxSplats];
 		GpuFootprint footprints[kMaxFootprints];
 		float        patchColor[kMaxPatches][4];
+		// (2026-12-09, pool sheen) the sun glint on pools, with the jets' sun shadow (same sources as JetsConstants)
+		float sunDir[4];             // toSun.xyz, w = sun valid (exterior)
+		float sunColor[4];           // linear sun radiance
+		float sheen[4];              // x = Sheen setting
+		float shadowNear[16];
+		float shadowMiddle[16];
+		float shadowNearCenter[4];
+		float shadowMiddleCenter[4];
+		float shadowInfo[4];         // as JetsConstants
+		float footShape[4];          // UNOFFICIAL 2026-12-09 Footprints: TESR_FootShapeData (x left, y right sole ready, z span, w on)
 	};
-	static_assert(sizeof(ApplyConstants) == 22896, "ApplyConstants layout mismatch");
+	static_assert(sizeof(ApplyConstants) == 23136, "ApplyConstants layout mismatch");
 
 	struct JetsPush {
 		UINT pointSampler;
@@ -229,12 +239,35 @@ namespace BloodFluid {
 	};
 	static_assert(sizeof(JetsConstants) == 8048, "JetsConstants layout mismatch");
 
-	inline constexpr float kDefaultBloodColor[3] = { 0.68f, 0.02f, 0.015f };
-	inline constexpr float kInsectBloodColor[3]  = { 0.42f, 0.66f, 0.05f };
-	inline constexpr float kGlowingBloodColor[3] = { 0.44f, 0.72f, 0.06f };
+	// UNOFFICIAL 2026-12-09 (decal colour): every blood colour is 4 floats. rgb = the hue, scaled so its brightest channel is about
+	// 0.68 (the CPU merge/compare thresholds and BloodJets expect that scale); [3] = the LEVEL: the linear albedo of the brightest
+	// channel of the game's blood decal (texture grey x the decal's tint, decoded as SM3005 does). BloodApply.comp draws
+	// rgb / max(rgb) * level, so surface blood takes the decal's own colour and darkness instead of a made-up one.
+	// (2026-12-09, owner's in-game check) the texture's own mean (0.0108) gave a near-black albedo: what showed was the ground's grey
+	// sheen, a pale see-through stain. Calibrated instead on the owner's screenshot: a dense vanilla blood decal reads at about 18% of
+	// the concrete's red on screen, so a pool of the game's usual tint (0.667) gets a linear red albedo of about 0.06.
+	inline constexpr float kDecalTexLin = 0.146f;        // level per linear tint channel (calibrated on screen, see above)
+	inline constexpr float kDefaultBloodLevel = 0.06f;   // no decal seen yet: the usual tint's level
+	inline constexpr float kDefaultBloodColor[4] = { 0.68f, 0.10f, 0.10f, kDefaultBloodLevel };
+	inline constexpr float kInsectBloodColor[4]  = { 0.42f, 0.66f, 0.05f, 0.0586f };   // level 0.146 x 0.66^2.2 until a decal supplies it
+	inline constexpr float kGlowingBloodColor[4] = { 0.44f, 0.72f, 0.06f, 0.0710f };   // level 0.146 x 0.72^2.2
+	inline float LevelScale = 1.0f;	// [Shaders.BloodFluid.Main] BrightnessExterior / BrightnessInterior, read each frame; multiplies the level where colours go to the GPU
+	inline float SheenScale = 1.0f;	// [Shaders.BloodFluid.Main] SheenExterior / SheenInterior, read each frame: the pools' wet sheen (BloodApply only)
+	inline float ReflectivityScale = 1.0f;	// [Shaders.BloodFluid.Main] Reflectivity (0..2), read each frame: liquid reflections via GBufferV2 + Reflections
 
-	inline void CopyColor3(float dst[3], const float src[3]) {
-		dst[0] = src[0]; dst[1] = src[1]; dst[2] = src[2];
+	// Copies all 4 floats (hue + level): every source and destination must be a 4-float blood colour.
+	inline void CopyBloodColor(float dst[4], const float src[4]) {
+		dst[0] = src[0]; dst[1] = src[1]; dst[2] = src[2]; dst[3] = src[3];
+	}
+	// Level for a hue that has no decal behind it (path keywords): the hue's max treated as the tint, 0.0108 x max^2.2.
+	inline float HueOnlyLevel(const float c[3]) {
+		const float mx = (std::max)(c[0], (std::max)(c[1], c[2]));
+		return kDecalTexLin * powf(std::clamp(mx, 0.0f, 1.0f), 2.2f);
+	}
+	// A colour changed enough to re-colour this actor's live blood: hue as before, or the level by more than 10%.
+	inline bool BloodColorChanged(const float a[4], const float b[4]) {
+		return (fabsf(a[0] - b[0]) + fabsf(a[1] - b[1]) + fabsf(a[2] - b[2])) > 0.05f ||
+			fabsf(a[3] - b[3]) > 0.1f * (std::max)(a[3], b[3]);
 	}
 	inline float ColorDiffL1(const float a[3], const float b[3]) {
 		return fabsf(a[0] - b[0]) + fabsf(a[1] - b[1]) + fabsf(a[2] - b[2]);
@@ -247,10 +280,11 @@ namespace BloodFluid {
 		UInt32 spaceKey = 0;
 		float  ox = 0.0f, oy = 0.0f, originZ = 0.0f;
 		float  slopeX = 0.0f, slopeY = 0.0f;
-		float  color[3] = { 0.68f, 0.02f, 0.015f };
+		float  color[4] = { 0.68f, 0.02f, 0.015f, kDefaultBloodLevel };
 		double bornAt = 0.0;
 		double lastEmitAt = 0.0;
 		double lastSeenAt = 0.0;
+		double wetSince = 0.0;
 	};
 	inline PatchSlot Patches[kMaxPatches] = {};
 
@@ -268,7 +302,7 @@ namespace BloodFluid {
 		float  launchSpeed = 160.0f;
 		float  phase = 0.0f;
 		int    patchSlot = -1;
-		float  color[3] = { 0.68f, 0.02f, 0.015f };
+		float  color[4] = { 0.68f, 0.02f, 0.015f, kDefaultBloodLevel };
 	};
 
 	struct BurstState {
@@ -281,7 +315,7 @@ namespace BloodFluid {
 		float  speed = 210.0f;
 		float  mist = 1.0f;
 		float  seed = 0.0f;
-		float  color[3] = { 0.68f, 0.02f, 0.015f };
+		float  color[4] = { 0.68f, 0.02f, 0.015f, kDefaultBloodLevel };
 	};
 
 	struct GibChunkState {
@@ -304,7 +338,7 @@ namespace BloodFluid {
 		float  trailWidth = 0.0f; // 0 = no ground smear, 0.30..1.45 = thin streak to thick juicy smear
 		float  skidDist = 0.0f;
 		UInt32 spaceKey = 0;
-		float  color[3] = { 0.68f, 0.02f, 0.015f };
+		float  color[4] = { 0.68f, 0.02f, 0.015f, kDefaultBloodLevel };
 	};
 
 	struct BloodBlobState {
@@ -324,7 +358,7 @@ namespace BloodFluid {
 		double landedAt = -1.0;
 		float  spreadDur = 0.0f;
 		int    patchSlot = -1;
-		float  color[3] = { 0.68f, 0.02f, 0.015f };
+		float  color[4] = { 0.68f, 0.02f, 0.015f, kDefaultBloodLevel };
 	};
 
 	struct LensDropState {
@@ -334,7 +368,7 @@ namespace BloodFluid {
 		float  u = 0.5f, v = 0.5f, rad = 0.02f;
 		float  seed = 0.0f;
 		float  dripLen = 0.12f;
-		float  color[3] = { 0.68f, 0.02f, 0.015f };
+		float  color[4] = { 0.68f, 0.02f, 0.015f, kDefaultBloodLevel };
 	};
 
 	struct SplatState {
@@ -348,7 +382,7 @@ namespace BloodFluid {
 		float  seed = 0.0f;
 		float  strength = 1.0f;
 		float  maxDrip = 75.0f;
-		float  color[3] = { 0.68f, 0.02f, 0.015f };
+		float  color[4] = { 0.68f, 0.02f, 0.015f, kDefaultBloodLevel };
 	};
 
 	struct FootprintState {
@@ -359,7 +393,7 @@ namespace BloodFluid {
 		float  wetness = 0.0f;
 		float  side = 1.0f;
 		float  scale = 1.0f;
-		float  color[3] = { 0.68f, 0.02f, 0.015f };
+		float  color[4] = { 0.68f, 0.02f, 0.015f, kDefaultBloodLevel };
 	};
 
 	struct WetZone {
@@ -368,7 +402,7 @@ namespace BloodFluid {
 		double expireAt = 0.0;
 		int    patchSlot = -1;
 		UInt32 spaceKey = 0;
-		float  color[3] = { 0.68f, 0.02f, 0.015f };
+		float  color[4] = { 0.68f, 0.02f, 0.015f, kDefaultBloodLevel };
 	};
 
 	struct WalkerState {
@@ -379,7 +413,7 @@ namespace BloodFluid {
 		float  stepAccum = 0.0f;
 		float  nextSide = 1.0f;
 		float  lastYaw = 0.0f;
-		float  color[3] = { 0.68f, 0.02f, 0.015f };
+		float  color[4] = { 0.68f, 0.02f, 0.015f, kDefaultBloodLevel };
 	};
 
 	// Actor & skeleton state
@@ -387,14 +421,17 @@ namespace BloodFluid {
 		UInt32 refID = 0;
 		UInt32 baseFormID = 0;
 		UInt32 lifeState = 0;
+		UInt32 criticalStage = 0;
 		UInt8  creatureType = 0xFF;
 		UInt32 materialType = 6;
 		bool   bleeds = false;
+		bool   disintegrated = false;
 		bool   isGlowing = false;
 		bool   hasFormBloodColor = false;
 		bool   hasBody = false;
-		float  formBloodColor[3] = { 0.68f, 0.02f, 0.015f };
+		float  formBloodColor[4] = { 0.68f, 0.02f, 0.015f, kDefaultBloodLevel };
 		float  worldPos[3] = {};
+		float  rotZ = 0.0f;	// UNOFFICIAL 2026-12-09 Footprints: the actor's facing (rot.z), for its prints' heading
 		float  boundCenter[3] = {};
 		float  spine[3] = {};
 		float  boundRadius = 0.0f;
@@ -405,6 +442,11 @@ namespace BloodFluid {
 		float  partPos[16][3] = {};
 		float  partAxis[16][3] = {};
 		bool   partFound[16] = {};
+		// UNOFFICIAL 2026-12-09 (geyser log): the node each stump matched (copied: the walk cache outlives the node) and how:
+		// 1 exact name, 2 substring, 3 head fallback (no neck); +8 = placed at the stored cut-joint offset (partRest, round 2).
+		char   partNode[16][20] = {};
+		UInt8  partMatch[16] = {};
+		float  partRest[16][3] = {};	// the stored offset used, in the parent node's space (log only)
 	};
 
 	struct FormBloodInfo {
@@ -412,7 +454,7 @@ namespace BloodFluid {
 		bool   hasColor = false;
 		UInt8  creatureType = 0xFF;
 		UInt32 materialType = 6;
-		float  color[3] = { 0.68f, 0.02f, 0.015f };
+		float  color[4] = { 0.68f, 0.02f, 0.015f, kDefaultBloodLevel };
 	};
 
 	struct WalkCache {
@@ -428,6 +470,7 @@ namespace BloodFluid {
 		bool   bleedArmed = false;
 		bool   deathBurstDone = false;
 		bool   totalGibDone = false;
+		bool   suppressed = false;
 		bool   hasBloodColor = false;
 		double deadAt = -1.0;
 		double seenAt = 0.0;
@@ -435,7 +478,7 @@ namespace BloodFluid {
 		float  lastPos[3] = {};
 		float  smoothVel[2] = {};
 		bool   hasLastPos = false;
-		float  bloodColor[3] = { 0.68f, 0.02f, 0.015f };
+		float  bloodColor[4] = { 0.68f, 0.02f, 0.015f, kDefaultBloodLevel };
 		UInt16 dismemberMask = 0;
 		double limbCutAt[16] = {};
 	};
@@ -444,8 +487,8 @@ namespace BloodFluid {
 	inline std::unordered_map<UInt32, BodyState> Bodies;
 	inline std::unordered_map<UInt32, WalkerState> Walkers;
 	inline std::unordered_map<UInt32, FormBloodInfo> FormBloodCache;
-	inline std::unordered_map<UInt32, std::array<float, 3>> SpeciesBloodColor;
-	inline std::unordered_map<void*, std::array<float, 4>> BloodTexSetCache;
+	inline std::unordered_map<UInt32, std::array<float, 4>> SpeciesBloodColor;	// hue + level (CopyBloodColor)
+	inline std::unordered_map<void*, std::array<float, 5>> BloodTexSetCache;	// hue + level, [4] = 0 not blood, 1 blood, 2 blood with a path colour
 	inline std::vector<GeyserState> Geysers;
 	inline std::vector<BurstState> Bursts;
 	inline std::vector<GibChunkState> GibChunks;
@@ -543,9 +586,12 @@ namespace BloodFluid {
 	};
 
 	// UNOFFICIAL 2026-12-09 round 2 (owner: "geysers come out of the giblets"). The joint each cut bit severs: it and its children
-	// leave with the giblet, its parent (kStumpNode) stays on the body. Actor_DismemberLimb (FNV 0x008B52A0) collects the limb
-	// part's bone nodes, clones the part into a "DismemberedLimb*" node attached last under the actor's root and throws it with an
-	// impulse. The parent bone never belongs to the giblet, so the spurt is placed from it.
+	// leave with the giblet, its parent (kStumpNode) stays on the body. Actor_DismemberLimb (FNV 0x008B52A0, read in the decomp, no code
+	// taken) collects the limb part's bone nodes (CollectLimbBones, "MAX_LIMB_BONES"), clones the part into a new node attached last
+	// under the actor's root (UpdateDismemberedLimbs finds these by the "DismemberedLimb" prefix) and throws it with an impulse. Inferred,
+	// not confirmed: the clone carries copies of the limb's bones, and our depth-first walk (last child first) met the giblet's
+	// "Bip01 L Thigh" before the body's; that fits the owner's 12-09 log (spurt at the Thigh node, riding on the gib). Either way the
+	// parent bone never belongs to the giblet, so the spurt is placed from it.
 	inline const char* const kCutChildNode[16] = {
 		nullptr,
 		"Bip01 Head",        // 1:  Head1 (2 and 13 collapse onto 1)
@@ -798,11 +844,21 @@ namespace BloodFluid {
 			ContainsLowerSubstr(name, "braintank");
 	}
 
+	inline bool IsAshOrGooNodeName(const char* name) {
+		return ContainsLowerSubstr(name, "ashpile") || ContainsLowerSubstr(name, "goopile") ||
+			ContainsLowerSubstr(name, "plasmagoo") || ContainsLowerSubstr(name, "laserash") ||
+			ContainsLowerSubstr(name, "disintegrate") || ContainsLowerSubstr(name, "ash_pile") ||
+			ContainsLowerSubstr(name, "goo_pile");
+	}
+
 	inline bool IsReddishBloodColor(const float c[3]) {
 		return c[0] > 0.35f && c[1] < 0.14f && c[2] < 0.14f;
 	}
 
-	inline bool SrgbDecalTintToBloodColor(float sr, float sg, float sb, float outRgb[3]) {
+	// UNOFFICIAL 2026-12-09 (decal colour): a plain decode of the decal's sRGB tint. out[0..2] = the hue (linear tint over its brightest
+	// channel, x 0.68, NOT re-saturated any more); out[3] = the level, the decal's linear albedo in that channel: texture grey (kDecalTexLin)
+	// x tint. False (untinted white/grey) as before: ReadBloodDecals skips those decals, the BPTD probe keeps looking.
+	inline bool SrgbDecalTintToBloodColor(float sr, float sg, float sb, float out[4]) {
 		if (!_finite(sr) || !_finite(sg) || !_finite(sb)) return false;
 		const float r = std::clamp(sr, 0.0f, 1.0f);
 		const float g = std::clamp(sg, 0.0f, 1.0f);
@@ -813,38 +869,35 @@ namespace BloodFluid {
 		const float mx = (std::max)(lr, (std::max)(lg, lb));
 		const float mn = (std::min)(lr, (std::min)(lg, lb));
 		if (mx <= 0.02f) {
-			outRgb[0] = 0.06f; outRgb[1] = 0.06f; outRgb[2] = 0.07f;
+			// near-black tint: a black-blood hue as before; the level keeps the decal's (very dark) albedo
+			out[0] = 0.06f; out[1] = 0.06f; out[2] = 0.07f;
+			out[3] = kDecalTexLin * mx;
 			return true;
 		}
 		if ((mx - mn) <= 0.03f) return false; // untinted white/grey
 
-		const float nr = lr / mx, ng = lg / mx, nb = lb / mx;
-		const float minN = (std::min)(nr, (std::min)(ng, nb));
-		const float t = std::clamp((minN - 0.08f) / 0.55f, 0.0f, 1.0f);
-		const float p = 1.0f + 3.2f * (t * t * (3.0f - 2.0f * t));
-		const float pr = powf((std::max)(nr, 1e-4f), p);
-		const float pg = powf((std::max)(ng, 1e-4f), p);
-		const float pb = powf((std::max)(nb, 1e-4f), p);
-		const float pmx = (std::max)(pr, (std::max)(pg, pb));
-		const float scale = 0.68f / (pmx > 1e-4f ? pmx : 1.0f);
-		outRgb[0] = std::clamp(pr * scale, 0.01f, 0.95f);
-		outRgb[1] = std::clamp(pg * scale, 0.01f, 0.95f);
-		outRgb[2] = std::clamp(pb * scale, 0.01f, 0.95f);
+		const float scale = 0.68f / mx;
+		out[0] = std::clamp(lr * scale, 0.005f, 0.95f);
+		out[1] = std::clamp(lg * scale, 0.005f, 0.95f);
+		out[2] = std::clamp(lb * scale, 0.005f, 0.95f);
+		// (2026-12-09) a red tint keeps some green and blue, as the vanilla decal reads on screen (maroon, not pure red)
+		if (out[0] >= out[1] && out[0] >= out[2]) { out[1] = (std::max)(out[1], 0.10f); out[2] = (std::max)(out[2], 0.10f); }
+		out[3] = kDecalTexLin * mx;
 		return true;
 	}
 
-	inline bool ExtractPathBloodColor(const char* lowerPath, float outRgb[3]) {
+	inline bool ExtractPathBloodColor(const char* lowerPath, float out[4]) {
 		if (!lowerPath || !lowerPath[0]) return false;
 		if (ContainsLowerSubstr(lowerPath, "yellow")) {
-			outRgb[0] = 0.62f; outRgb[1] = 0.56f; outRgb[2] = 0.04f;
+			out[0] = 0.62f; out[1] = 0.56f; out[2] = 0.04f; out[3] = HueOnlyLevel(out);
 			return true;
 		}
 		if (ContainsLowerSubstr(lowerPath, "impactdecalfleshglowing")) {
-			CopyColor3(outRgb, kInsectBloodColor);
+			CopyBloodColor(out, kInsectBloodColor);
 			return true;
 		}
 		if (ContainsLowerSubstr(lowerPath, "glow")) {
-			CopyColor3(outRgb, kGlowingBloodColor);
+			CopyBloodColor(out, kGlowingBloodColor);
 			return true;
 		}
 		if (ContainsLowerSubstr(lowerPath, "green") || ContainsLowerSubstr(lowerPath, "slime") ||
@@ -853,19 +906,19 @@ namespace BloodFluid {
 			ContainsLowerSubstr(lowerPath, "ant") || ContainsLowerSubstr(lowerPath, "mantis") ||
 			ContainsLowerSubstr(lowerPath, "bloat") || ContainsLowerSubstr(lowerPath, "fly") ||
 			ContainsLowerSubstr(lowerPath, "bug") || ContainsLowerSubstr(lowerPath, "roach")) {
-			CopyColor3(outRgb, kInsectBloodColor);
+			CopyBloodColor(out, kInsectBloodColor);
 			return true;
 		}
 		if (ContainsLowerSubstr(lowerPath, "blue") || ContainsLowerSubstr(lowerPath, "alien") || ContainsLowerSubstr(lowerPath, "zetan")) {
-			outRgb[0] = 0.04f; outRgb[1] = 0.24f; outRgb[2] = 0.68f;
+			out[0] = 0.04f; out[1] = 0.24f; out[2] = 0.68f; out[3] = HueOnlyLevel(out);
 			return true;
 		}
 		if (ContainsLowerSubstr(lowerPath, "purple") || ContainsLowerSubstr(lowerPath, "violet")) {
-			outRgb[0] = 0.46f; outRgb[1] = 0.06f; outRgb[2] = 0.64f;
+			out[0] = 0.46f; out[1] = 0.06f; out[2] = 0.64f; out[3] = HueOnlyLevel(out);
 			return true;
 		}
 		if (ContainsLowerSubstr(lowerPath, "black") || ContainsLowerSubstr(lowerPath, "tar") || ContainsLowerSubstr(lowerPath, "ichor")) {
-			outRgb[0] = 0.06f; outRgb[1] = 0.06f; outRgb[2] = 0.07f;
+			out[0] = 0.06f; out[1] = 0.06f; out[2] = 0.07f; out[3] = HueOnlyLevel(out);
 			return true;
 		}
 		return false;
@@ -895,7 +948,7 @@ namespace BloodFluid {
 
 				int robotSpouts = 0, organicSpouts = 0;
 				bool haveNonRed = false, haveAnyCol = false;
-				float nonRedCol[3] = {}, anyCol[3] = {};
+				float nonRedCol[4] = {}, anyCol[4] = {};
 
 				UInt8* bptd = *(UInt8**)(c + 0x144);
 				if (bptd && *(UInt8*)(bptd + 0x04) == 0x57u) {
@@ -927,27 +980,27 @@ namespace BloodFluid {
 									continue;
 								}
 
-								float cand[3] = {};
+								float cand[4] = {};
 								const UInt8 r8 = *(UInt8*)(imp + 0x74);
 								const UInt8 g8 = *(UInt8*)(imp + 0x75);
 								const UInt8 b8 = *(UInt8*)(imp + 0x76);
 								if (SrgbDecalTintToBloodColor((float)r8 / 255.0f, (float)g8 / 255.0f, (float)b8 / 255.0f, cand)) {
 									organicSpouts++;
 									if (!IsReddishBloodColor(cand)) {
-										if (!haveNonRed) { CopyColor3(nonRedCol, cand); haveNonRed = true; }
+										if (!haveNonRed) { CopyBloodColor(nonRedCol, cand); haveNonRed = true; }
 									} else if (!haveAnyCol) {
-										CopyColor3(anyCol, cand); haveAnyCol = true;
+										CopyBloodColor(anyCol, cand); haveAnyCol = true;
 									}
 								} else if (txPath && ContainsLowerSubstr(txPath, "impactdecalfleshglowing")) {
 									organicSpouts++;
 									if (!haveNonRed) {
-										CopyColor3(nonRedCol, out.materialType == 11u ? kGlowingBloodColor : kInsectBloodColor);
+										CopyBloodColor(nonRedCol, out.materialType == 11u ? kGlowingBloodColor : kInsectBloodColor);
 										haveNonRed = true;
 									}
 								} else if (txPath && ContainsLowerSubstr(txPath, "glow")) {
 									organicSpouts++;
 									if (!haveNonRed) {
-										CopyColor3(nonRedCol, kGlowingBloodColor);
+										CopyBloodColor(nonRedCol, kGlowingBloodColor);
 										haveNonRed = true;
 									}
 								} else if (txPath && (ContainsLowerSubstr(txPath, "blood") || ContainsLowerSubstr(txPath, "flesh"))) {
@@ -963,19 +1016,19 @@ namespace BloodFluid {
 					return;
 				}
 				if (haveNonRed) {
-					CopyColor3(out.color, nonRedCol);
+					CopyBloodColor(out.color, nonRedCol);
 					out.hasColor = true;
 				} else if (out.materialType == 11u) {
-					CopyColor3(out.color, kGlowingBloodColor);
+					CopyBloodColor(out.color, kGlowingBloodColor);
 					out.hasColor = true;
 				} else if (out.materialType == 10u || out.creatureType == 2u) {
-					CopyColor3(out.color, kInsectBloodColor);
+					CopyBloodColor(out.color, kInsectBloodColor);
 					out.hasColor = true;
 				} else if (haveAnyCol) {
-					CopyColor3(out.color, anyCol);
+					CopyBloodColor(out.color, anyCol);
 					out.hasColor = !IsReddishBloodColor(anyCol);
 				} else {
-					CopyColor3(out.color, kDefaultBloodColor);
+					CopyBloodColor(out.color, kDefaultBloodColor);
 					out.hasColor = false;
 				}
 			} else if (base->formType == TESForm::kFormType_NPC) {
@@ -985,13 +1038,13 @@ namespace BloodFluid {
 					return;
 				}
 				if (out.materialType == 11u) {
-					CopyColor3(out.color, kGlowingBloodColor);
+					CopyBloodColor(out.color, kGlowingBloodColor);
 					out.hasColor = true;
 				} else if (out.materialType == 10u) {
-					CopyColor3(out.color, kInsectBloodColor);
+					CopyBloodColor(out.color, kInsectBloodColor);
 					out.hasColor = true;
 				} else {
-					CopyColor3(out.color, kDefaultBloodColor);
+					CopyBloodColor(out.color, kDefaultBloodColor);
 					out.hasColor = false;
 				}
 			}
@@ -1014,7 +1067,7 @@ namespace BloodFluid {
 
 	struct BloodDecalSample {
 		float origin[3];
-		float color[3];
+		float color[4];	// hue + level (CopyBloodColor)
 	};
 
 	inline int ReadBloodDecals(BloodDecalSample* out, int maxOut) {
@@ -1041,36 +1094,37 @@ namespace BloodFluid {
 						}
 						const bool isBlood = (strstr(path, "blood") != nullptr || strstr(path, "impactdecalflesh") != nullptr) &&
 							strstr(path, "spark") == nullptr && strstr(path, "oil") == nullptr && strstr(path, "scorch") == nullptr;
-						float pathCol[3] = {};
+						float pathCol[4] = {};
 						const bool hasPathCol = isBlood && ExtractPathBloodColor(path, pathCol);
-						std::array<float, 4> entry = {
+						std::array<float, 5> entry = {
 							hasPathCol ? pathCol[0] : kDefaultBloodColor[0],
 							hasPathCol ? pathCol[1] : kDefaultBloodColor[1],
 							hasPathCol ? pathCol[2] : kDefaultBloodColor[2],
+							hasPathCol ? pathCol[3] : kDefaultBloodColor[3],
 							isBlood ? (hasPathCol ? 2.0f : 1.0f) : 0.0f
 						};
 						if (BloodTexSetCache.size() > 1024) BloodTexSetCache.clear();
 						cached = BloodTexSetCache.emplace(texSet, entry).first;
 					}
-					if (cached->second[3] < 0.5f) continue;
+					if (cached->second[4] < 0.5f) continue;
 
 					float orig[3], tint[3];
 					memcpy(orig, e + 0x34, 12);
 					memcpy(tint, e + 0x134, 12);
 					if (!_finite(orig[0]) || !_finite(orig[1]) || !_finite(orig[2])) continue;
 
-					float col[3] = {};
+					float col[4] = {};
 					if (SrgbDecalTintToBloodColor(tint[0], tint[1], tint[2], col)) {
-						// Valid chromatic/black tint
-					} else if (cached->second[3] > 1.5f) {
-						col[0] = cached->second[0]; col[1] = cached->second[1]; col[2] = cached->second[2];
+						// Valid chromatic/black tint: hue + the decal's own level
+					} else if (cached->second[4] > 1.5f) {
+						col[0] = cached->second[0]; col[1] = cached->second[1]; col[2] = cached->second[2]; col[3] = cached->second[3];
 					} else {
 						continue; // Skip untinted white blood decals so they never turn green creatures red
 					}
 
 					BloodDecalSample& ds = out[n++];
 					ds.origin[0] = orig[0]; ds.origin[1] = orig[1]; ds.origin[2] = orig[2];
-					ds.color[0] = col[0]; ds.color[1] = col[1]; ds.color[2] = col[2];
+					CopyBloodColor(ds.color, col);
 				}
 			} __except (EXCEPTION_EXECUTE_HANDLER) {}
 			return n;
@@ -1177,6 +1231,8 @@ namespace BloodFluid {
 							stumpScale[k] = obj->m_worldTransform.scale;
 							parts->partFound[k] = true;
 							if (exact) partExact[k] = true;
+							strncpy_s(parts->partNode[k], sizeof(parts->partNode[k]), name, _TRUNCATE);
+							parts->partMatch[k] = exact ? 1 : 2;
 						}
 					}
 				}
@@ -1239,6 +1295,8 @@ namespace BloodFluid {
 				}
 				parts->partFound[1] = true;
 				partFallback[1] = true;
+				strncpy_s(parts->partNode[1], sizeof(parts->partNode[1]), haveNeck ? "(neck)" : (haveSpine2 ? "(spine2)" : "(spine+8)"), _TRUNCATE);
+				parts->partMatch[1] = 3;
 			}
 
 			for (int k = 0; k < 16; k++) {
@@ -1267,6 +1325,8 @@ namespace BloodFluid {
 						if (vLen > 0.05f) { dx = v[0] / vLen; dy = v[1] / vLen; dz = v[2] / vLen; }
 						else if (wLen > 0.05f) { dx = w[0] / wLen; dy = w[1] / wLen; dz = w[2] / wLen; }
 					} else if (wLen > 0.05f) { dx = w[0] / wLen; dy = w[1] / wLen; dz = w[2] / wLen; }
+					parts->partMatch[k] |= 8;
+					parts->partRest[k][0] = o[0]; parts->partRest[k][1] = o[1]; parts->partRest[k][2] = o[2];
 				} else if (k == 1) {
 					if (haveNeck && haveSpine2) {
 						dx = neck[0] - spine2[0]; dy = neck[1] - spine2[1]; dz = neck[2] - spine2[2];
@@ -1359,9 +1419,11 @@ namespace BloodFluid {
 					a = RawActor{};
 					a.refID = actor->refID;
 					a.lifeState = actor->lifeState;
+					a.criticalStage = actor->criticalStage;
 					a.worldPos[0] = actor->pos.x;
 					a.worldPos[1] = actor->pos.y;
 					a.worldPos[2] = actor->pos.z;
+					a.rotZ = _finite(actor->rot.z) ? actor->rot.z : 0.0f;
 					a.bleeds = true;
 
 					TESForm* base = actor->baseForm;
@@ -1371,12 +1433,18 @@ namespace BloodFluid {
 					a.materialType = fbi.materialType;
 					a.bleeds = fbi.bleeds;
 					a.hasFormBloodColor = fbi.hasColor;
-					CopyColor3(a.formBloodColor, fbi.color);
+					CopyBloodColor(a.formBloodColor, fbi.color);
 					if ((actor->flags & 0x800) != 0) a.bleeds = false; // disabled
+					// Energy weapon disintegration / plasma gooification (criticalStage: 1=GooStart, 2=GooEnd, 3=DisintegrateStart, 4=DisintegrateEnd)
+					if (a.criticalStage >= 1u && a.criticalStage <= 4u) {
+						a.disintegrated = true;
+						a.bleeds = false;
+					}
 
 					if ((a.lifeState == 1 || a.lifeState == 2) && a.bleeds) {
 						NiNode* root = actor->GetNode();
 						if (root && IsRobotNodeName(root->m_pcName)) a.bleeds = false;
+						if (root && IsAshOrGooNodeName(root->m_pcName)) { a.disintegrated = true; a.bleeds = false; }
 						if (root && a.bleeds && root->m_kWorldBound) {
 							const NiBound* bound = root->m_kWorldBound;
 							const float boundAt[3] = { bound->Center.x, bound->Center.y, bound->Center.z };
@@ -1404,12 +1472,13 @@ namespace BloodFluid {
 								}
 							}
 							if (cached) {
-								const UInt32 refID = a.refID, life = a.lifeState, bfID = a.baseFormID;
+								const UInt32 refID = a.refID, life = a.lifeState, crit = a.criticalStage, bfID = a.baseFormID;
 								const UInt8 cType = a.creatureType;
 								const UInt32 mType = a.materialType;
 								const bool fBleeds = a.bleeds;
+								const bool fDisint = a.disintegrated;
 								const bool fHasCol = a.hasFormBloodColor;
-								float fCol[3]; CopyColor3(fCol, a.formBloodColor);
+								float fCol[4]; CopyBloodColor(fCol, a.formBloodColor);
 								const float wp[3] = { a.worldPos[0], a.worldPos[1], a.worldPos[2] };
 								a = cached->result;
 								a.refID = refID;
@@ -1417,9 +1486,11 @@ namespace BloodFluid {
 								a.creatureType = cType;
 								a.materialType = mType;
 								a.bleeds = fBleeds && cached->result.bleeds;
+								a.disintegrated = fDisint || cached->result.disintegrated;
 								a.hasFormBloodColor = fHasCol;
-								CopyColor3(a.formBloodColor, fCol);
+								CopyBloodColor(a.formBloodColor, fCol);
 								a.lifeState = life;
+								a.criticalStage = crit;
 								a.worldPos[0] = wp[0]; a.worldPos[1] = wp[1]; a.worldPos[2] = wp[2];
 							} else {
 								float ground[3] = {};
@@ -1481,8 +1552,56 @@ namespace BloodFluid {
 		return isExterior ? 0x0000003Cu : 0xFFFFFFFFu;
 	}
 
+	struct TestPoolState {
+		double startAt = 0.0;
+		double duration = 4.5;
+		int    patchSlot = -1;
+		UInt32 spaceKey = 0;
+		float  pos[3] = {};
+		bool   justSpawned = false;
+	};
+	inline std::vector<TestPoolState> TestPools;
+
 	inline std::atomic<bool> PendingReset{ false };
+	inline std::atomic<bool> PendingRewet{ false };
+	inline std::atomic<bool> PendingTestPool{ false };
+	inline int RewetGpuFrames = 0;
+	inline bool TestPoolPulseFrame = false;
+
 	inline void RequestReset() { PendingReset.store(true, std::memory_order_release); }
+	inline void RequestRewet() { PendingRewet.store(true, std::memory_order_release); }
+	inline void RequestTestPool() { PendingTestPool.store(true, std::memory_order_release); }
+
+	inline void PurgeActorBlood(UInt32 refID, BodyState& b, double now) {
+		for (auto it = Geysers.begin(); it != Geysers.end();) {
+			if (it->refID == refID) it = Geysers.erase(it); else ++it;
+		}
+		for (auto it = Bursts.begin(); it != Bursts.end();) {
+			if (it->ownerRefID == refID) it = Bursts.erase(it); else ++it;
+		}
+		for (auto it = GibChunks.begin(); it != GibChunks.end();) {
+			if (it->ownerRefID == refID) it = GibChunks.erase(it); else ++it;
+		}
+		for (auto it = BloodBlobs.begin(); it != BloodBlobs.end();) {
+			if (it->ownerRefID == refID) it = BloodBlobs.erase(it); else ++it;
+		}
+		for (auto it = Splats.begin(); it != Splats.end();) {
+			if (it->ownerRefID == refID) it = Splats.erase(it); else ++it;
+		}
+		for (auto it = LensDrops.begin(); it != LensDrops.end();) {
+			if (it->ownerRefID == refID) it = LensDrops.erase(it); else ++it;
+		}
+		if (b.patchSlot >= 0 && b.patchSlot < kMaxPatches && Patches[b.patchSlot].active &&
+			(b.deadAt < 0.0 || (now - b.deadAt) < 2.5)) {
+			const int slot = b.patchSlot;
+			Patches[slot].active = false;
+			Patches[slot].needsClear = true;
+			for (auto it = WetZones.begin(); it != WetZones.end();) {
+				if (it->patchSlot == slot) it = WetZones.erase(it); else ++it;
+			}
+			b.patchSlot = -1;
+		}
+	}
 
 	inline void ClearTransientFx() {
 		Walks.clear();
@@ -1511,6 +1630,9 @@ namespace BloodFluid {
 		Splats.clear();
 		Footprints.clear();
 		WetZones.clear();
+		TestPools.clear();
+		RewetGpuFrames = 0;
+		TestPoolPulseFrame = false;
 		SplatWriteCursor = 0;
 		FootprintWriteCursor = 0;
 		LensWriteCursor = 0;
@@ -1561,10 +1683,11 @@ namespace BloodFluid {
 		s.originZ = groundZ;
 		s.slopeX = slopeX;
 		s.slopeY = slopeY;
-		CopyColor3(s.color, bloodCol ? bloodCol : kDefaultBloodColor);
+		CopyBloodColor(s.color, bloodCol ? bloodCol : kDefaultBloodColor);
 		s.bornAt = now;
 		s.lastEmitAt = now;
 		s.lastSeenAt = now;
+		s.wetSince = now;
 		return bestSlot;
 	}
 
@@ -1610,7 +1733,7 @@ namespace BloodFluid {
 		wz.expireAt = expireAt;
 		wz.patchSlot = patchSlot;
 		wz.spaceKey = spaceKey;
-		CopyColor3(wz.color, col);
+		CopyBloodColor(wz.color, col);
 		WetZones.push_back(wz);
 	}
 
@@ -1670,7 +1793,7 @@ namespace BloodFluid {
 			ld.rad = (0.007f + 0.008f * Hash01(seedBase + i * 31u)) * (0.72f + 0.35f * prox) * (bMovie ? 1.12f : 0.95f);
 			ld.seed = Hash01(seedBase + i * 151u) * 50.0f;
 			ld.dripLen = (0.04f + 0.07f * Hash01(seedBase + i * 83u)) * (bMovie ? 1.20f : 1.0f);
-			CopyColor3(ld.color, col);
+			CopyBloodColor(ld.color, col);
 			PushLensDrop(ld);
 		}
 	}
@@ -1700,7 +1823,7 @@ namespace BloodFluid {
 			bs.speed = (dismembered ? 245.0f : 185.0f) * (bMovie ? 1.25f : 1.0f);
 			bs.mist = (dismembered ? 1.15f : 0.75f) * (bMovie ? 1.25f : 1.0f);
 			bs.seed = Hash01(seedBase * 19u + 7u) * 200.0f;
-			CopyColor3(bs.color, col);
+			CopyBloodColor(bs.color, col);
 			Bursts.push_back(bs);
 		}
 
@@ -1724,7 +1847,7 @@ namespace BloodFluid {
 				fs.seed = Hash01(h + 5u) * 200.0f;
 				fs.strength = 1.05f + 0.35f * Hash01(h + 6u);
 				fs.maxDrip = -1.0f; // floor spatter sentinel
-				CopyColor3(fs.color, col);
+				CopyBloodColor(fs.color, col);
 				PushSplat(fs);
 			}
 		}
@@ -1768,7 +1891,7 @@ namespace BloodFluid {
 				const float trU = Hash01(h + 17u);
 				gc.trailWidth = (trU < 0.25f) ? 0.0f : (0.30f + 1.15f * powf((trU - 0.25f) / 0.75f, 1.35f));
 				gc.spaceKey = spaceKey;
-				CopyColor3(gc.color, col);
+				CopyBloodColor(gc.color, col);
 				PushGibChunk(gc);
 			}
 		}
@@ -1814,7 +1937,7 @@ namespace BloodFluid {
 			s.seed = Hash01(seedBase + i * 113u) * 100.0f;
 			s.strength = strength * (i == 0 ? 1.15f : 0.92f) * (0.95f + 0.25f * bMovieScale);
 			s.maxDrip = (64.0f + 66.0f * Hash01(seedBase + i * 53u)) * sizeScale * bMovieScale;
-			CopyColor3(s.color, col);
+			CopyBloodColor(s.color, col);
 			PushSplat(s);
 		}
 	}
@@ -1842,7 +1965,7 @@ namespace BloodFluid {
 				bs.speed = (wave == 0 ? (bMovie ? 340.0f : 290.0f) : (bMovie ? 235.0f : 195.0f));
 				bs.mist = (wave == 0) ? (bMovie ? 1.55f : 1.25f) : 0.0f;
 				bs.seed = Hash01(seedBase * 29u + (UInt32)wave * 97u + 13u) * 200.0f;
-				CopyColor3(bs.color, col);
+				CopyBloodColor(bs.color, col);
 				Bursts.push_back(bs);
 			}
 
@@ -1884,7 +2007,7 @@ namespace BloodFluid {
 				const float trU = Hash01(h + 17u);
 				gc.trailWidth = (trU < 0.25f) ? 0.0f : (0.30f + 1.15f * powf((trU - 0.25f) / 0.75f, 1.35f));
 				gc.spaceKey = spaceKey;
-				CopyColor3(gc.color, col);
+				CopyBloodColor(gc.color, col);
 				PushGibChunk(gc);
 			}
 
@@ -1942,7 +2065,7 @@ namespace BloodFluid {
 				bb.addSpatter = addSpatter;
 				bb.spaceKey = spaceKey;
 				bb.bornAt = now;
-				CopyColor3(bb.color, col);
+				CopyBloodColor(bb.color, col);
 				BloodBlobs.push_back(bb);
 			}
 		}
@@ -1970,7 +2093,7 @@ namespace BloodFluid {
 				s.seed = Hash01(h + 6u) * 100.0f;
 				s.strength = 1.22f * (0.95f + 0.25f * bMovieScale);
 				s.maxDrip = (68.0f + 68.0f * Hash01(h + 7u)) * wallSplatScale * bMovieScale;
-				CopyColor3(s.color, col);
+				CopyBloodColor(s.color, col);
 				PushSplat(s);
 			}
 		}
@@ -1979,6 +2102,8 @@ namespace BloodFluid {
 			SpawnLensDroplets(origin, playerPos, seedBase ^ 0x9E3779B9u, bMovie ? 7 : 5, bMovie, now, col, ownerRefID);
 		}
 	}
+
+	inline uint32_t PlayerPrintSeq = 0;	// UNOFFICIAL 2026-12-09 Footprints: the last foot event the blood took
 
 	inline void TrackWalker(UInt32 refID, const float* pos, float defaultYaw, float walkScale, float maxDistSq, const float* camPos,
 		UInt32 spaceKey, double now, float dt, float dryTime, bool bMovie, std::vector<GpuWake>& outWakes, bool enableFootprints) {
@@ -2034,7 +2159,7 @@ namespace BloodFluid {
 
 		if (inWetBlood) {
 			w.wetBoots = 1.0f;
-			if (wetCol) CopyColor3(w.color, wetCol);
+			if (wetCol) CopyBloodColor(w.color, wetCol);
 			if (inPatchSlot >= 0 && Patches[inPatchSlot].active && Patches[inPatchSlot].spaceKey == spaceKey &&
 				distXY > 0.5f && (int)outWakes.size() < kMaxWakes) {
 				GpuWake wk = {};
@@ -2068,11 +2193,39 @@ namespace BloodFluid {
 			fp.wetness = w.wetBoots;
 			fp.side = w.nextSide;
 			fp.scale = walkScale;
-			CopyColor3(fp.color, w.color);
+			CopyBloodColor(fp.color, w.color);
 			PushFootprint(fp);
 
 			w.nextSide = -w.nextSide;
 			if (!inWetBlood) w.wetBoots *= (bMovie ? 0.90f : 0.84f);
+		}
+	}
+
+	// UNOFFICIAL 2026-12-09 (owner: spurts on a limb that is not cut off): one line per new cut, at most 50 per session, naming the stump
+	// node the spurt sits on, so the next report says which limb bit was set and where the spurt went.
+	inline int GeyserLogLines = 0;
+	inline void LogGeyserSpawn(const RawActor& a, int k) {
+		if (GeyserLogLines >= 50) return;
+		GeyserLogLines++;
+		if (!a.partFound[k]) {
+			Logger::Log("UNOFFICIAL BloodFluid: spurt %d/50: ref %08X cut bit %d: stump node \"%s\" not found: no spurt",
+				GeyserLogLines, a.refID, k, kStumpNode[k] ? kStumpNode[k] : "?");
+			return;
+		}
+		const float dx = a.partPos[k][0] - a.spine[0], dy = a.partPos[k][1] - a.spine[1], dz = a.partPos[k][2] - a.spine[2];
+		const UInt8 m = a.partMatch[k];
+		const char* how = (m & 7) == 1 ? "exact" : ((m & 7) == 2 ? "substring" : ((m & 7) == 3 ? "head fallback" : "?"));
+		const char* child = (k < 16 && kCutChildNode[k]) ? kCutChildNode[k] : "?";
+		// round 2: the parent node is the body-side stump bone; the cut joint (it and its children go with the giblet) is placed from
+		// the offset stored while the limb was whole, or the spurt sits on the parent itself when nothing was stored
+		if (m & 8) {
+			Logger::Log("UNOFFICIAL BloodFluid: spurt %d/50: ref %08X cut bit %d: parent node \"%s\" (%s match), cut joint \"%s\" at the stored offset (%.1f %.1f %.1f) in the parent's space, %.1f units from the spine, dir (%.2f %.2f %.2f)",
+				GeyserLogLines, a.refID, k, a.partNode[k], how, child, a.partRest[k][0], a.partRest[k][1], a.partRest[k][2],
+				sqrtf(dx * dx + dy * dy + dz * dz), a.partAxis[k][0], a.partAxis[k][1], a.partAxis[k][2]);
+		} else {
+			Logger::Log("UNOFFICIAL BloodFluid: spurt %d/50: ref %08X cut bit %d: parent node \"%s\" (%s match), no stored offset for \"%s\": at the parent node, %.1f units from the spine, dir (%.2f %.2f %.2f)",
+				GeyserLogLines, a.refID, k, a.partNode[k], how, child,
+				sqrtf(dx * dx + dy * dy + dz * dz), a.partAxis[k][0], a.partAxis[k][1], a.partAxis[k][2]);
 		}
 	}
 
@@ -2092,10 +2245,9 @@ namespace BloodFluid {
 			bx /= sLen; by /= sLen; bz /= sLen;
 		}
 
-		// Clear upward arterial arch so prone ragdolls spray visibly above floor/torso depth
-		bz += (isHead ? 0.58f : 0.42f);
-		const float minUp = isHead ? 0.36f : 0.24f;
-		if (bz < minUp) bz = minUp;
+		// UNOFFICIAL 2026-12-09 (owner: spurts don't follow the bone): the forced upward arc (+0.58/+0.42 up, at least 0.36/0.24) is gone;
+		// the spurt leaves along the stump's own line.
+		(void)isHead;
 		const float inv = 1.0f / sqrtf(bx * bx + by * by + bz * bz + 1e-6f);
 		outDir[0] = bx * inv;
 		outDir[1] = by * inv;
@@ -2143,11 +2295,23 @@ namespace BloodFluid {
 		HasLastCam = true;
 
 		outBMovie = TheSettingManager->GetSettingI("Shaders.BloodFluid.Main", "BMovieMode") != 0;
+		{	// (2026-12-09, round 7, owner: brighter outside than inside, wants separate sliders and lower) brightness and sheen, each
+			// with its own exterior and interior value; a missing key (an older toml) is 1
+			auto readF = [](const char* key, float lo, float hi) {
+				SettingManager::Configuration::ConfigNode node;
+				return TheSettingManager->Config.FillNode(&node, "Shaders.BloodFluid.Main", key) ?
+					std::clamp(TheSettingManager->GetSettingF("Shaders.BloodFluid.Main", key), lo, hi) : 1.0f;
+			};
+			LevelScale = readF(isExterior ? "BrightnessExterior" : "BrightnessInterior", 0.0f, 4.0f);
+			SheenScale = readF(isExterior ? "SheenExterior" : "SheenInterior", 0.0f, 4.0f);
+			ReflectivityScale = readF("Reflectivity", 0.0f, 2.0f);
+		}
 		const float bMovieMult = outBMovie ? 1.85f : 1.0f;
 
 		const float poolVol = std::clamp(TheSettingManager->GetSettingF("Shaders.BloodFluid.Main", "PoolVolume"), 0.1f, 4.0f) * bMovieMult;
 		outPoolVol = poolVol;
-		const float dryTime = std::clamp(TheSettingManager->GetSettingF("Shaders.BloodFluid.Main", "DryTime"), 15.0f, 300.0f);
+		const float dryTime = std::clamp(TheSettingManager->GetSettingF("Shaders.BloodFluid.Main", "DryTime"), 0.0f, 1200.0f);
+		const float wetZoneDur = dryTime > 0.5f ? dryTime * 0.85f : 600.0f;
 		const bool dragSmears = TheSettingManager->GetSettingI("Shaders.BloodFluid.Main", "DragSmears") != 0;
 		const float dismemberBoost = std::clamp(TheSettingManager->GetSettingF("Shaders.BloodFluid.Main", "DismemberBoost"), 0.0f, 4.0f) * bMovieMult;
 		const bool geysersOn = TheSettingManager->GetSettingI("Shaders.BloodFluid.Main", "Geysers") != 0;
@@ -2161,6 +2325,110 @@ namespace BloodFluid {
 		float playerPos[3] = { camPos[0], camPos[1], camPos[2] };
 		float playerYaw = 0.0f;
 		const bool havePlayer = ReadPlayerPos(playerPos, playerYaw);
+
+		// Live tuning tools: Re-wet All & Spawn Test Pool
+		TestPoolPulseFrame = false;
+		if (PendingRewet.exchange(false, std::memory_order_acq_rel)) {
+			for (int i = 0; i < kMaxPatches; i++) {
+				if (Patches[i].active && Patches[i].spaceKey == curSpaceKey) {
+					Patches[i].wetSince = now;
+				}
+			}
+			for (auto& sp : Splats) {
+				if (sp.spaceKey == curSpaceKey) sp.bornAt = now;
+			}
+			for (auto& fp : Footprints) {
+				if (fp.spaceKey == curSpaceKey) fp.bornAt = now;
+			}
+			for (auto& wz : WetZones) {
+				if (wz.spaceKey == curSpaceKey) wz.expireAt = now + wetZoneDur;
+			}
+			RewetGpuFrames = 2;
+		}
+		if (PendingTestPool.exchange(false, std::memory_order_acq_rel)) {
+			float fx = 0.0f, fy = 1.0f;
+			if (camFwd) {
+				const float hLen = sqrtf(camFwd[0] * camFwd[0] + camFwd[1] * camFwd[1]);
+				if (hLen > 1e-4f) { fx = camFwd[0] / hLen; fy = camFwd[1] / hLen; }
+			} else if (havePlayer) {
+				fx = sinf(playerYaw); fy = cosf(playerYaw);
+			}
+			const float baseZ = havePlayer ? playerPos[2] : (camPos[2] - 115.0f);
+			const float tx = (havePlayer ? playerPos[0] : camPos[0]) + fx * 92.0f;
+			const float ty = (havePlayer ? playerPos[1] : camPos[1]) + fy * 92.0f;
+			const int slot = AllocatePatch(tx, ty, baseZ, 0.0f, 0.0f, curSpaceKey, now, camPos, camFwd, true, kDefaultBloodColor);
+			if (slot >= 0) {
+				Patches[slot].lastEmitAt = now;
+				Patches[slot].wetSince = now;
+				AddWetZone(tx, ty, baseZ, outBMovie ? 48.0f : 36.0f, now + wetZoneDur, slot, curSpaceKey, kDefaultBloodColor);
+				TestPoolState tp = {};
+				tp.startAt = now;
+				tp.duration = 4.5;
+				tp.patchSlot = slot;
+				tp.spaceKey = curSpaceKey;
+				tp.pos[0] = tx; tp.pos[1] = ty; tp.pos[2] = baseZ;
+				tp.justSpawned = true;
+				TestPools.push_back(tp);
+				TestPoolPulseFrame = true;
+
+				// Companion floor spatters + forward wall blast for live tuning without killing NPCs
+				const float perpX = -fy, perpY = fx;
+				for (int sIdx = 0; sIdx < 2; sIdx++) {
+					const float side = (sIdx == 0) ? -1.0f : 1.0f;
+					SplatState fs = {};
+					fs.bornAt = now;
+					fs.spaceKey = curSpaceKey;
+					fs.origin[0] = tx + perpX * (side * 24.0f) + fx * (sIdx == 0 ? 12.0f : -10.0f);
+					fs.origin[1] = ty + perpY * (side * 24.0f) + fy * (sIdx == 0 ? 12.0f : -10.0f);
+					fs.origin[2] = baseZ;
+					fs.dir[0] = perpX * side; fs.dir[1] = perpY * side; fs.dir[2] = 0.0f;
+					fs.radius = (11.0f + 4.0f * (float)sIdx) * (outBMovie ? 1.2f : 1.0f);
+					fs.reach = 1.45f;
+					fs.seed = 17.3f + (float)sIdx * 31.7f + (float)fmod(now * 13.0, 100.0);
+					fs.strength = 1.25f;
+					fs.maxDrip = -1.0f; // floor spatter
+					CopyBloodColor(fs.color, kDefaultBloodColor);
+					PushSplat(fs);
+				}
+				if (wallSplatsOn) {
+					SplatState ws = {};
+					ws.bornAt = now;
+					ws.spaceKey = curSpaceKey;
+					ws.origin[0] = tx; ws.origin[1] = ty; ws.origin[2] = baseZ + 38.0f;
+					ws.dir[0] = fx; ws.dir[1] = fy; ws.dir[2] = 0.08f;
+					ws.radius = 48.0f * wallSplatScale;
+					ws.reach = 165.0f * wallSplatScale;
+					ws.seed = 41.9f + (float)fmod(now * 7.0, 100.0);
+					ws.strength = 1.25f;
+					ws.maxDrip = 72.0f * wallSplatScale;
+					CopyBloodColor(ws.color, kDefaultBloodColor);
+					PushSplat(ws);
+				}
+			}
+		}
+
+		// Step active live test pools (emits starter burst even while paused, then flows normally as time runs)
+		for (auto it = TestPools.begin(); it != TestPools.end();) {
+			const float age = (float)(now - it->startAt);
+			if (it->spaceKey != curSpaceKey || it->patchSlot < 0 || !Patches[it->patchSlot].active ||
+				Patches[it->patchSlot].spaceKey != curSpaceKey || age < -0.1f || age > (float)it->duration) {
+				it = TestPools.erase(it);
+				continue;
+			}
+			if ((dt > 1e-4f || it->justSpawned) && (int)outEmitters.size() < kMaxEmitters) {
+				const float curve = it->justSpawned ? 2.4f : (0.95f * expf(-age / 2.2f) + 0.18f);
+				Patches[it->patchSlot].lastEmitAt = now;
+				Patches[it->patchSlot].wetSince = now;
+				GpuEmitter te = {};
+				te.posRad[0] = it->pos[0]; te.posRad[1] = it->pos[1]; te.posRad[2] = it->pos[2];
+				te.posRad[3] = 11.5f;
+				te.velRate[2] = 0.90f * poolVol * curve;
+				te.velRate[3] = (float)it->patchSlot;
+				outEmitters.push_back(te);
+				it->justSpawned = false;
+			}
+			++it;
+		}
 
 		RawActor actors[96];
 		const int count = ReadActors(actors, 96, now);
@@ -2180,73 +2448,80 @@ namespace BloodFluid {
 			BodyState& b = itBody->second;
 			b.seenAt = now;
 
-			float prevCol[3];
-			CopyColor3(prevCol, b.bloodColor);
+			float prevCol[4];
+			CopyBloodColor(prevCol, b.bloodColor);
 
 			if (a.hasFormBloodColor) {
-				CopyColor3(b.bloodColor, a.formBloodColor);
+				CopyBloodColor(b.bloodColor, a.formBloodColor);
 				b.hasBloodColor = true;
 			} else if (a.isGlowing) {
-				CopyColor3(b.bloodColor, kGlowingBloodColor);
+				CopyBloodColor(b.bloodColor, kGlowingBloodColor);
 				b.hasBloodColor = true;
 			} else {
 				if (!b.hasBloodColor && a.baseFormID != 0) {
 					auto spIt = SpeciesBloodColor.find(a.baseFormID);
 					if (spIt != SpeciesBloodColor.end()) {
-						CopyColor3(b.bloodColor, spIt->second.data());
+						CopyBloodColor(b.bloodColor, spIt->second.data());
 						b.hasBloodColor = true;
 					}
 				}
 				if (a.bleeds && a.lifeState != 0 && decalCount > 0) {
+					// UNOFFICIAL 2026-12-09 (decal colour): red blood takes the game's decal too (hue and level), not only non-red.
+					// A non-red decal still wins (as before: a green creature finds its own); a red one is taken only by an actor whose
+					// blood is red so far and that is not an insect, so a neighbour's red decal never turns green blood red.
 					const float* refPos = a.hasBody ? a.spine : a.worldPos;
-					float bestD2 = 65.0f * 65.0f;
-					int bestDecal = -1;
+					float bestD2 = 65.0f * 65.0f, bestRedD2 = 65.0f * 65.0f;
+					int bestDecal = -1, bestRed = -1;
 					for (int di = 0; di < decalCount; di++) {
-						if (IsReddishBloodColor(decals[di].color)) continue;
 						const float dx = decals[di].origin[0] - refPos[0];
 						const float dy = decals[di].origin[1] - refPos[1];
 						const float dz = decals[di].origin[2] - refPos[2];
 						const float d2 = dx * dx + dy * dy + dz * dz;
-						if (d2 < bestD2) { bestD2 = d2; bestDecal = di; }
+						if (IsReddishBloodColor(decals[di].color)) {
+							if (d2 < bestRedD2) { bestRedD2 = d2; bestRed = di; }
+						} else if (d2 < bestD2) { bestD2 = d2; bestDecal = di; }
 					}
 					if (bestDecal >= 0) {
-						CopyColor3(b.bloodColor, decals[bestDecal].color);
+						CopyBloodColor(b.bloodColor, decals[bestDecal].color);
 						b.hasBloodColor = true;
 						if (a.baseFormID != 0) {
-							SpeciesBloodColor[a.baseFormID] = { b.bloodColor[0], b.bloodColor[1], b.bloodColor[2] };
+							SpeciesBloodColor[a.baseFormID] = { b.bloodColor[0], b.bloodColor[1], b.bloodColor[2], b.bloodColor[3] };
 						}
+					} else if (bestRed >= 0 && a.creatureType != 2 && IsReddishBloodColor(b.bloodColor)) {
+						CopyBloodColor(b.bloodColor, decals[bestRed].color);
+						b.hasBloodColor = true;
 					}
 				}
 				if (!b.hasBloodColor) {
-					if (a.creatureType == 2) CopyColor3(b.bloodColor, kInsectBloodColor);
-					else CopyColor3(b.bloodColor, kDefaultBloodColor);
+					if (a.creatureType == 2) CopyBloodColor(b.bloodColor, kInsectBloodColor);
+					else CopyBloodColor(b.bloodColor, a.formBloodColor);	// default red, or a red creature's own BPTD decal tint and level
 				}
 			}
 
-			if (ColorDiffL1(prevCol, b.bloodColor) > 0.05f) {
+			if (BloodColorChanged(prevCol, b.bloodColor)) {	// (2026-12-09: the level too, so a pool laid before its decal was seen gets it)
 				if (b.patchSlot >= 0 && Patches[b.patchSlot].active && Patches[b.patchSlot].spaceKey == curSpaceKey) {
-					CopyColor3(Patches[b.patchSlot].color, b.bloodColor);
+					CopyBloodColor(Patches[b.patchSlot].color, b.bloodColor);
 					for (WetZone& wz : WetZones) {
-						if (wz.patchSlot == b.patchSlot) CopyColor3(wz.color, b.bloodColor);
+						if (wz.patchSlot == b.patchSlot) CopyBloodColor(wz.color, b.bloodColor);
 					}
 				}
 				for (auto& g : Geysers) {
-					if (g.refID == a.refID) CopyColor3(g.color, b.bloodColor);
+					if (g.refID == a.refID) CopyBloodColor(g.color, b.bloodColor);
 				}
 				for (auto& bs : Bursts) {
-					if (bs.ownerRefID == a.refID) CopyColor3(bs.color, b.bloodColor);
+					if (bs.ownerRefID == a.refID) CopyBloodColor(bs.color, b.bloodColor);
 				}
 				for (auto& gc : GibChunks) {
-					if (gc.ownerRefID == a.refID) CopyColor3(gc.color, b.bloodColor);
+					if (gc.ownerRefID == a.refID) CopyBloodColor(gc.color, b.bloodColor);
 				}
 				for (auto& bb : BloodBlobs) {
-					if (bb.ownerRefID == a.refID) CopyColor3(bb.color, b.bloodColor);
+					if (bb.ownerRefID == a.refID) CopyBloodColor(bb.color, b.bloodColor);
 				}
 				for (auto& sp : Splats) {
-					if (sp.ownerRefID == a.refID) CopyColor3(sp.color, b.bloodColor);
+					if (sp.ownerRefID == a.refID) CopyBloodColor(sp.color, b.bloodColor);
 				}
 				for (auto& ld : LensDrops) {
-					if (ld.ownerRefID == a.refID) CopyColor3(ld.color, b.bloodColor);
+					if (ld.ownerRefID == a.refID) CopyBloodColor(ld.color, b.bloodColor);
 				}
 			}
 
@@ -2267,6 +2542,7 @@ namespace BloodFluid {
 
 			if (a.lifeState == 0) {
 				b.seenAlive = true;
+				b.suppressed = false;
 				b.deadAt = -1.0;
 				b.hasLastPos = false;
 				b.deathBurstDone = false;
@@ -2275,12 +2551,21 @@ namespace BloodFluid {
 				b.dismemberMask = CanonicalDismemberMask(a.dismembered);
 
 				if (!WetZones.empty()) {
-					TrackWalker(a.refID, a.worldPos, 0.0f, 0.95f, maxDistSq, camPos, curSpaceKey, now, dt, dryTime, outBMovie, outWakes, footprintsOn);
+					TrackWalker(a.refID, a.worldPos, 0.0f, 0.95f, maxDistSq, camPos, curSpaceKey, now, dt, dryTime > 0.5f ? dryTime : 600.0f, outBMovie, outWakes, footprintsOn);
 				}
 				continue;
 			}
 
-			if (!a.bleeds || !a.hasBody) continue;
+			// Suppress ALL blood when actor is disintegrated / plasma-gooified (even if criticalStage arrives 1-2 frames after death)
+			if (a.disintegrated) {
+				b.suppressed = true;
+				b.bleedArmed = false;
+				b.deathBurstDone = true;
+				b.totalGibDone = true;
+				PurgeActorBlood(a.refID, b, now);
+				continue;
+			}
+			if (b.suppressed || !a.bleeds || !a.hasBody) continue;
 			if (dt <= 1e-5f) continue;
 
 			const UInt16 canonMask = CanonicalDismemberMask(a.dismembered);
@@ -2315,6 +2600,9 @@ namespace BloodFluid {
 							if (git->refID == a.refID && kLimbGroup[git->limbIdx] == grp) git = Geysers.erase(git);
 							else ++git;
 						}
+						// UNOFFICIAL 2026-12-09: no stump bone, no spurt (it used to fall back to the spine, where no limb was cut)
+						LogGeyserSpawn(a, k);
+						if (!a.partFound[k]) continue;
 						if (Geysers.size() < (size_t)kMaxGeysers) {
 							const bool isHead = (grp == 0);
 
@@ -2325,15 +2613,9 @@ namespace BloodFluid {
 							gs.isHead = isHead;
 							gs.startAt = now;
 							gs.duration = outBMovie ? 15.0 : 10.0;
-							if (a.partFound[k]) {
-								gs.origin[0] = a.partPos[k][0];
-								gs.origin[1] = a.partPos[k][1];
-								gs.origin[2] = (std::max)(a.partPos[k][2], a.groundZ + 6.0f);
-							} else {
-								gs.origin[0] = a.spine[0];
-								gs.origin[1] = a.spine[1];
-								gs.origin[2] = (std::max)(a.spine[2] + 8.0f, a.groundZ + 6.0f);
-							}
+							gs.origin[0] = a.partPos[k][0];
+							gs.origin[1] = a.partPos[k][1];
+							gs.origin[2] = (std::max)(a.partPos[k][2], a.groundZ + 6.0f);
 							gs.groundZ = a.groundZ;
 							gs.groundSlope[0] = a.groundSlope[0];
 							gs.groundSlope[1] = a.groundSlope[1];
@@ -2341,7 +2623,7 @@ namespace BloodFluid {
 							gs.launchSpeed = (isHead ? 225.0f : 170.0f) * geyserStr * (0.88f + 0.24f * Hash01(a.refID + (UInt32)k));
 							gs.phase = Hash01(a.refID * 131u + (UInt32)k * 17u) * 6.28318f;
 							gs.patchSlot = -1;
-							CopyColor3(gs.color, b.bloodColor);
+							CopyBloodColor(gs.color, b.bloodColor);
 							Geysers.push_back(gs);
 						}
 					}
@@ -2413,7 +2695,8 @@ namespace BloodFluid {
 			if (b.patchSlot < 0) continue;
 
 			Patches[b.patchSlot].lastEmitAt = now;
-			AddWetZone(a.spine[0], a.spine[1], a.groundZ, outBMovie ? 46.0f : 34.0f, now + dryTime * 0.85, b.patchSlot, curSpaceKey, b.bloodColor);
+			if (deadAge < 3.5f) Patches[b.patchSlot].wetSince = now;
+			AddWetZone(a.spine[0], a.spine[1], a.groundZ, outBMovie ? 46.0f : 34.0f, now + wetZoneDur, b.patchSlot, curSpaceKey, b.bloodColor);
 
 			const float heightAboveFloor = (std::max)(0.0f, a.spine[2] - a.groundZ);
 			const float groundProx = std::clamp(1.0f - (std::max)(0.0f, heightAboveFloor - 20.0f) / 36.0f, 0.08f, 1.0f);
@@ -2468,7 +2751,8 @@ namespace BloodFluid {
 					}
 					if (targetSlot < 0) continue;
 					Patches[targetSlot].lastEmitAt = now;
-					AddWetZone(sx, sy, a.groundZ, outBMovie ? 40.0f : 28.0f, now + dryTime * 0.85, targetSlot, curSpaceKey, b.bloodColor);
+					Patches[targetSlot].wetSince = now;
+					AddWetZone(sx, sy, a.groundZ, outBMovie ? 40.0f : 28.0f, now + wetZoneDur, targetSlot, curSpaceKey, b.bloodColor);
 
 					GpuEmitter e = {};
 					e.posRad[0] = sx;
@@ -2542,7 +2826,7 @@ namespace BloodFluid {
 			gg.meta[3] = (float)it->duration;
 			if ((int)outGeysers.size() < kMaxGeysers) {
 				outGeysers.push_back(gg);
-				outGeyserColors.push_back({ it->color[0], it->color[1], it->color[2], 1.0f });
+				outGeyserColors.push_back({ it->color[0], it->color[1], it->color[2], it->color[3] * LevelScale });
 			}
 
 			if (dt > 1e-4f) {
@@ -2600,7 +2884,7 @@ namespace BloodFluid {
 			gb.originAge[0] = it->origin[0]; gb.originAge[1] = it->origin[1]; gb.originAge[2] = it->origin[2]; gb.originAge[3] = age;
 			gb.dirPower[0] = it->dir[0]; gb.dirPower[1] = it->dir[1]; gb.dirPower[2] = it->dir[2]; gb.dirPower[3] = it->power;
 			gb.meta[0] = (float)it->duration; gb.meta[1] = it->seed; gb.meta[2] = it->speed; gb.meta[3] = it->mist;
-			gb.color[0] = it->color[0]; gb.color[1] = it->color[1]; gb.color[2] = it->color[2]; gb.color[3] = 1.0f;
+			gb.color[0] = it->color[0]; gb.color[1] = it->color[1]; gb.color[2] = it->color[2]; gb.color[3] = it->color[3] * LevelScale;
 			if ((int)outBursts.size() < kMaxBursts) outBursts.push_back(gb);
 			++it;
 		}
@@ -2665,7 +2949,7 @@ namespace BloodFluid {
 								gibSplat.seed = it->seed + (float)it->bounces * 17.3f;
 								gibSplat.strength = 1.15f;
 								gibSplat.maxDrip = -1.0f; // floor spatter sentinel
-								CopyColor3(gibSplat.color, it->color);
+								CopyBloodColor(gibSplat.color, it->color);
 								PushSplat(gibSplat);
 							}
 							if (it->bounces >= 2 || fabsf(it->vel[2]) < 55.0f) {
@@ -2736,7 +3020,7 @@ namespace BloodFluid {
 									smearSplat.seed = it->seed + it->pos[0] * 0.31f + it->pos[1] * 0.17f;
 									smearSplat.strength = 0.95f;
 									smearSplat.maxDrip = -1.0f;
-									CopyColor3(smearSplat.color, it->color);
+									CopyBloodColor(smearSplat.color, it->color);
 									PushSplat(smearSplat);
 								}
 							}
@@ -2779,7 +3063,7 @@ namespace BloodFluid {
 				gg.scaleSeed[3] = it->hasBone ? -it->seed : it->seed;
 				gg.velTrail[0] = it->vel[0]; gg.velTrail[1] = it->vel[1]; gg.velTrail[2] = it->vel[2];
 				gg.velTrail[3] = (!it->sliding && it->settledAt < 0.0) ? 1.0f : 0.0f;
-				gg.color[0] = it->color[0]; gg.color[1] = it->color[1]; gg.color[2] = it->color[2]; gg.color[3] = 1.0f;
+				gg.color[0] = it->color[0]; gg.color[1] = it->color[1]; gg.color[2] = it->color[2]; gg.color[3] = it->color[3] * LevelScale;
 				outGibChunks.push_back(gg);
 			}
 			++it;
@@ -2827,7 +3111,7 @@ namespace BloodFluid {
 							fs.seed = it->seed;
 							fs.strength = it->spatterOnly ? 1.25f : 1.10f;
 							fs.maxDrip = -1.0f; // floor spatter sentinel
-							CopyColor3(fs.color, it->color);
+							CopyBloodColor(fs.color, it->color);
 							PushSplat(fs);
 						}
 						if (it->spatterOnly) {
@@ -2847,7 +3131,8 @@ namespace BloodFluid {
 						it->vel[2] = 0.0f;
 						it->spreadDur = std::clamp(0.75f + it->radius * 0.035f, 0.85f, 1.55f);
 						Patches[slot].lastEmitAt = now;
-						AddWetZone(it->pos[0], it->pos[1], floorZ, it->radius * 2.5f, now + dryTime * 0.85, slot, curSpaceKey, it->color);
+						Patches[slot].wetSince = now;
+						AddWetZone(it->pos[0], it->pos[1], floorZ, it->radius * 2.5f, now + wetZoneDur, slot, curSpaceKey, it->color);
 					}
 				}
 			}
@@ -2861,6 +3146,7 @@ namespace BloodFluid {
 					const float u = std::clamp(landedAge / (std::max)(it->spreadDur, 0.1f), 0.0f, 1.0f);
 					const float decay = (1.0f - u) * (1.0f - u);
 					Patches[it->patchSlot].lastEmitAt = now;
+					Patches[it->patchSlot].wetSince = now;
 					GpuEmitter be = {};
 					be.posRad[0] = it->pos[0]; be.posRad[1] = it->pos[1]; be.posRad[2] = it->pos[2];
 					be.posRad[3] = it->radius * (0.38f + 0.34f * u);
@@ -2884,7 +3170,7 @@ namespace BloodFluid {
 			GpuLensDrop gl = {};
 			gl.uvRad[0] = it->u; gl.uvRad[1] = it->v; gl.uvRad[2] = it->rad; gl.uvRad[3] = 1.7777f;
 			gl.meta[0] = age; gl.meta[1] = (float)it->maxAge; gl.meta[2] = it->seed; gl.meta[3] = it->dripLen;
-			gl.color[0] = it->color[0]; gl.color[1] = it->color[1]; gl.color[2] = it->color[2]; gl.color[3] = 1.0f;
+			gl.color[0] = it->color[0]; gl.color[1] = it->color[1]; gl.color[2] = it->color[2]; gl.color[3] = it->color[3] * LevelScale;
 			if ((int)outLensDrops.size() < kMaxLensDrops) outLensDrops.push_back(gl);
 			++it;
 		}
@@ -2903,7 +3189,7 @@ namespace BloodFluid {
 					gs.originRad[0] = it->origin[0]; gs.originRad[1] = it->origin[1]; gs.originRad[2] = it->origin[2]; gs.originRad[3] = it->radius;
 					gs.dirReach[0] = it->dir[0]; gs.dirReach[1] = it->dir[1]; gs.dirReach[2] = it->dir[2]; gs.dirReach[3] = it->reach;
 					gs.ageMeta[0] = (float)(now - it->bornAt); gs.ageMeta[1] = it->seed; gs.ageMeta[2] = it->strength; gs.ageMeta[3] = it->maxDrip;
-					gs.color[0] = it->color[0]; gs.color[1] = it->color[1]; gs.color[2] = it->color[2]; gs.color[3] = 1.0f;
+					gs.color[0] = it->color[0]; gs.color[1] = it->color[1]; gs.color[2] = it->color[2]; gs.color[3] = it->color[3] * LevelScale;	// [3] = the decal level (BloodApply.comp)
 					outSplats.push_back(gs);
 				}
 			}
@@ -2921,7 +3207,7 @@ namespace BloodFluid {
 					GpuFootprint gf = {};
 					gf.posYaw[0] = it->pos[0]; gf.posYaw[1] = it->pos[1]; gf.posYaw[2] = it->pos[2]; gf.posYaw[3] = it->yaw;
 					gf.meta[0] = it->wetness; gf.meta[1] = (float)(now - it->bornAt); gf.meta[2] = it->side; gf.meta[3] = it->scale;
-					gf.color[0] = it->color[0]; gf.color[1] = it->color[1]; gf.color[2] = it->color[2]; gf.color[3] = 1.0f;
+					gf.color[0] = it->color[0]; gf.color[1] = it->color[1]; gf.color[2] = it->color[2]; gf.color[3] = it->color[3] * LevelScale;
 					outFootprints.push_back(gf);
 				}
 			}
@@ -3042,7 +3328,9 @@ namespace BloodFluid {
 				{ 1, 6, NVR_EXT_BIND_STORAGE_IMAGE,  6, NVR_EXT_VIEW_2D, TRUE,  0 }, // i_albedo
 				{ 1, 7, NVR_EXT_BIND_STORAGE_IMAGE,  7, NVR_EXT_VIEW_2D, TRUE,  0 }, // i_material
 				{ 1, 8, NVR_EXT_BIND_SAMPLED_IMAGE,  8, NVR_EXT_VIEW_2D, FALSE, 0 }, // t_spatterAtlas
-				{ 1, 9, NVR_EXT_BIND_STORAGE_IMAGE,  9, NVR_EXT_VIEW_2D, TRUE,  0 }, // i_payload
+				{ 1, 9, NVR_EXT_BIND_SAMPLED_IMAGE,  9, NVR_EXT_VIEW_2D, FALSE, 0 }, // t_shadowAtlas (2026-12-09, pool sheen)
+				{ 1, 10, NVR_EXT_BIND_SAMPLED_IMAGE, 10, NVR_EXT_VIEW_2D, FALSE, 0 }, // t_footShapes (dummy; FootPrints removed in Beyond)
+				{ 1, 11, NVR_EXT_BIND_STORAGE_IMAGE, 11, NVR_EXT_VIEW_2D, TRUE,  0 }, // i_payload (Tier 3 MaterialPayload sidecar)
 				{ 2, 0, NVR_EXT_BIND_UNIFORM_BUFFER, 0, NVR_EXT_VIEW_2D, FALSE, 0 }, // ApplyUBO
 				{ 0, 0, NVR_EXT_BIND_SAMPLER,        0, NVR_EXT_VIEW_2D, FALSE, 0 }, // pointSampler
 				{ 0, 0, NVR_EXT_BIND_SAMPLER,        1, NVR_EXT_VIEW_2D, FALSE, 4 }, // linearSampler
@@ -3153,6 +3441,89 @@ namespace BloodFluid {
 			return false;
 		}
 	}
+
+	// UNOFFICIAL 2026-12-09 (decal colour, DIAGNOSIS.md section 6): ONE line per session, for the first blood decal pass the game draws in
+	// its decal groups: the blend states (alpha blend vs multiply settles BloodApply's blend form), read just before and just after the
+	// draw (in case the pass puts its states back), the drawn geometry's first vertex colour and alpha-property flags, and the raw tint
+	// (e+0x134) of the first live blood decal in the game's decal lists. Render.cpp puts a DecalDrawProbe around the pass; once the line is
+	// logged (or with HideVanillaDecals on, when those passes are never drawn) it costs one bool test per pass.
+	inline bool DecalDrawLogged = false;
+
+	// ALPHABLENDENABLE, SRCBLEND, DESTBLEND, BLENDOP: the device's, or the game's cached value (+1000) where the device would not say
+	inline void ReadBlendStates(UInt32 out[4]) {
+		static const D3DRENDERSTATETYPE kStates[4] = { D3DRS_ALPHABLENDENABLE, D3DRS_SRCBLEND, D3DRS_DESTBLEND, D3DRS_BLENDOP };
+		IDirect3DDevice9* dev = TheRenderManager ? TheRenderManager->device : nullptr;
+		NiDX9RenderState* rs = TheRenderManager ? TheRenderManager->renderState : nullptr;
+		for (int i = 0; i < 4; i++) {
+			DWORD v = 0;
+			if (dev && SUCCEEDED(dev->GetRenderState(kStates[i], &v))) out[i] = (UInt32)v;
+			else out[i] = rs ? 1000u + rs->GetRenderState(kStates[i]) : 9999u;
+		}
+	}
+
+	inline void ReadDecalDrawExtras(void* pass, float vtxCol[4], UInt32& alphaFlags, float tint[3], UInt32 tintRaw[3], char* decalPath, int pathLen, int& bloodDecals) {
+		__try {
+			NiGeometry* geo = *(NiGeometry**)pass;
+			if (geo) {
+				if (geo->geomData && geo->geomData->m_pkColor) memcpy(vtxCol, geo->geomData->m_pkColor, 16);
+				if (NiAlphaProperty* ap = (NiAlphaProperty*)geo->GetProperty(NiProperty::PropertyType::kType_Alpha)) alphaFlags = ap->flags;
+			}
+		} __except (EXCEPTION_EXECUTE_HANDLER) {}
+		struct DecalListNode { void* Item; DecalListNode* Next; };
+		const UInt32 lists[2] = { 0x11E0E80u + 0x58u, 0x11D6A30u };	// as ReadBloodDecals
+		for (int li = 0; li < 2; li++) {
+			__try {
+				DecalListNode* node = (DecalListNode*)lists[li];
+				for (int guard = 0; node && guard < 16384; node = node->Next, guard++) {
+					UInt8* e = (UInt8*)node->Item;
+					if (!e || *(UInt32*)e != 0x1069DDCu) continue; // BSTempEffectSimpleDecal vtbl
+					void* texSet = *(void**)(e + 0x30);
+					const char* raw = texSet ? *(const char**)((UInt8*)texSet + 0x3C) : nullptr;
+					if (!raw || !(ContainsLowerSubstr(raw, "blood") || ContainsLowerSubstr(raw, "impactdecalflesh"))) continue;
+					if (bloodDecals++ == 0) {
+						memcpy(tint, e + 0x134, 12);
+						memcpy(tintRaw, e + 0x134, 12);
+						strncpy_s(decalPath, pathLen, raw, _TRUNCATE);
+					}
+				}
+			} __except (EXCEPTION_EXECUTE_HANDLER) {}
+		}
+	}
+
+	inline void LogFirstBloodDecalDraw(void* pass, const NiSourceTexture* diffuse, const UInt32 before[4]) {
+		DecalDrawLogged = true;
+		UInt32 after[4] = {};
+		ReadBlendStates(after);
+		float vtxCol[4] = { -1.0f, -1.0f, -1.0f, -1.0f };
+		UInt32 alphaFlags = 0xFFFFFFFFu;
+		float tint[3] = { -1.0f, -1.0f, -1.0f };
+		UInt32 tintRaw[3] = {};
+		char decalPath[96] = "none";
+		int bloodDecals = 0;
+		ReadDecalDrawExtras(pass, vtxCol, alphaFlags, tint, tintRaw, decalPath, (int)sizeof(decalPath), bloodDecals);
+		Logger::Log("UNOFFICIAL BloodFluid: first blood decal draw: after it ALPHABLENDENABLE %u SRCBLEND %u DESTBLEND %u BLENDOP %u, before it %u %u %u %u (SRC 5 DEST 6 = alpha blend; SRC 9 DESTCOLOR or DEST 3 SRCCOLOR = multiply; BLENDOP 1 = add; +1000 = game cache); tint e+0x134 of the first of %d live blood decals (%.4f %.4f %.4f) raw %08X %08X %08X; vertex colour 0 (%.3f %.3f %.3f %.3f) (-1 = none); NiAlphaProperty flags %04X; pass texture %s; decal texture %s",
+			after[0], after[1], after[2], after[3], before[0], before[1], before[2], before[3],
+			bloodDecals, tint[0], tint[1], tint[2], tintRaw[0], tintRaw[1], tintRaw[2],
+			vtxCol[0], vtxCol[1], vtxCol[2], vtxCol[3], alphaFlags, diffuse->ddsPath1, decalPath);
+	}
+
+	// Put around the game's draw of one pass (Render.cpp): finds the first blood decal pass of the session, logs it after the draw.
+	struct DecalDrawProbe {
+		void* pass = nullptr;
+		const NiSourceTexture* diffuse = nullptr;
+		UInt32 before[4] = {};
+		DecalDrawProbe(void* p, bool inDecalGroup) {
+			if (DecalDrawLogged || !inDecalGroup || HideVanillaDecalsActive || !p || !TheRenderManager) return;
+			const NiSourceTexture* d = ReadPassDecalTexture(p, true);
+			if (!d || !IsBloodDecalPathSafe(d)) return;
+			pass = p;
+			diffuse = d;
+			ReadBlendStates(before);
+		}
+		~DecalDrawProbe() { if (pass && !DecalDrawLogged) LogFirstBloodDecalDraw(pass, diffuse, before); }
+		DecalDrawProbe(const DecalDrawProbe&) = delete;
+		DecalDrawProbe& operator=(const DecalDrawProbe&) = delete;
+	};
 
 	inline bool ShouldHideVanillaDecal(void* pass, bool inDecalGroup) {
 		if (!HideVanillaDecalsActive || !pass) return false;
@@ -3558,12 +3929,13 @@ namespace BloodFluid {
 		float activeColors[kMaxPatches][4] = {};
 		int simCount = 0;
 		bool anyNeedsClear = false;
+		const bool rewetPass = (RewetGpuFrames > 0);
 		for (int i = 0; i < activeCount; i++) {
 			const int slot = activeSlots[i];
 			PatchSlot& p = Patches[slot];
 			const float cx = p.ox + 0.5f * kTileSize * kTexelSize;
 			const float cy = p.oy + 0.5f * kTileSize * kTexelSize;
-			bool needsSim = p.needsClear || (now - p.lastEmitAt) < 22.0;
+			bool needsSim = rewetPass || p.needsClear || (now - p.lastEmitAt) < 22.0;
 			if (p.needsClear) anyNeedsClear = true;
 			if (!needsSim) {
 				for (const GpuEmitter& ge : emitters) {
@@ -3589,7 +3961,7 @@ namespace BloodFluid {
 			capCb.patches[i].meta[1] = p.slopeY;
 			capCb.patches[i].meta[2] = (p.needsClear ? 1.0f : 0.0f) + (needsSim ? 0.0f : 2.0f);
 			capCb.patches[i].meta[3] = (float)slot;
-			activeColors[i][0] = p.color[0]; activeColors[i][1] = p.color[1]; activeColors[i][2] = p.color[2]; activeColors[i][3] = 1.0f;
+			activeColors[i][0] = p.color[0]; activeColors[i][1] = p.color[1]; activeColors[i][2] = p.color[2]; activeColors[i][3] = p.color[3] * LevelScale;	// [3] = the decal level (BloodApply.comp)
 			memcpy(capCb.patchColor[i], activeColors[i], 16);
 			p.needsClear = false;
 			if (needsSim) {
@@ -3603,8 +3975,9 @@ namespace BloodFluid {
 
 		d->SetRenderTarget(0, DummyRt0Surf);
 
-		// Stage 1 & 2: Height capture + 2-substep equilibrium-clamped FP32 fluid simulation (active pools only when time advances)
-		if (activeCount > 0 && (dt > 1e-4f || anyNeedsClear)) {
+		// Stage 1 & 2: Height capture + 2-substep equilibrium-clamped FP32 fluid simulation (active pools only when time advances, or one-shot Rewet / TestPool)
+		const float simDt = (dt > 1e-4f) ? dt : (TestPoolPulseFrame ? 0.045f : 0.0f);
+		if (activeCount > 0 && (simDt > 1e-4f || anyNeedsClear || rewetPass)) {
 			if (SUCCEEDED(ext->UpdateBuffer(CaptureUbo, 0, sizeof(capCb), &capCb))) {
 				NVR_EXT_RESOURCE_BINDING bindings[] = {
 					{ 0, NVR_EXT_BIND_SAMPLED_IMAGE,  CapturedNormals::Texture,         0, 0, 0, FALSE },
@@ -3631,13 +4004,13 @@ namespace BloodFluid {
 				if (SUCCEEDED(ext->Dispatch(&disp))) GroundIdx ^= 1;
 			}
 
-			if (simCount > 0 && dt > 1e-4f) {
+			if (simCount > 0 && (simDt > 1e-4f || rewetPass)) {
 				SimConstants simCb = {};
 				const float spreadSpeed = std::clamp(TheSettingManager->GetSettingF("Shaders.BloodFluid.Main", "SpreadSpeed"), 0.1f, 4.0f) * (bMovie ? 1.35f : 1.0f);
 				const float viscosity = std::clamp(TheSettingManager->GetSettingF("Shaders.BloodFluid.Main", "Viscosity"), 0.2f, 4.0f);
-				const float dryTime = std::clamp(TheSettingManager->GetSettingF("Shaders.BloodFluid.Main", "DryTime"), 15.0f, 300.0f);
+				const float dryTime = std::clamp(TheSettingManager->GetSettingF("Shaders.BloodFluid.Main", "DryTime"), 0.0f, 1200.0f);
 
-				simCb.simParams[0] = (std::min)(dt, 0.05f) / 2.0f;
+				simCb.simParams[0] = (std::min)(simDt, 0.05f) / 2.0f;
 				simCb.simParams[1] = spreadSpeed * 38.0f;
 				simCb.simParams[2] = viscosity;
 				simCb.simParams[3] = dryTime;
@@ -3647,6 +4020,7 @@ namespace BloodFluid {
 				simCb.simParams2[3] = (float)emitters.size();
 				simCb.simParams3[0] = (float)wakes.size();
 				simCb.simParams3[1] = bMovie ? 1.0f : 0.0f;
+				simCb.simParams3[2] = rewetPass ? 1.0f : 0.0f;
 				memcpy(simCb.patches, simPatches, sizeof(simCb.patches));
 				if (!emitters.empty()) memcpy(simCb.emitters, emitters.data(), emitters.size() * sizeof(GpuEmitter));
 				if (!wakes.empty()) memcpy(simCb.wakes, wakes.data(), wakes.size() * sizeof(GpuWake));
@@ -3672,6 +4046,7 @@ namespace BloodFluid {
 						FluidIdx ^= 1;
 						GroundIdx ^= 1;
 					}
+					if (rewetPass) RewetGpuFrames--;
 				}
 			}
 		}
@@ -3693,7 +4068,7 @@ namespace BloodFluid {
 				? TheTextureManager->GetFileTexture("Data\\Textures\\Effects\\BloodSpatterAtlas.dds", TextureRecord::TextureRecordType::PlanarBuffer)
 				: nullptr;
 			const float meniscus = std::clamp(TheSettingManager->GetSettingF("Shaders.BloodFluid.Main", "Meniscus"), 0.0f, 3.0f);
-			const float dryTime = std::clamp(TheSettingManager->GetSettingF("Shaders.BloodFluid.Main", "DryTime"), 15.0f, 300.0f);
+			const float dryTime = std::clamp(TheSettingManager->GetSettingF("Shaders.BloodFluid.Main", "DryTime"), 0.0f, 1200.0f);
 			appCb.params[0] = strength;
 			appCb.params[1] = meniscus;
 			appCb.params[2] = maxDist * 0.72f;
@@ -3706,7 +4081,29 @@ namespace BloodFluid {
 			appCb.gamma[0] = gamma; appCb.gamma[1] = 1.0f / gamma; appCb.gamma[2] = LinearScene::Linear ? 1.0f : 0.0f; appCb.gamma[3] = depthMode;
 			memcpy(appCb.ambient, PendingJets.ambient, sizeof(appCb.ambient));
 			memcpy(appCb.skySH, PendingJets.skySH, sizeof(appCb.skySH));
+			memcpy(appCb.sunDir, PendingJets.sunDir, sizeof(appCb.sunDir));
+			memcpy(appCb.sunColor, PendingJets.sunColor, sizeof(appCb.sunColor));
+			const bool reflActive = TheSettingManager->SettingsMain.Main.RenderEffects &&
+				TheShaderManager->Effects.Reflections &&
+				TheShaderManager->Effects.Reflections->Enabled &&
+				TheShaderManager->Effects.Reflections->ShouldRender();
+			appCb.sheen[0] = SheenScale;
+			appCb.sheen[1] = ReflectivityScale;
+			appCb.sheen[2] = reflActive ? 1.0f : 0.0f;
+			memcpy(appCb.shadowNear, PendingJets.shadowNear, sizeof(appCb.shadowNear));
+			memcpy(appCb.shadowMiddle, PendingJets.shadowMiddle, sizeof(appCb.shadowMiddle));
+			memcpy(appCb.shadowNearCenter, PendingJets.shadowNearCenter, sizeof(appCb.shadowNearCenter));
+			memcpy(appCb.shadowMiddleCenter, PendingJets.shadowMiddleCenter, sizeof(appCb.shadowMiddleCenter));
+			memcpy(appCb.shadowInfo, PendingJets.shadowInfo, sizeof(appCb.shadowInfo));
+			appCb.footShape[0] = appCb.footShape[1] = appCb.footShape[2] = appCb.footShape[3] = 0.0f;
 			memcpy(appCb.patches, capCb.patches, sizeof(appCb.patches));
+			// Pass live CPU drying progress in patches[i].meta[2] so DryTime & Re-wet All update settled pools instantly
+			for (int i = 0; i < activeCount; i++) {
+				const PatchSlot& p = Patches[activeSlots[i]];
+				appCb.patches[i].meta[2] = (dryTime <= 0.5f)
+					? 0.0f
+					: std::clamp((float)(now - p.wetSince) / (std::max)(dryTime, 5.0f), 0.0f, 1.0f);
+			}
 			memcpy(appCb.patchColor, activeColors, sizeof(appCb.patchColor));
 			if (!splats.empty()) memcpy(appCb.splats, splats.data(), splats.size() * sizeof(GpuSplat));
 			if (!footprints.empty()) memcpy(appCb.footprints, footprints.data(), footprints.size() * sizeof(GpuFootprint));
@@ -3727,7 +4124,9 @@ namespace BloodFluid {
 					{ 6, NVR_EXT_BIND_STORAGE_IMAGE,  CapturedNormals::AlbedoSurface,   0, 0, 0, FALSE },
 					{ 7, NVR_EXT_BIND_STORAGE_IMAGE,  CapturedNormals::MaterialSurface, 0, 0, 0, FALSE },
 					{ 8, NVR_EXT_BIND_SAMPLED_IMAGE,  spatterAtlas ? spatterAtlas : static_cast<IDirect3DBaseTexture9*>(DummyRt0Tex), 0, 0, 0, FALSE },
-					{ 9, NVR_EXT_BIND_STORAGE_IMAGE,  payloadBind,                      0, 0, 0, FALSE },
+					{ 9, NVR_EXT_BIND_SAMPLED_IMAGE,  PendingJets.shadowAtlasTex ? PendingJets.shadowAtlasTex : static_cast<IDirect3DBaseTexture9*>(DummyRt0Tex), 0, 0, 0, FALSE },
+					{ 10, NVR_EXT_BIND_SAMPLED_IMAGE, static_cast<IDirect3DBaseTexture9*>(DummyRt0Tex), 0, 0, 0, FALSE },
+					{ 11, NVR_EXT_BIND_STORAGE_IMAGE, payloadBind,                      0, 0, 0, FALSE },
 					{ 0, NVR_EXT_BIND_UNIFORM_BUFFER, ApplyUbo,                         0, 0, sizeof(appCb), FALSE },
 					{ 0, NVR_EXT_BIND_SAMPLER,        pointSamp,                        0, 0, 0, FALSE },
 					{ 1, NVR_EXT_BIND_SAMPLER,        linearSamp,                       0, 0, 0, FALSE },

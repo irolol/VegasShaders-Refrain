@@ -37,6 +37,8 @@
 #include "NewGrass.h"
 #include "Upscaler.h"
 #include "FrameWarp.h"
+#include "BloodFluid.h"
+#include "StormLightning.h"
 #include "../effects/Reflections/Reflections.h"
 #include "../effects/AmbientOcclusion/AmbientOcclusion.h"
 #include "../effects/AmbientLight/AmbientLight.h"
@@ -419,6 +421,7 @@ static void ReleaseDeviceResources(bool shutdown) {
 	RtLampShadows::ReleaseResources();
 	RtFogVisibility::ReleaseResources();
 	RtDenoise::ReleaseResources();
+	StormLightning::Shutdown();
 	if (Upscaler::IUpscaler* dlss = Upscaler::Dlss()) dlss->ReleaseResources();
 	if (TheShaderManager) {
 		if (TheShaderManager->Effects.VolumetricClouds) TheShaderManager->Effects.VolumetricClouds->OnDeviceLost(shutdown);

@@ -1,7 +1,7 @@
 // UNOFFICIAL 2026-11-28 BloodFluid (core/BloodFluid.h): Stage 3 — Deferred G-buffer surface injection
 // inside DeferredSpan right before DeferredSun / DeferredLamps / FlashlightDeferred.
 // Renders surface blood ONLY (floor pools, rock/wall/ceiling splatters + gravity drips, bootprints)
-// with deep warm arterial Beer-Lambert color (zero magenta/lavender cast).
+// in the colour of the game's own blood decal, blended over the ground as the game blends a decal (2026-12-09).
 // (3D arterial geysers, gib bursts, and lens droplets run post-lighting in BloodJets.comp!)
 // Compile: glslangValidator -V --target-env vulkan1.1 -o BloodApply.spv BloodApply.comp
 #version 450
@@ -20,8 +20,10 @@ layout(set = 1, binding = 4) uniform texture3D t_noise;       // NoiseVolume.dds
 layout(set = 1, binding = 5, rgba16f) uniform image2D i_scene;    // Scene HDR RT0
 layout(set = 1, binding = 6, rgba16f) uniform image2D i_albedo;   // TESR_AlbedoBuffer
 layout(set = 1, binding = 7, rgba16f) uniform image2D i_material; // TESR_MaterialBuffer (GBufferV2)
+layout(set = 1, binding = 9) uniform texture2D t_shadowAtlas;     // TESR_ShadowAtlas (2026-12-09, pool sheen; a dummy when absent)
 layout(set = 1, binding = 8) uniform texture2D t_spatterAtlas;    // Textures\Effects\BloodSpatterAtlas.dds (2x2 organic spatter atlas)
-layout(set = 1, binding = 9, rgba8) uniform image2D i_payload;     // Tier 3 MaterialPayload sidecar
+layout(set = 1, binding = 10) uniform texture2D t_footShapes;     // dummy (FootPrints removed in Beyond)
+layout(set = 1, binding = 11, rgba8) uniform image2D i_payload;   // Tier 3 MaterialPayload sidecar
 
 layout(push_constant) uniform Push {
     uint pointSampler;  // POINT, CLAMP
@@ -39,13 +41,13 @@ struct SplatInfo {
     vec4 originRad; // xyz = blast origin, w = cone end radius
     vec4 dirReach;  // xyz = normalized blast dir, w = max reach
     vec4 ageMeta;   // x = age (s), y = random seed, z = strength, w = max drip run length
-    vec4 color;     // linear blood RGB, 1
+    vec4 color;     // rgb = blood hue (max ~0.68), w = decal albedo level (DecalAlbedo)
 };
 
 struct FootprintInfo {
     vec4 posYaw; // xyz = world foot center, w = walk yaw (radians)
     vec4 meta;   // x = wetness (0..1), y = age (s), z = side (-1 left, +1 right), w = scale
-    vec4 color;  // linear blood RGB, 1
+    vec4 color;  // rgb = blood hue (max ~0.68), w = decal albedo level (DecalAlbedo)
 };
 
 layout(set = 2, binding = 0, std140) uniform ApplyUBO {
@@ -62,8 +64,57 @@ layout(set = 2, binding = 0, std140) uniform ApplyUBO {
     PatchInfo     patches[64];
     SplatInfo     splats[256];
     FootprintInfo footprints[64];
-    vec4          patchColor[64];
+    vec4          patchColor[64]; // rgb = blood hue, w = decal albedo level (DecalAlbedo)
+    vec4  sunDir;              // toSun.xyz, w = valid (exterior)
+    vec4  sunColor;            // linear sun radiance
+    vec4  sheen;               // x = Sheen setting, y = Reflectivity (0..2), z = Reflections effect active (0/1), w = reserved
+    mat4  shadowNear;
+    mat4  shadowMiddle;
+    vec4  shadowNearCenter;
+    vec4  shadowMiddleCenter;
+    vec4  shadowInfo;          // x = 1/atlasW, y = fade, z = active, w = has atlas
+    vec4  footShape;           // UNOFFICIAL 2026-12-09 Footprints: x left, y right sole ready, z the image's span (units), w on
 } cb;
+
+// (2026-12-09, pool sheen) BloodJets' SampleSunShadow, unchanged: the game's near / middle sun shadow maps, 2x2 PCF.
+float SampleSunShadow(vec3 worldPos, vec3 N) {
+    if (cb.world.w < 0.5 || cb.shadowInfo.w < 0.5 || cb.shadowInfo.z < 0.5) return 1.0;
+    const vec3 P = worldPos - cb.world.xyz;
+    mat4 lightMat;
+    vec2 quad;
+    float rad;
+    if (length(P - cb.shadowNearCenter.xyz) < cb.shadowNearCenter.w) {
+        lightMat = cb.shadowNear;
+        quad = vec2(0.0, 0.0);
+        rad = cb.shadowNearCenter.w;
+    } else if (length(P - cb.shadowMiddleCenter.xyz) < cb.shadowMiddleCenter.w) {
+        lightMat = cb.shadowMiddle;
+        quad = vec2(0.5, 0.0);
+        rad = cb.shadowMiddleCenter.w;
+    } else {
+        return 1.0;
+    }
+    const float texW = max(cb.shadowInfo.x, 1.0 / 16384.0);
+    const float tw = 4.0 * rad * texW;
+    vec4 ls = lightMat * vec4(P + N * (tw * 0.9), 1.0);
+    ls.xyz /= ls.w;
+    if (max(abs(ls.x), abs(ls.y)) >= 0.99 || ls.z <= 0.0 || ls.z >= 1.0) return 1.0;
+
+    const vec2 uv = quad + vec2(ls.x * 0.5 + 0.5, ls.y * -0.5 + 0.5) * 0.5;
+    const vec2 lo = quad + texW * 0.5;
+    const vec2 hi = quad + 0.5 - texW * 0.5;
+    const vec2 p = uv / texW - 0.5;
+    const vec2 base = floor(p);
+    const vec2 f = p - base;
+    const vec2 uv0 = (base + 0.5) * texW;
+    const float cmpZ = ls.z - 0.00045;
+    const float s00 = cmpZ <= textureLod(sampler2D(t_shadowAtlas, NVR_SAMPLER(pc.pointSampler)), clamp(uv0, lo, hi), 0.0).x ? 1.0 : 0.0;
+    const float s10 = cmpZ <= textureLod(sampler2D(t_shadowAtlas, NVR_SAMPLER(pc.pointSampler)), clamp(uv0 + vec2(texW, 0.0), lo, hi), 0.0).x ? 1.0 : 0.0;
+    const float s01 = cmpZ <= textureLod(sampler2D(t_shadowAtlas, NVR_SAMPLER(pc.pointSampler)), clamp(uv0 + vec2(0.0, texW), lo, hi), 0.0).x ? 1.0 : 0.0;
+    const float s11 = cmpZ <= textureLod(sampler2D(t_shadowAtlas, NVR_SAMPLER(pc.pointSampler)), clamp(uv0 + vec2(texW, texW), lo, hi), 0.0).x ? 1.0 : 0.0;
+    const float pcf = mix(mix(s00, s10, f.x), mix(s01, s11, f.x), f.y);
+    return mix(pcf, 1.0, saturate(cb.shadowInfo.y));
+}
 
 vec3 WSDecode(vec2 e) {
     vec3 n = vec3(e, 1.0 - abs(e.x) - abs(e.y));
@@ -89,6 +140,12 @@ vec3 DDRay(vec2 vpos) {
     const vec2 local = (vpos - cb.cam[3].zw) * cb.cam[3].xy;
     const vec2 ndc = vec2(local.x * 2.0 - 1.0, 1.0 - local.y * 2.0) - cb.cam[5].xy;
     return cb.cam[2].xyz + cb.cam[0].xyz * (ndc.x * cb.cam[0].w) + cb.cam[1].xyz * (ndc.y * cb.cam[1].w);
+}
+
+// UNOFFICIAL 2026-12-09 (decal colour): a blood colour's linear albedo = the game's blood decal's own: the hue (rgb, scaled to about
+// 0.68 for the CPU side) over its brightest channel, times the level (w) BloodFluid.h read from the decal (texture grey x the decal's tint).
+vec3 DecalAlbedo(vec4 c) {
+    return c.rgb / max(max(c.r, max(c.g, c.b)), 1.0e-4) * clamp(c.w, 0.0, 0.5);
 }
 
 float Hash11(float p) {
@@ -356,7 +413,7 @@ void main() {
     bool inAnyPatch = false;
 
     // 1. Floor Viscous Thin-Film Atlas (culled to tile overlap)
-    if ((s_patchMask[0] | s_patchMask[1]) != 0u && (Ns.z >= 0.30 || cb.texSize.w > 0)) {
+    if ((s_patchMask[0] | s_patchMask[1]) != 0u && (Ns.z >= 0.30 || cb.texSize.w == 1)) {
         const float kInvAtlas = 1.0 / 1024.0;
         const float kDu = kInvAtlas;
         for (int word = 0; word < 2; word++) {
@@ -366,7 +423,7 @@ void main() {
                 mask &= (mask - 1u);
                 const int pIdx = (word << 5) + bit;
                 const PatchInfo p = cb.patches[pIdx];
-                const vec3 pCol = cb.patchColor[pIdx].rgb;
+                const vec3 pCol = DecalAlbedo(cb.patchColor[pIdx]);
                 const float ts = p.origin.w;
                 const vec2 local = (W.xy - p.origin.xy) / ts;
                 if (local.x <= 1.0 || local.x >= 127.0 || local.y <= 1.0 || local.y >= 127.0) continue;
@@ -384,25 +441,35 @@ void main() {
                 if (g.g > dbgConf) dbgConf = g.g;
 
                 const float dz = abs((W.z - p.origin.z) - g.r);
-                const float hGate = 1.0 - smoothstep(4.5, 11.5, dz);
+                const float hGate = 1.0 - smoothstep(5.5, 14.5, dz);
                 if (hGate <= 1.0e-4) continue;
 
-                const float edgeX = smoothstep(1.0, 8.0, min(local.x, 128.0 - local.x));
-                const float edgeY = smoothstep(1.0, 8.0, min(local.y, 128.0 - local.y));
+                const float edgeX = smoothstep(1.0, 9.0, min(local.x, 128.0 - local.x));
+                const float edgeY = smoothstep(1.0, 9.0, min(local.y, 128.0 - local.y));
                 const float pw = hGate * edgeX * edgeY;
 
-                const vec4 f = textureLod(sampler2D(t_fluidAtlas, NVR_SAMPLER(pc.linearSampler)), uv, 0.0);
+                // UNOFFICIAL 2026-12-16: Subtle multi-octave world-space domain warp on fluid sampling breaks any residual
+                // grid-aligned / polygonal straight edges into smooth organic liquid lobes while staying anchored to ground.
+                const vec4 nw0 = textureLod(sampler3D(t_noise, NVR_SAMPLER(pc.noiseSampler)), W * 0.045, 0.0);
+                const vec4 nw1 = textureLod(sampler3D(t_noise, NVR_SAMPLER(pc.noiseSampler)), W * 0.125 + vec3(3.7, 7.1, 1.9), 0.0);
+                const vec2 warpOff = ((nw0.rg - 0.5) * 2.1 + (nw1.rg - 0.5) * 0.95) * (edgeX * edgeY);
+                const vec2 uvFluid = clamp((tileMinPx + clamp(local + warpOff, vec2(1.0), vec2(127.0))) * kInvAtlas, uvMin, uvMax);
+
+                const vec4 f = textureLod(sampler2D(t_fluidAtlas, NVR_SAMPLER(pc.linearSampler)), uvFluid, 0.0);
                 if (f.r > 1.0e-4) {
-                    const float hL = textureLod(sampler2D(t_fluidAtlas, NVR_SAMPLER(pc.linearSampler)), clamp(uv - vec2(kDu, 0.0), uvMin, uvMax), 0.0).r;
-                    const float hR = textureLod(sampler2D(t_fluidAtlas, NVR_SAMPLER(pc.linearSampler)), clamp(uv + vec2(kDu, 0.0), uvMin, uvMax), 0.0).r;
-                    const float hD = textureLod(sampler2D(t_fluidAtlas, NVR_SAMPLER(pc.linearSampler)), clamp(uv - vec2(0.0, kDu), uvMin, uvMax), 0.0).r;
-                    const float hU = textureLod(sampler2D(t_fluidAtlas, NVR_SAMPLER(pc.linearSampler)), clamp(uv + vec2(0.0, kDu), uvMin, uvMax), 0.0).r;
+                    const float hL = textureLod(sampler2D(t_fluidAtlas, NVR_SAMPLER(pc.linearSampler)), clamp(uvFluid - vec2(kDu, 0.0), uvMin, uvMax), 0.0).r;
+                    const float hR = textureLod(sampler2D(t_fluidAtlas, NVR_SAMPLER(pc.linearSampler)), clamp(uvFluid + vec2(kDu, 0.0), uvMin, uvMax), 0.0).r;
+                    const float hD = textureLod(sampler2D(t_fluidAtlas, NVR_SAMPLER(pc.linearSampler)), clamp(uvFluid - vec2(0.0, kDu), uvMin, uvMax), 0.0).r;
+                    const float hU = textureLod(sampler2D(t_fluidAtlas, NVR_SAMPLER(pc.linearSampler)), clamp(uvFluid + vec2(0.0, kDu), uvMin, uvMax), 0.0).r;
                     const vec2 grad = vec2(hR - hL, hU - hD) / (2.0 * ts);
 
                     const float patchScale = smoothstep(0.30, 0.60, Ns.z);
                     const float pMass = f.r * pw * patchScale;
+                    // Live patch age from CPU (p.meta.z = (now - wetSince) / dryTime, 0 if DryTime==0), blended with sim edge age
+                    const float thinEdge = 1.0 - smoothstep(0.001, 0.008, f.r);
+                    const float patchDry = (cb.params2.x <= 0.5) ? 0.0 : saturate(max(f.g * 0.85, p.meta.z * mix(0.88, 1.15, thinEdge)));
                     hSum = max(hSum, pMass);
-                    ageMassSum += f.g * pMass;
+                    ageMassSum += patchDry * pMass;
                     fluidColSum += pCol * pMass;
                     gradSum += grad * pMass;
                     wSum += pMass;
@@ -411,7 +478,7 @@ void main() {
         }
     }
 
-    if (cb.texSize.w > 0 && inAnyPatch) {
+    if (cb.texSize.w == 1 && inAnyPatch) {
         vec4 scene = imageLoad(i_scene, px);
         vec3 confCol = dbgConf > 0.92 ? vec3(0.1, 0.75, 0.2) : (dbgConf > 0.35 ? vec3(0.85, 0.75, 0.1) : vec3(0.1, 0.3, 0.9));
         vec3 dbg = mix(confCol * 0.45, vec3(1.0, 0.08, 0.04), saturate(hSum * 2.5));
@@ -432,12 +499,12 @@ void main() {
             if (s.ageMeta.w < -0.5) {
                 const vec2 sp = EvalFloorSpatter(s, W, Ns);
                 if (max(sp.x, sp.y) > 1.0e-3) {
-                    const float spAge = saturate(s.ageMeta.x / max(cb.params2.x, 15.0));
+                    const float spAge = (cb.params2.x <= 0.5) ? 0.0 : saturate(s.ageMeta.x / max(cb.params2.x, 5.0));
                     const float wSp = max(sp.x, sp.y * 0.65);
                     spatterCore = max(spatterCore, sp.x);
                     spatterMist = max(spatterMist, sp.y);
                     spatterAgeSum += spAge * wSp;
-                    spatterColSum += s.color.rgb * wSp;
+                    spatterColSum += DecalAlbedo(s.color) * wSp;
                     spatterW += wSp;
                 }
                 continue;
@@ -488,12 +555,12 @@ void main() {
             const float wCore = max(wallSp.x, dripH) * surfFade;
             const float wMist = wallSp.y * surfFade;
             if (max(wCore, wMist) > 1.0e-3) {
-                const float spAge = saturate(s.ageMeta.x / max(cb.params2.x, 15.0));
+                const float spAge = (cb.params2.x <= 0.5) ? 0.0 : saturate(s.ageMeta.x / max(cb.params2.x, 5.0));
                 const float wWeight = max(wCore, wMist * 0.65);
                 spatterCore = max(spatterCore, wCore);
                 spatterMist = max(spatterMist, wMist);
                 spatterAgeSum += spAge * wWeight;
-                spatterColSum += s.color.rgb * wWeight;
+                spatterColSum += DecalAlbedo(s.color) * wWeight;
                 spatterW += wWeight;
                 if (abs(dripGradU) > 1.0e-4) {
                     const vec2 wallRight2 = normalize(vec2(-Ns.y, Ns.x) + vec2(1.0e-5, 0.0));
@@ -511,19 +578,31 @@ void main() {
         for (int i = 0; i < fpCount; i++) {
             const FootprintInfo fp = cb.footprints[i];
             const vec2 dxy = W.xy - fp.posYaw.xy;
-            if (dot(dxy, dxy) > 260.0 || abs(W.z - fp.posYaw.z) > 15.0) continue;
+            // UNOFFICIAL 2026-12-09 Footprints: |side| 2 = the sole's own shape (the worn boot read from its mesh), centred on the ankle
+            const bool shaped = abs(fp.meta.z) > 1.5 && cb.footShape.w > 0.5;
+            const float reach2 = shaped ? 900.0 * fp.meta.w * fp.meta.w : 260.0;
+            if (dot(dxy, dxy) > reach2 || abs(W.z - fp.posYaw.z) > 15.0) continue;
 
             const float cy = cos(fp.posYaw.w);
             const float sy = sin(fp.posYaw.w);
             const float invS = 1.0 / max(fp.meta.w, 0.5);
-            const float lx = (dxy.x * sy - dxy.y * cy) * fp.meta.z * invS;
-            const float ly = (dxy.x * cy + dxy.y * sy) * invS;
-            if (abs(lx) > 5.0 || ly < -8.0 || ly > 8.6) continue;
-
-            const float lxShift = lx - 0.18 * sin(ly * 0.28);
-            const float foreMask = 1.0 - smoothstep(0.82, 1.02, length(vec2(lxShift / 2.9, (ly - 3.6) / 4.2)));
-            const float heelMask = (1.0 - smoothstep(0.80, 1.02, max(abs(lx) / 2.55, abs(ly + 4.4) / 2.65))) * step(ly, -1.3);
-            const float sole = max(foreMask, heelMask);
+            float ly = (dxy.x * cy + dxy.y * sy) * invS;
+            float sole = 0.0;
+            if (shaped) {
+                const float left = (dxy.y * cy - dxy.x * sy) * invS;
+                const vec2 uv = (vec2(ly, left) - vec2(-14.0, -20.0)) / max(cb.footShape.z, 1.0);
+                if (uv.x <= 0.0 || uv.y <= 0.0 || uv.x >= 1.0 || uv.y >= 1.0) continue;
+                const float slot = fp.meta.z > 0.0 ? 1.0 : 0.0;
+                if ((slot > 0.5 ? cb.footShape.y : cb.footShape.x) < 0.5) continue;
+                sole = textureLod(sampler2D(t_footShapes, NVR_SAMPLER(pc.linearSampler)), vec2((slot + uv.x) * 0.5, uv.y), 0.0).r;
+            } else {
+                const float lx = (dxy.x * sy - dxy.y * cy) * fp.meta.z * invS;
+                if (abs(lx) > 5.0 || ly < -8.0 || ly > 8.6) continue;
+                const float lxShift = lx - 0.18 * sin(ly * 0.28);
+                const float foreMask = 1.0 - smoothstep(0.82, 1.02, length(vec2(lxShift / 2.9, (ly - 3.6) / 4.2)));
+                const float heelMask = (1.0 - smoothstep(0.80, 1.02, max(abs(lx) / 2.55, abs(ly + 4.4) / 2.65))) * step(ly, -1.3);
+                sole = max(foreMask, heelMask);
+            }
             if (sole <= 0.01) continue;
 
             const float tread = mix(smoothstep(-0.35, 0.25, sin(ly * 2.6)), 1.0, fp.meta.x * 0.42);
@@ -531,10 +610,10 @@ void main() {
             const float fpDensity = sole * tread * perimeter * fp.meta.x * 0.42 * floorAlign;
 
             if (fpDensity > 1.0e-3) {
-                const float fpAge = saturate(fp.meta.y / max(cb.params2.x * 0.75, 10.0));
+                const float fpAge = (cb.params2.x <= 0.5) ? 0.0 : saturate(fp.meta.y / max(cb.params2.x * 0.75, 5.0));
                 hSum = max(hSum, fpDensity);
                 ageMassSum += fpAge * fpDensity;
-                fluidColSum += fp.color.rgb * fpDensity;
+                fluidColSum += DecalAlbedo(fp.color) * fpDensity;
                 wSum += fpDensity;
             }
         }
@@ -542,22 +621,22 @@ void main() {
 
     if (hSum <= 0.0008 && max(spatterCore, spatterMist) <= 0.0012) return;
 
-    // 4. Composite Unified Beer-Lambert Blood Optics & Porous Ground Soak into G-Buffer
+    // 4. Blood amount (shape and opacity): flow height, spatter and bootprints, broken up by the ground's pores
     const vec4 nVol = textureLod(sampler3D(t_noise, NVR_SAMPLER(pc.noiseSampler)), W * 0.038, 0.0);
     const vec4 nPore = textureLod(sampler3D(t_noise, NVR_SAMPLER(pc.noiseSampler)), W * 0.24, 0.0);
     const float hEff = hSum * mix(0.84, 1.16, nVol.g);
 
     const float visScale = distFade * saturate(cb.params.x);
-    const float origMetal = saturate((m.r - floor(m.r + 0.004)) / 0.484375);
-    const float origRough = m.b < -1.5 ? -2.0 - m.b : (m.b < 0.0 ? 1.0 : m.b);
     const bool hasN = abs(m.g) <= 1.001;
     vec3 N = hasN ? WSDecode(m.ga) : Ns;
 
     // Porous rock/dirt modulation: bright mineral peaks hold partial albedo; dark pores/crevices soak crimson
     const float albLuma0 = dot(albedo.rgb, vec3(0.2126, 0.7152, 0.0722));
     const float nCrevice = saturate(1.0 - dot(N, Ns));
-    const float poreMask = saturate(mix(0.82, 0.34, smoothstep(0.04, 0.36, albLuma0)) + nCrevice * 0.65 + (nPore.r - 0.5) * 0.42);
-    const float grain = mix(0.55, 1.35, poreMask) * mix(0.72, 1.28, nPore.g);
+    // 2026-12-09 round 3 (owner: "make it stop taking the ground's color into account"): the amount no longer follows the ground's
+    // brightness or its normal detail (bright stones held less blood, so pools came out patchy and see-through); only noise breaks it up.
+    const float poreMask = saturate(0.6 + (nPore.r - 0.5) * 0.42);
+    const float grain = mix(0.85, 1.15, nPore.g);
     const float fluidDepth = max(hEff - 0.0008, 0.0) * grain * (bMovie ? 48.0 : 40.0) * visScale;
     const float spCoreEff = spatterCore * visScale * mix(0.68, 1.0, poreMask);
     const float spMistEff = pow(smoothstep(0.32, 0.92, spatterMist), 2.0) * 0.18 * visScale * mix(0.55, 1.0, poreMask);
@@ -566,87 +645,191 @@ void main() {
 
     if (bloodDepth <= 1.0e-4) return;
 
+    // UNOFFICIAL 2026-12-09 (owner: pools flat bright cherry red beside dark maroon-brown vanilla decals; DIAGNOSIS.md section 5):
+    // the colour IS the game's blood decal (BloodFluid.h: decoded texture grey x the decal's tint, linear; DecalAlbedo), blended over
+    // the ground like a decal. Removed: the Beer-Lambert filter, the made-up 0.115 / 0.088 core colour (B-Movie's and normal mode's),
+    // the re-saturation, the drying colour, the wet gloss, the pool normal flattening and the meniscus tilt. The flow, the shapes, the
+    // drips, the footprints, Strength and the distance fade still decide WHERE there is blood and how much (bloodDepth above).
+    const vec3 fluidCol = wSum > 1.0e-5 ? fluidColSum / wSum : (spatterW > 1.0e-5 ? spatterColSum / spatterW : vec3(0.0078, 0.0001, 0.0001));
+    const vec3 spatCol  = spatterW > 1.0e-5 ? spatterColSum / spatterW : fluidCol;
+    const vec3 decalAlb = clamp((fluidCol * fluidDepth + spatCol * spatterDepth) / max(fluidDepth + spatterDepth, 1.0e-5), vec3(0.0), vec3(1.0));
+    // Coverage plays the decal's alpha. 2026-12-09 round 2 (owner: pools "very pale and transparent"; the target is a B-movie, Brutal
+    // Doom-like pool): SOLID (1.0) wherever there is a real pool or spatter core, from bloodDepth 0.25. A settled pool's height is held
+    // at about BloodSim's edge pin (0.055 x Viscosity x 0.35..1.65; 0.042 in B-movie), so the thinnest settled interior is about
+    // h 0.015-0.02; at the lowest grain (0.55 x 0.72 = 0.40) and noise (0.84) that is fluidDepth 0.24-0.26, a typical one 1-3.
+    // Only thin films at the pool edge, thin spatter (depth 0.05 -> 0.36) and mist stay partial. The old 0.83 cap is gone.
+    // Round 4 (12-09, owner: wide sheets still pale at any Brightness; on screen they were a 25% blend, the same in every channel): a
+    // pool spread wide holds little height per texel, so cover keyed to depth left whole sheets partial. Cover is now keyed to blood
+    // BEING there: any flow above the draw floor (the 0.0008 the skip test above uses) is solid; spatter as round 3; mist stays
+    // partial. Strength and the distance fade (visScale) still fade it.
+    // Round 5 (12-09): round 4's ramp to 0.0022 still left wide sheets at about 60% (fitted on the owner's screenshot: the blood on
+    // the dark rock matched a 0.6 encoded-space blend to 3 digits). The mass-conserving sim spreads a big kill to about h 0.0015, a
+    // tenth of what the round 2 note assumed, so every depth-keyed cover since round 1 drew wide sheets 10-60% opaque, and an
+    // encoded-space blend at that cover reads far paler than the number. The ramp is now 0.0008 -> 0.00095 on the raw height (no
+    // noise): solid inside, a sub-texel edge, the same outline as before.
+    const float hEdge = hSum * mix(0.86, 1.14, nVol.r);
+    const float fluidCover = smoothstep(0.00075, 0.00105, hEdge) * visScale;
+    const float spatCover = smoothstep(0.015, 0.10, spatterDepth);
+    const float cover = saturate(max(fluidCover, spatCover));
+
+    // Live wetness / coagulation state (1 = fresh liquid blood, 0 = dried coagulated stain).
+    // Driven by live DryTime (DryTime == 0 stays permanently wet) and Re-wet All.
     const float fluidAge = wSum > 1.0e-5 ? saturate(ageMassSum / wSum) : 0.0;
-    const float spAge = spatterW > 1.0e-5 ? saturate(spatterAgeSum / spatterW) : 0.0;
-    const float fWeight = fluidDepth;
-    const float sWeight = spatterDepth;
-    const float wTot = max(fWeight + sWeight, 1.0e-5);
-    const float age = (fluidAge * fWeight + spAge * sWeight) / wTot;
+    const float spatAge  = spatterW > 1.0e-5 ? saturate(spatterAgeSum / spatterW) : fluidAge;
+    const float dryAge   = (wSum + spatterW) > 1.0e-5
+        ? saturate((fluidAge * fluidDepth + spatAge * spatterDepth) / max(fluidDepth + spatterDepth, 1.0e-5))
+        : 0.0;
+    const float wetness  = 1.0 - smoothstep(0.0, 1.0, dryAge);
+    const float dryAmt   = 1.0 - wetness;
+    const float poolFill = smoothstep(0.00085, 0.0038, hSum);
 
-    const vec3 kDefCol = vec3(0.68, 0.02, 0.015);
-    const vec3 fluidCol = clamp(wSum > 1.0e-5 ? (fluidColSum / wSum) : (spatterW > 1.0e-5 ? (spatterColSum / spatterW) : kDefCol), vec3(0.005), vec3(1.0));
-    const vec3 spatterCol = clamp(spatterW > 1.0e-5 ? (spatterColSum / spatterW) : fluidCol, vec3(0.005), vec3(1.0));
-    const vec3 bloodCol = (fluidCol * fWeight + spatterCol * sWeight) / wTot;
-    const vec3 bNorm = clamp(bloodCol / max(max(bloodCol.r, max(bloodCol.g, bloodCol.b)), 1.0e-4), vec3(0.005), vec3(1.0));
-    const vec3 bDeep = pow(bNorm, vec3(1.15));
-    const vec3 bCal  = mix(bDeep, bNorm, 0.35);
+    // Subtle wet liquid depth + coagulation transition as fresh arterial blood dries
+    const float decalLuma = dot(decalAlb, vec3(0.2126, 0.7152, 0.0722));
+    // Fresh pooled liquid blood is slightly richer/deeper (absorbs light into fluid volume so sky/world reflections pop cleanly);
+    // dried blood shifts darker and more desaturated matte burgundy-brown.
+    const vec3 wetDecalAlb = decalAlb * mix(1.0, 0.56, wetness * poolFill * 0.85);
+    const vec3 dryDecalAlb = mix(decalAlb, vec3(decalLuma) * 0.55 + decalAlb * 0.30, 0.48) * 0.62;
+    const vec3 agedDecalAlb = mix(wetDecalAlb, dryDecalAlb, dryAmt * 0.85);
 
-    // Decal-calibrated Beer-Lambert blood optics (consistent indoor & outdoor albedo + wet roughness)
-    const float soakMask = saturate(1.0 - exp(-bloodDepth * 2.2));
-    const float filmMask = smoothstep(0.10, 0.72, bloodDepth);
-    const vec3 soakTint = mix(vec3(0.035), vec3(0.18), bCal);
-    const vec3 wetFloor = albedo.rgb * mix(vec3(1.0), soakTint * mix(1.0, 1.35, origMetal), soakMask * 0.90);
-    const vec3 sigma = mix(vec3(38.0), vec3(4.2), pow(bNorm, vec3(0.70)));
-    const vec3 trans = exp(-sigma * (bloodDepth * 0.42));
-    const float isRedBlood = smoothstep(0.15, 0.45, bDeep.r - max(bDeep.g, bDeep.b));
-    const vec3 bDry = mix(bCal, vec3(bCal.r, max(bCal.g, bCal.r * 0.055), bCal.b * 0.45), isRedBlood);
-    const vec3 freshCore = mix(vec3(0.0012), vec3(bMovie ? 0.115 : 0.088), bCal);
-    const vec3 dryCore   = mix(vec3(0.0009), vec3(bMovie ? 0.062 : 0.048), bDry);
-    const vec3 bloodCore = mix(freshCore, dryCore, age);
-    const vec3 a = wetFloor * trans + bloodCore * (1.0 - trans);
-
-    const float wetRough = mix(bMovie ? 0.24 : 0.28, bMovie ? 0.80 : 0.86, pow(age, 1.15));
-    const float haloRough = min(origRough, mix(0.32, 0.88, age));
-    float rough = mix(origRough, haloRough, soakMask * 0.82);
-    rough = mix(rough, min(rough, wetRough), filmMask);
-    const float metal = origMetal * (1.0 - saturate(max(filmMask, soakMask * 0.75)));
-
-    const float poolLevel = smoothstep(0.22, 1.8, fluidDepth) * mix(0.78, 0.25, age);
-    N = normalize(mix(N, Ns, poolLevel));
-    if (cb.params.y > 1.0e-4 && (wSum > 1.0e-4 || dot(wallNormalBoost, wallNormalBoost) > 1.0e-6)) {
-        vec2 tilt = vec2(0.0);
-        if (wSum > 1.0e-4) {
-            const vec2 avgGrad = gradSum / max(wSum, 1.0e-4);
-            const float rimEnv = smoothstep(0.006, 0.035, hSum) * (1.0 - smoothstep(0.22, 0.65, hSum)) * 0.75 + 0.25;
-            const float rimAmp = cb.params.y * visScale * mix(1.0, 0.45, age) * rimEnv * 3.4;
-            tilt = clamp(-avgGrad * rimAmp, vec2(-0.48), vec2(0.48));
+    // Liquid surface normal: level out ground micro-bumps under wet pools + raised meniscus rim tilt & wall drip beading
+    vec3 Nblood = normalize(mix(normalize(N), Ns, wetness * mix(0.55, 0.97, poolFill)));
+    const float meniscusStr = max(cb.params.y, 0.0);
+    if (meniscusStr > 1.0e-3) {
+        vec3 tilt = vec3(0.0);
+        if (wSum > 1.0e-5) {
+            const vec2 gAvg = gradSum / wSum;
+            const float gMag = length(gAvg);
+            if (gMag > 1.0e-5) {
+                const float rimFactor = smoothstep(0.0, 0.0035, gMag) * mix(0.30, 1.0, wetness);
+                const vec2 gDir = gAvg / gMag;
+                tilt += vec3(-gDir.x, -gDir.y, 0.0) * (rimFactor * meniscusStr * 0.40);
+            }
         }
-        N = normalize(N + vec3(tilt.x, tilt.y, 0.0) + wallNormalBoost * (cb.params.y * 0.45 * mix(1.0, 0.4, age)));
+        if (dot(wallNormalBoost, wallNormalBoost) > 1.0e-6) {
+            tilt += clamp(wallNormalBoost, vec3(-0.6), vec3(0.6)) * (meniscusStr * 0.30 * mix(0.35, 1.0, wetness));
+        }
+        // Project tilt onto tangent plane of Nblood so normal never flips
+        tilt -= Nblood * dot(tilt, Nblood);
+        const float tLen = length(tilt);
+        if (tLen > 0.52) tilt *= 0.52 / tLen;
+        Nblood = normalize(Nblood + tilt);
     }
 
-    // Ratio re-light ambient cleanly on i_scene so terrain/weather irradiance matches local sand/rock
+    // The game alpha-blends a decal (SRCALPHA / INVSRCALPHA) in the ENCODED frame: blend albedos in that space.
+    const vec3 groundAlb = max(albedo.rgb, vec3(0.0));
+    const vec3 a = pow(mix(pow(groundAlb, vec3(cb.gamma.y)), pow(agedDecalAlb, vec3(cb.gamma.y)), cover), vec3(cb.gamma.x));
+
+    // Re-light: carry existing ambient / sun / lamp / flashlight lighting to the new albedo
     vec4 scene = imageLoad(i_scene, px);
     const vec3 sLin = cb.gamma.z > 0.5 ? max(scene.rgb, vec3(0.0)) : pow(max(scene.rgb, vec3(0.0)), vec3(cb.gamma.x));
-    const vec3 shE = cb.skySH[0].rgb + cb.skySH[1].rgb * Ns.y + cb.skySH[2].rgb * Ns.z + cb.skySH[3].rgb * Ns.x
-        + cb.skySH[4].rgb * (Ns.x * Ns.y) + cb.skySH[5].rgb * (Ns.y * Ns.z) + cb.skySH[6].rgb * (3.0 * Ns.z * Ns.z - 1.0)
-        + cb.skySH[7].rgb * (Ns.x * Ns.z) + cb.skySH[8].rgb * (Ns.x * Ns.x - Ns.y * Ns.y);
-    const vec3 skyTerm = pow(max(shE, vec3(0.0)), vec3(cb.gamma.x * 0.5)) * cb.ambient.w;
-    const vec3 ambFallback = max(cb.ambient.rgb + skyTerm, vec3(0.003));
+    const vec3 ratio = clamp((a + 1.0e-4) / (groundAlb + 1.0e-4), vec3(0.0), vec3(4.0));
+    vec3 newLin = sLin * ratio;
 
-    const vec3 oDiff = albedo.rgb * (1.0 - origMetal);
-    const vec3 nDiff = a * (1.0 - metal);
-    const float oLum = dot(oDiff, vec3(0.2126, 0.7152, 0.0722));
-    const float sLum = dot(sLin, vec3(0.2126, 0.7152, 0.0722));
-    const float lumaIrrad = clamp(sLum / max(oLum, 0.025), 0.0, 4.0);
-    const vec3 chIrrad = clamp(sLin / max(oDiff, vec3(0.035)), vec3(0.0), vec3(3.5));
-    const float chBlend = smoothstep(0.03, 0.14, min(oDiff.r, min(oDiff.g, oDiff.b)));
-    const vec3 estIrrad = oLum > 0.015 ? mix(vec3(lumaIrrad), chIrrad, chBlend) : ambFallback;
-    const float metFade = origMetal > 0.02 ? mix(1.0, saturate(metal / origMetal), 0.65 * origMetal) : 1.0;
-    const vec3 newLin = mix(sLin, estIrrad * nDiff * metFade, saturate(max(soakMask, filmMask)));
+    // Level out baked dry-ground bump shading inside pooled liquid blood so pools read as smooth liquid rather than paint on bumpy sand
+    const float sunShadow = (cb.sunDir.w > 0.5) ? SampleSunShadow(W, Ns) : 0.0;
+    if (cb.sunDir.w > 0.5 && wetness > 0.05 && poolFill > 0.05) {
+        const vec3 Lsun = normalize(cb.sunDir.xyz);
+        const float ndlGround = max(dot(normalize(N), Lsun), 0.14);
+        const float ndlLiquid = max(dot(Nblood, Lsun), 0.14);
+        const float smoothDiffuse = clamp(ndlLiquid / ndlGround, 0.55, 1.65);
+        const float flatAmt = wetness * poolFill * cover * sunShadow * 0.85;
+        newLin *= mix(1.0, smoothDiffuse, flatAmt);
+    }
+
+    const float reflCtrl = max(cb.sheen.y, 0.0);
+    const float wetRefl = wetness * saturate(reflCtrl);
+    const float extraRefl = wetness * saturate(reflCtrl - 1.0);
+    const bool reflEffectOn = cb.sheen.z > 0.5;
+    // Razor-sharp water/puddle-like liquid roughness when fresh wet (0.035 at Reflectivity=1.0, 0.015 at 2.0),
+    // rising smoothly toward 0.34 as blood coagulates and dries.
+    const float bloodRough = mix(0.34, mix(0.028, 0.015, extraRefl), smoothstep(0.0, 1.0, wetRefl));
+    const vec3 V = normalize(cb.world.xyz - W);
+    const float NdotV = saturate(dot(Nblood, V));
+
+    // Wet GGX sun highlight on liquid pools & meniscus rims (sharp mirror glint when fresh, softens and fades as blood dries)
+    if ((cb.sheen.x > 1.0e-3 || wetRefl > 0.05) && cb.sunDir.w > 0.5 && cover > 1.0e-3 && wetness > 0.02) {
+        const vec3 L = normalize(cb.sunDir.xyz);
+        const float NdotL = saturate(dot(Nblood, L));
+        if (NdotL > 0.0 && NdotV > 1.0e-3) {
+            const vec3 Hv = normalize(L + V);
+            const float NdotH = saturate(dot(Nblood, Hv));
+            const float VdotH = saturate(dot(V, Hv));
+            const float rSpec = mix(0.38, mix(0.065, 0.04, extraRefl), wetness);
+            const float alpha = rSpec * rSpec;
+            const float a2 = alpha * alpha;
+            const float denom = NdotH * NdotH * (a2 - 1.0) + 1.0;
+            const float D = a2 / max(3.14159265 * denom * denom, 1.0e-5);
+            const float kG = (rSpec + 1.0) * (rSpec + 1.0) * 0.125;
+            const float G = (NdotV / (NdotV * (1.0 - kG) + kG)) * (NdotL / (NdotL * (1.0 - kG) + kG));
+            const float F0 = mix(0.025, 0.055, saturate(reflCtrl * 0.5));
+            const float F = F0 + (1.0 - F0) * pow(1.0 - VdotH, 5.0);
+            const float spec = min((D * G * F) / max(4.0 * NdotV * NdotL, 1.0e-4), 14.0) * NdotL;
+            const float sunSpecStr = max(cb.sheen.x, wetRefl * 0.55) * wetness;
+            newLin += max(cb.sunColor.rgb, vec3(0.0)) * (spec * sunShadow * cover * sunSpecStr);
+        }
+    }
+
+    // Wet view-angle Fresnel sheen (fades naturally as blood dries).
+    // SkySH fallback ONLY when Reflections effect is disabled (when Reflections is ON, real RT/SSR/Cube reflections do all the mirror work!).
+    if (cover > 1.0e-3 && wetness > 0.02) {
+        const float Fv = 0.02 + 0.98 * pow(1.0 - NdotV, 5.0);
+        const float wetPatch = mix(0.72, 1.0, smoothstep(0.30, 0.75, nPore.b));
+        if (cb.sheen.x > 1.0e-3) {
+            const vec3 E = min(sLin / max(groundAlb, vec3(0.04)), vec3(8.0));
+            newLin += E * (Fv * 0.08 * wetPatch * wetness * cover * cb.sheen.x);
+        }
+        if (!reflEffectOn && wetRefl > 0.02) {
+            const vec3 R = reflect(-V, Nblood);
+            vec3 skyRefl = vec3(0.0);
+            if (cb.world.w > 0.5) {
+                vec3 sh = cb.skySH[0].rgb
+                        + cb.skySH[1].rgb * R.y
+                        + cb.skySH[2].rgb * R.z
+                        + cb.skySH[3].rgb * R.x
+                        + cb.skySH[4].rgb * (R.x * R.y)
+                        + cb.skySH[5].rgb * (R.y * R.z)
+                        + cb.skySH[6].rgb * (3.0 * R.z * R.z - 1.0)
+                        + cb.skySH[7].rgb * (R.x * R.z)
+                        + cb.skySH[8].rgb * (R.x * R.x - R.y * R.y);
+                skyRefl = max(sh, cb.ambient.rgb) * smoothstep(-0.15, 0.35, R.z);
+            } else {
+                skyRefl = min(sLin / max(groundAlb, vec3(0.05)), vec3(6.0)) * 0.35 + cb.ambient.rgb;
+            }
+            const float Fsky = mix(0.04, 0.16, extraRefl) + (1.0 - mix(0.04, 0.16, extraRefl)) * pow(1.0 - NdotV, 4.0);
+            newLin += max(skyRefl, vec3(0.0)) * (Fsky * wetRefl * 0.75 * cover);
+        }
+    }
     const vec3 outScene = cb.gamma.z > 0.5 ? newLin : pow(max(newLin, vec3(0.0)), vec3(cb.gamma.y));
 
-    const vec2 e = hasN ? WSEncode(N) : m.ga;
-    const float outSpec = specular;
+    if (cb.texSize.w == 2) {	// DebugView 2: cover (black none, white solid) over the scene, for the owner's screenshots
+        imageStore(i_scene, px, vec4(mix(scene.rgb, vec3(cover), 0.85), scene.a));
+        return;
+    }
     imageStore(i_scene, px, vec4(outScene, scene.a));
     imageStore(i_albedo, px, vec4(a, albedo.a));
-    imageStore(i_material, px, vec4(model + outSpec + 0.49 * saturate(metal), e.x, saturate(rough), e.y));
-    if (pc.pad0 != 0u) {
-        const vec4 curP = imageLoad(i_payload, px);
-        if (HasMaterialPayload(curP)) {
-            float pm, pr, pao, pf0;
-            DecodeMaterialPayload(curP, pm, pr, pao, pf0);
-            const float wetF0 = mix(pf0, 0.025, saturate(max(filmMask, soakMask * 0.75)));
-            imageStore(i_payload, px, EncodeMaterialPayload(metal, rough, pao, wetF0));
+
+    // Write dedicated BloodFluid liquid code (model = 15 + spec 16 = 31.0, fractional = bloodRefl 0..1 * 0.49) into GBufferV2 (i_material).
+    // Reflections.glsl + ReflectionsComposite recognize model=15+spec as a real standing liquid surface (just like water puddles):
+    // full RT Reflections + SSR + Live Env Cube + SkyFallback, smooth liquid + meniscus normal in .ga, razor-sharp wet roughness in .b,
+    // protected from MirrorSmoothOnly chrome and SpecularOcclusion dimming, fading cleanly to matte as blood dries!
+    if (cover > 0.20 && wetRefl > 0.015) {
+        const float matBlend = smoothstep(0.20, 0.50, cover) * smoothstep(0.015, 0.15, wetRefl);
+        const vec3 Nmat = normalize(mix(normalize(N), Nblood, matBlend));
+        const vec2 encN = WSEncode(Nmat);
+        const float bloodReflEnc = saturate(wetness * reflCtrl * 0.5) * matBlend;
+        const float origRough = (m.b >= 0.0) ? saturate(m.b) : 0.85;
+        const float outRough = mix(origRough, bloodRough, matBlend);
+        imageStore(i_material, px, vec4(31.0 + bloodReflEnc * 0.49, encN.x, outRough, encN.y));
+        if (pc.pad0 != 0u) {
+            const vec4 curP = imageLoad(i_payload, px);
+            if (HasMaterialPayload(curP)) {
+                float pm, pr, pao, pf0;
+                DecodeMaterialPayload(curP, pm, pr, pao, pf0);
+                imageStore(i_payload, px, EncodeMaterialPayload(pm * (1.0 - matBlend), outRough, pao, mix(pf0, 0.025, matBlend)));
+            }
         }
+    } else if (cover > 0.5 && specular > 0.5) {
+        // Dried blood or Reflectivity == 0: matte coagulated stain
+        imageStore(i_material, px, vec4(m.r - 16.0, m.g, m.b, m.a));
     }
 }

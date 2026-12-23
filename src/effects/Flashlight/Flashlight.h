@@ -72,6 +72,8 @@ public:
 	NiSpotLight* SpotLight;
 	bool	spotLightActive;	// true while the cone is lit
 	double	aimingHoldUntil;	// real time the aiming latch holds until, see UpdateConstants
+	NiPoint3 vmLightPos = {};	// un-pulled weapon/muzzle world pos for 1st-person viewmodel pass (keeps rear of gun unlit)
+	bool	hasVmLightPos = false;
 
 	void	UpdateConstants();
 	void	UpdateSettings();

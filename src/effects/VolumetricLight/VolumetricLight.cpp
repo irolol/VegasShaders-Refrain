@@ -88,7 +88,8 @@ void VolumetricLightEffect::RegisterTextures() {
 	Constants.GridLayout = D3DXVECTOR4((float)gw, (float)gh, 1.0f / (gw * 8), 1.0f / (gh * 8));
 	// UNOFFICIAL 2026-11-07 (ptaaa-fog) the traced sun visibility per cell, the same layout (core/RtFogVisibility.h; 1.8 MB at 1440p). Made
 	// whatever the settings (the RT core copies into it only while it traces; TESR_VolumetricLightRt.x 0 = never read)
-	TheTextureManager->InitTexture("TESR_RtFogVisibility", &Textures.RtVisibilityTexture, &Textures.RtVisibilitySurface, gw * 8, gh * 8, D3DFMT_R16F);
+	// Experimental fork: G16R16F (.r = visibility [0,1], .g = 1 traced / 0 occluded-skipped)
+	TheTextureManager->InitTexture("TESR_RtFogVisibility", &Textures.RtVisibilityTexture, &Textures.RtVisibilitySurface, gw * 8, gh * 8, D3DFMT_G16R16F);
 }
 
 // UNOFFICIAL 2026-10-18: one line on what the march's history did since the last report (only when it drew; the froxel grid has none).

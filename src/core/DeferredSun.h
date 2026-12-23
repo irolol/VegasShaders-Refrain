@@ -537,6 +537,7 @@ namespace DeferredSun {
 			UINT pointSampler;
 			UINT flags;
 			UINT mipSampler;
+			UINT flags2;	// bit 0 = kFlag2RtSunAge2 (TESR_RtSunForward is 2 frames old)
 		};
 		struct ComputeConstants {
 			int   viewport[4];               // 0
@@ -641,6 +642,7 @@ namespace DeferredSun {
 				{ 1, 18, NVR_EXT_BIND_SAMPLED_IMAGE,  18, NVR_EXT_VIEW_2D,   FALSE, 0 }, // t_vmCoat
 				{ 1, 19, NVR_EXT_BIND_SAMPLED_IMAGE,  19, NVR_EXT_VIEW_2D,   FALSE, 0 }, // t_vmFlake
 				{ 1, 20, NVR_EXT_BIND_SAMPLED_IMAGE,  20, NVR_EXT_VIEW_2D,   FALSE, 0 }, // t_matPayload
+				{ 1, 21, NVR_EXT_BIND_SAMPLED_IMAGE,  21, NVR_EXT_VIEW_2D,   FALSE, 0 }, // t_objectMotion (UNOFFICIAL 2026-12-18)
 				{ 2, 0,  NVR_EXT_BIND_UNIFORM_BUFFER, 0,  NVR_EXT_VIEW_2D,   FALSE, 0 }, // Constants
 				{ 0, 0,  NVR_EXT_BIND_SAMPLER,        0,  NVR_EXT_VIEW_2D,   FALSE, 0 }, // linearSampler
 				{ 0, 0,  NVR_EXT_BIND_SAMPLER,        1,  NVR_EXT_VIEW_2D,   FALSE, 4 }, // pointSampler
@@ -866,6 +868,19 @@ namespace DeferredSun {
 		if (vmCoatLive) flags |= 1u << 29u;	// kFlagVmCoat
 		const bool matPayloadLive = CapturedNormals::PayloadDrawn && CapturedNormals::MaterialPayloadTexture != nullptr;
 		if (matPayloadLive) flags |= 1u << 30u;	// kFlagMatPayload
+		// UNOFFICIAL 2026-12-18: ObjectMotion reprojection for RtSunForwardLookup so moving/turning 3rd-person actors
+		// (Power Armor, NPCs) sample their own previous-frame RT shadow texels instead of lagging or smearing.
+		UINT flags2 = 0u;
+		IDirect3DBaseTexture9* objMotionTex = (!Vm.on && RtSunCompiled && rtSunTex) ? namedTex("TESR_ObjectMotionBuffer") : nullptr;
+		if (objMotionTex) {
+			auto md = TheShaderManager->FindConstant("TESR_ObjectMotionData");
+			if (md != TheShaderManager->ConstantsTable.end() && md->second && md->second->x > 0.0f) {
+				flags |= 1u << 31u;	// kFlagObjectMotion
+				if (RtSunShadows::ForwardAge() >= 2u) flags2 |= 1u;	// kFlag2RtSunAge2
+			} else {
+				objMotionTex = nullptr;
+			}
+		}
 		// UNOFFICIAL 2026-11-28 mountain shadows on the sunlight (core/TerrainShadowBridge.h): outdoors, the map live and published this frame,
 		// and SunFar's Vulkan pass running (only it can leave the land's part out on the pixels lit here). The first person too: its
 		// position is near the camera, and SunFar leaves out the pixels the world's G-buffer marks deferred under it.
@@ -957,12 +972,13 @@ namespace DeferredSun {
 			{ 18, NVR_EXT_BIND_SAMPLED_IMAGE, vmCoatLive ? static_cast<IDirect3DBaseTexture9*>(VmCoat::CoatTex) : depthTex,  0, 0, 0, FALSE },
 			{ 19, NVR_EXT_BIND_SAMPLED_IMAGE, vmCoatLive ? static_cast<IDirect3DBaseTexture9*>(VmCoat::FlakeTex) : depthTex, 0, 0, 0, FALSE },
 			{ 20, NVR_EXT_BIND_SAMPLED_IMAGE, matPayloadLive ? static_cast<IDirect3DBaseTexture9*>(CapturedNormals::MaterialPayloadTexture) : depthTex, 0, 0, 0, FALSE },
+			{ 21, NVR_EXT_BIND_SAMPLED_IMAGE, objMotionTex ? objMotionTex : depthTex, 0, 0, 0, FALSE },
 			{ 0, NVR_EXT_BIND_UNIFORM_BUFFER, ComputeUbo,                       0, 0, sizeof(cb), FALSE },
 			{ 0, NVR_EXT_BIND_SAMPLER,        DxvkCompute::LinearClamp(),       0, 0, 0, FALSE },
 			{ 1, NVR_EXT_BIND_SAMPLER,        DxvkCompute::PointClamp(),        0, 0, 0, FALSE },
 			{ 2, NVR_EXT_BIND_SAMPLER,        mipSampler ? mipSampler : DxvkCompute::LinearClamp(), 0, 0, 0, FALSE },
 		};
-		ComputePush push = { 0, 0, flags, 0 };
+		ComputePush push = { 0, 0, flags, 0, flags2 };
 		constexpr UINT kFastMustOn =
 			(1u << 0u) |  // kFlagGBufferV2
 			(1u << 1u) |  // kFlagLinearLighting

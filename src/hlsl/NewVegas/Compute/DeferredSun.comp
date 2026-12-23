@@ -35,12 +35,14 @@ layout(set = 1, binding = 17) uniform texture2D t_wetFilm;        // DeferredWet
 layout(set = 1, binding = 18) uniform texture2D t_vmCoat;         // VmCoat::CoatTex (R=clearcoat, G=flakeCov, B=pearl, A=sharpness)
 layout(set = 1, binding = 19) uniform texture2D t_vmFlake;        // VmCoat::FlakeTex (RG=Jacobian dir, B=tiltMag, A=seed)
 layout(set = 1, binding = 20) uniform texture2D t_matPayload;     // CapturedNormals::MaterialPayloadTexture (RGBA8: metal, rough, rmaosAO, F0)
+layout(set = 1, binding = 21) uniform texture2D t_objectMotion;   // UNOFFICIAL 2026-12-18: TESR_ObjectMotionBuffer (world-space move since last frame)
 
 layout(push_constant) uniform Push {
     uint linearSampler;   // 0: LINEAR, CLAMP (cloud shadow)
     uint pointSampler;    // 4: POINT, CLAMP (shadow atlas, char shadow, rt sun)
     uint flags;           // 8: feature flags bitmask
     uint mipSampler;      // 12: LINEAR, CLAMP, MIPFILTER LINEAR (t_envCube)
+    uint flags2;          // 16: bit 0 = kFlag2RtSunAge2 (TESR_RtSunForward is 2 frames old)
 } pc;
 
 layout(set = 2, binding = 0, std140) uniform Constants {
@@ -144,12 +146,15 @@ const uint kFlagWetFilm          = 1u << 27u;   // DeferredWetness's film target
 const uint kFlagSheenPuddleGate  = 1u << 28u;   // SunSheen: drop it on the land's smooth pixels without film
 const uint kFlagVmCoat           = 1u << 29u;   // VmCoat: per-pixel viewmodel clearcoat + micro-flake layer (t_vmCoat / t_vmFlake)
 const uint kFlagMatPayload       = 1u << 30u;   // Compact RGBA8 material payload (t_matPayload)
+const uint kFlagObjectMotion     = 1u << 31u;   // UNOFFICIAL 2026-12-18: TESR_ObjectMotionBuffer active for RtSunForwardLookup
+const uint kFlag2RtSunAge2       = 1u << 0u;    // UNOFFICIAL 2026-12-18: TESR_RtSunForward is 2 frames old (OverlapExchange=3)
 
 #ifdef DS_FAST_PATH
 const uint kDsFastAlwaysOn = kFlagGBufferV2 | kFlagLinearLighting | kFlagDepthIsLinear |
     kFlagForwardShadows | kFlagIsExterior | kFlagPbrV2;
 const uint kDsFastAlwaysOff = kFlagRtSunLookup |
     kFlagRtSunFirst | kFlagViewModel | kFlagWetFilm | kFlagVmCoat |
+    kFlagObjectMotion |
     kFlagSmithCorrelated | kFlagSmithCorrTest | kFlagDiffuseKeep;
 bool HasFlag(uint bit) {
     if ((bit & kDsFastAlwaysOn) != 0u) return true;
@@ -165,6 +170,7 @@ bool IsDebugView() { return cb.dsCtrl.x > 0.5; }
 #define DEFERRED_HAS_SUN_AND_FOLIAGE
 #include "DeferredCommon.glsl"
 #include "MaterialPayload.glsl"
+#include "SplitSumGGX.glsl"
 
 const float kSkinF0 = 0.028;
 const float kSkinLobe0 = 0.72;
@@ -437,7 +443,7 @@ vec3 SkinSheen(vec3 N, vec3 V, vec3 L, vec3 light) {
     const float fresnel = Fresnel(vec3(kSkinSheenF0), vec3(1.0), VdotH).x;
     return (dPi * visibility * fresnel * NdotL) * light;
 }
-vec3 SkinSunLight(vec3 albedo, vec3 N, vec3 Ngeo, vec3 Nsoft, vec3 V, vec3 L, vec3 light, float shadow,
+vec3 SkinSunLight(vec3 albedo, vec3 N, vec3 Ngeo, vec3 Nsoft, vec3 V, vec3 L, vec3 light, float shadow, float macroShadow,
                   float skinRough, float skinSpecScale, float skinThinness, float skinCurvature, out vec3 specular) {
     L = normalize(L);
     const float geometricNdotL = dot(Ngeo, L);
@@ -445,7 +451,7 @@ vec3 SkinSunLight(vec3 albedo, vec3 N, vec3 Ngeo, vec3 Nsoft, vec3 V, vec3 L, ve
     const vec3 direct = min(scattered, vec3(clamp(dot(N, L), 0.0, 1.0)));
     const vec3 wrapped = (scattered - direct) * vec3(1.12, 0.72, 0.62);
     float selfShadowed = clamp((0.05 - geometricNdotL) / 0.15, 0.0, 1.0);
-    selfShadowed = selfShadowed * selfShadowed * (3.0 - 2.0 * selfShadowed) * clamp(cb.skinLook.z, 0.0, 1.0);
+    selfShadowed = selfShadowed * selfShadowed * (3.0 - 2.0 * selfShadowed) * clamp(cb.skinLook.z, 0.0, 1.0) * macroShadow;
     const vec3 shadowColor = SkinShadow(shadow);
     const vec3 diffuse = albedo * (direct * shadowColor + wrapped * mix(shadowColor, vec3(1.0), selfShadowed));
     const float thin = smoothstep(0.3, 0.9, skinThinness);
@@ -453,7 +459,7 @@ vec3 SkinSunLight(vec3 albedo, vec3 N, vec3 Ngeo, vec3 Nsoft, vec3 V, vec3 L, ve
     const vec3 transmitDir = normalize(L + Nsoft * kSkinTransmitDistortion);
     const float back = pow(clamp(dot(V, -transmitDir), 0.0, 1.0), kSkinTransmitPower);
     const vec3 specTint = SkinLinearColor(SkinTransmittance(0.28 / max(skinThinness, 0.25)) * vec3(1.15, 0.65, 0.60));
-    const vec3 transmitted = albedo * specTint * (back * thin * farSide * cb.skinMaterial.w * mix(0.35, 1.0, shadow));
+    const vec3 transmitted = albedo * specTint * (back * thin * farSide * cb.skinMaterial.w * mix(0.35 * macroShadow, 1.0, shadow));
     specular = SkinSpecularSun(N, V, L, light, skinRough, skinSpecScale) * shadow + SkinSheen(N, V, L, light) * (0.11 * min(skinSpecScale, 1.5) * shadow);
     return (diffuse + transmitted) * light;
 }
@@ -585,47 +591,56 @@ float SampleCavityRing(ivec2 px, int rad, vec3 P0, vec3 Nw, float camDist, float
     vec3 dNdx = vec3(0.0), dNdy = vec3(0.0);
     float wx = 0.0, wy = 0.0;
 
+    // Wave 3: test depth + smooth normal before fetching t_material (skips wasted RGBA16F fetches across edges).
     const ivec2 pR = clamp(px + ivec2(rad, 0), vpMin, vpMax);
-    const vec4 mR = texelFetch(t_material, pR, 0);
     const vec4 nR = texelFetch(t_normals, pR, 0);
-    if (abs(nR.b - camDist) <= tol && mR.r > 0.5 && abs(mR.g) <= 1.001) {
+    if (abs(nR.b - camDist) <= tol) {
         const vec3 Nwn = ShadowDecodeNormal(nR.rg);
         if (dot(Nwn, Nw) > 0.72) {
-            dNdx += (ShadowDecodeNormal(mR.ga) - Nwn) - P0;
-            wx += 1.0;
+            const vec4 mR = texelFetch(t_material, pR, 0);
+            if (mR.r > 0.5 && abs(mR.g) <= 1.001) {
+                dNdx += (ShadowDecodeNormal(mR.ga) - Nwn) - P0;
+                wx += 1.0;
+            }
         }
     }
 
     const ivec2 pL = clamp(px - ivec2(rad, 0), vpMin, vpMax);
-    const vec4 mL = texelFetch(t_material, pL, 0);
     const vec4 nL = texelFetch(t_normals, pL, 0);
-    if (abs(nL.b - camDist) <= tol && mL.r > 0.5 && abs(mL.g) <= 1.001) {
+    if (abs(nL.b - camDist) <= tol) {
         const vec3 Nwn = ShadowDecodeNormal(nL.rg);
         if (dot(Nwn, Nw) > 0.72) {
-            dNdx -= (ShadowDecodeNormal(mL.ga) - Nwn) - P0;
-            wx += 1.0;
+            const vec4 mL = texelFetch(t_material, pL, 0);
+            if (mL.r > 0.5 && abs(mL.g) <= 1.001) {
+                dNdx -= (ShadowDecodeNormal(mL.ga) - Nwn) - P0;
+                wx += 1.0;
+            }
         }
     }
 
     const ivec2 pU = clamp(px - ivec2(0, rad), vpMin, vpMax);
-    const vec4 mU = texelFetch(t_material, pU, 0);
     const vec4 nU = texelFetch(t_normals, pU, 0);
-    if (abs(nU.b - camDist) <= tol && mU.r > 0.5 && abs(mU.g) <= 1.001) {
+    if (abs(nU.b - camDist) <= tol) {
         const vec3 Nwn = ShadowDecodeNormal(nU.rg);
         if (dot(Nwn, Nw) > 0.72) {
-            dNdy += (ShadowDecodeNormal(mU.ga) - Nwn) - P0;
-            wy += 1.0;
+            const vec4 mU = texelFetch(t_material, pU, 0);
+            if (mU.r > 0.5 && abs(mU.g) <= 1.001) {
+                dNdy += (ShadowDecodeNormal(mU.ga) - Nwn) - P0;
+                wy += 1.0;
+            }
         }
     }
 
     const ivec2 pD = clamp(px + ivec2(0, rad), vpMin, vpMax);
-    const vec4 mD = texelFetch(t_material, pD, 0);
     const vec4 nD = texelFetch(t_normals, pD, 0);
-    if (abs(nD.b - camDist) <= tol && mD.r > 0.5 && abs(mD.g) <= 1.001) {
+    if (abs(nD.b - camDist) <= tol) {
         const vec3 Nwn = ShadowDecodeNormal(nD.rg);
         if (dot(Nwn, Nw) > 0.72) {
-            dNdy -= (ShadowDecodeNormal(mD.ga) - Nwn) - P0;
-            wy += 1.0;
+            const vec4 mD = texelFetch(t_material, pD, 0);
+            if (mD.r > 0.5 && abs(mD.g) <= 1.001) {
+                dNdy -= (ShadowDecodeNormal(mD.ga) - Nwn) - P0;
+                wy += 1.0;
+            }
         }
     }
 
@@ -658,12 +673,8 @@ float EvalMicroCavity(ivec2 px, vec3 N, vec3 Nw, float camDist, float strength, 
     return cav;
 }
 vec3 EnvBRDFApprox(vec3 f0, float roughness, float NdotV) {
-    const vec4 k0 = vec4(-1.0, -0.0275, -0.572, 0.022);
-    const vec4 k1 = vec4( 1.0,  0.0425,  1.040, -0.040);
-    vec4 mixed = roughness * k0 + k1;
-    float bias0 = min(mixed.x * mixed.x, exp2(-9.28 * NdotV)) * mixed.x + mixed.y;
-    vec2 scaleBias = vec2(-1.04, 1.04) * bias0 + mixed.zw;
-    return f0 * scaleBias.x + scaleBias.y;
+    const vec2 ab = SplitSumGGX(NdotV, roughness);
+    return f0 * ab.x + ab.y;
 }
 vec3 SkinSkyReflection(vec3 V, vec3 geometricNormal, vec3 N, float skinRough, float skinSpecScale) {
     const vec3 r = reflect(-V, N);
@@ -1078,11 +1089,17 @@ float GetSunShadowMaps(vec3 P, vec3 Nw, bool skinPx) {
     sh = mix(sh, 1.0, max(saturate(cb.shadowFade.x), horizonFade));
     return sh;
 }
-void RtSunForwardLookup(vec3 P, out float tracedVis, out float weight, out bool rawSeen) {
+void RtSunForwardLookup(vec3 P, ivec2 px, out float tracedVis, out float weight, out bool rawSeen) {
     tracedVis = 1.0;
     weight = 0.0;
     rawSeen = false;
-    vec4 Q = vec4(P, 1.0);
+    vec3 Pprev = P;
+    if (HasFlag(kFlagObjectMotion)) {
+        vec3 objMove = texelFetch(t_objectMotion, px, 0).xyz;
+        float moveAge = (pc.flags2 & kFlag2RtSunAge2) != 0u ? 2.0 : 1.0;
+        Pprev = P - objMove * moveAge;
+    }
+    vec4 Q = vec4(Pprev, 1.0);
     float w = dot(Q, cb.rtSunRowW);
     if (w <= 1.0) return;
     vec2 uv = vec2(dot(Q, cb.rtSunRowX), dot(Q, cb.rtSunRowY)) / w;
@@ -1119,6 +1136,23 @@ void RtSunForwardLookup(vec3 P, out float tracedVis, out float weight, out bool 
             tracedVis = visSum / visCount;
             weight = rangeFade;
         }
+    } else if (inBounds && texel.g > w + tol) {
+        // UNOFFICIAL 2026-12-18: Moving foreground (e.g. 3rd-person character / arm stepping onto last frame's background):
+        // recover from nearest matching-depth foreground neighbor inside t_rtSunForward instead of falling back to coarse cascade blocks.
+        const vec2 kFgProbe[12] = vec2[12](
+            vec2( 0.004, 0.0), vec2(-0.004, 0.0), vec2(0.0,  0.004), vec2(0.0, -0.004),
+            vec2( 0.010, 0.0), vec2(-0.010, 0.0), vec2(0.0,  0.010), vec2(0.0, -0.010),
+            vec2( 0.018, 0.0), vec2(-0.018, 0.0), vec2(0.0,  0.018), vec2(0.0, -0.018)
+        );
+        float visSum = 0.0, visCount = 0.0;
+        for (int i = 0; i < 12; i++) {
+            vec2 n = textureLod(sampler2D(t_rtSunForward, NVR_SAMPLER(pc.pointSampler)), clamp(uv + kFgProbe[i], uvLo, uvHi), 0.0).rg;
+            if (n.g > 1.0 && abs(n.g - w) <= tol) { visSum += saturate(n.r); visCount += 1.0; }
+        }
+        if (visCount > 0.5) {
+            tracedVis = visSum / visCount;
+            weight = rangeFade;
+        }
     } else if (!inBounds) {
         // Leading screen-edge fast-pan feather: extend border visibility up to 8% UV if depth matches
         vec2 uvC = clamp(uv, uvLo, uvHi);
@@ -1133,18 +1167,18 @@ void RtSunForwardLookup(vec3 P, out float tracedVis, out float weight, out bool 
     }
 }
 
-float GetSunShadow(vec3 P, vec3 Nw, bool skinPx) {
+float GetSunShadow(vec3 P, vec3 Nw, bool skinPx, ivec2 px) {
     if (HasFlag(kFlagRtSunLookup) && HasFlag(kFlagRtSunFirst)) {
         if (cb.rtSunData.x > 0.0 && cb.shadowForwardData.x == 0.0 && cb.rtSunData.y >= 0.0) {
             float tracedVis, weight; bool rawSeen;
-            RtSunForwardLookup(P, tracedVis, weight, rawSeen);
+            RtSunForwardLookup(P, px, tracedVis, weight, rawSeen);
             if (weight >= 1.0) return mix(tracedVis, 1.0, saturate(cb.shadowFade.x));
         }
     }
     float sh = GetSunShadowMaps(P, Nw, skinPx);
     if (HasFlag(kFlagRtSunLookup) && cb.rtSunData.x > 0.0 && cb.shadowForwardData.x == 0.0) {
         float tracedVis, weight; bool rawSeen;
-        RtSunForwardLookup(P, tracedVis, weight, rawSeen);
+        RtSunForwardLookup(P, px, tracedVis, weight, rawSeen);
         float traced = mix(tracedVis, 1.0, saturate(cb.shadowFade.x));
         sh = mix(sh, traced, weight);
         if (cb.rtSunData.y < 0.0) sh = rawSeen ? saturate((cb.rtSunData.x - dot(vec4(P, 1.0), cb.rtSunRowW)) / (0.15 * cb.rtSunData.x)) : 0.0;
@@ -1354,7 +1388,7 @@ void main() {
     float shadow = 1.0;
     if (wantsSun) {
         if (cb.dsCtrl.z > 0.5) {
-            shadow = GetSunShadow(P, foliage ? Nw : ShadowFacingNormal(Nw, P), skinPx);
+            shadow = GetSunShadow(P, foliage ? Nw : ShadowFacingNormal(Nw, P), skinPx, px);
             if (HasFlag(kFlagCloudSample)) {
                 const float cloudPlant = (abs(model - 5.0) < 0.5 && cb.dsSunColor.w < 0.0) ? 0.0 : cb.cloudSun.w;
                 const float cloudStrength = foliage ? max(cb.dsSunColor.w, 0.0) : cloudPlant;
@@ -1461,20 +1495,53 @@ void main() {
         if (cb.skinSSS.w > 0.5) skinThin = 0.0;
         const vec3 skinNsoft = normalize(mix(Nw, N, skinSoft));
         const vec3 skinSun = sunLin * LinScale(cb.pbrData.z);
+        // UNOFFICIAL 2026-12-15: Distinguish local self-shadowing on sunlit skin (terminators / backlit fingers)
+        // from macro world occlusion (cliff overhangs, roofs, buildings, terrain/cloud shadows) by probing
+        // 12 game units (~17 cm) toward the sun.
+        float skinMacroShadow = shadow;
+        if (shadow < 0.99 && cb.dsCtrl.z > 0.5) {
+            const vec3 probeP = P + L * 12.0;
+            // UNOFFICIAL 2026-12-18: probe RT sun forward visibility first when active so coarse cascade shadow-map blocks
+            // do not project red SSS stipple onto sunlit 3rd-person arms/forearms.
+            float mSh = 1.0;
+            bool mGotRt = false;
+            if (HasFlag(kFlagRtSunLookup) && cb.rtSunData.x > 0.0 && cb.shadowForwardData.x == 0.0 && cb.rtSunData.y >= 0.0) {
+                float mTracedVis, mWeight; bool mRawSeen;
+                RtSunForwardLookup(probeP, px, mTracedVis, mWeight, mRawSeen);
+                if (HasFlag(kFlagRtSunFirst) && mWeight >= 1.0) {
+                    mSh = mix(mTracedVis, 1.0, saturate(cb.shadowFade.x));
+                    mGotRt = true;
+                } else {
+                    mSh = GetSunShadowMaps(probeP, L, false);
+                    mSh = mix(mSh, mix(mTracedVis, 1.0, saturate(cb.shadowFade.x)), mWeight);
+                    mGotRt = true;
+                }
+            }
+            if (!mGotRt) {
+                mSh = GetSunShadowMaps(probeP, L, false);
+            }
+            if (HasFlag(kFlagCloudSample) && cb.cloudSun.w > 0.0) {
+                mSh *= DSCloudSunAt(probeP, cb.cloudSun.w);
+            }
+            if (HasFlag(kFlagTerrainShadow)) {
+                mSh *= DSTerrainShadow(probeP);
+            }
+            skinMacroShadow = max(mSh, shadow);
+        }
         vec3 skinSpecular;
-        light = SkinSunLight(albedo.rgb, N, Nw, skinNsoft, V, L, skinSun, shadow, r, skinSpecScale, skinThin, skinCurvature, skinSpecular);
+        light = SkinSunLight(albedo.rgb, N, Nw, skinNsoft, V, L, skinSun, shadow, skinMacroShadow, r, skinSpecScale, skinThin, skinCurvature, skinSpecular);
         light += skinSpecular;
         light += FDSkinSunTransmission(P, Nw, V, L, albedo.rgb, skinSun);
-        if (HasFlag(kFlagIsExterior) && L.z > 0.02) {
+        if (HasFlag(kFlagIsExterior) && L.z > 0.02 && cb.dsShadowDetail.y > 0.001) {
             const float sunElev = smoothstep(0.02, 0.25, L.z);
             const float litFace = shadow * clamp(dot(Nw, L), 0.0, 1.0);
             const float shadowGate = mix(1.0, 0.25, litFace);
             const vec3 bounceDir = normalize(vec3(-L.x, -L.y, -0.35));
             const float oppLobe = clamp(dot(skinNsoft, bounceDir), 0.0, 1.0);
             const float groundLobe = clamp(0.55 - 0.55 * skinNsoft.z, 0.0, 1.0);
-            const float wbStr = max(cb.dsShadowDetail.y, 0.65);
+            const float wbStr = cb.dsShadowDetail.y * mix(0.15, 1.0, skinMacroShadow);
             light += albedo.rgb * skinSun * vec3(1.0, 0.76, 0.56) * ((0.60 * oppLobe + 0.40 * groundLobe) * sunElev * shadowGate * 0.16 * wbStr);
-            light += albedo.rgb * vec3(0.20, 0.11, 0.08) * (luma(skinSun) * sunElev * (1.0 - litFace) * 0.16);
+            light += albedo.rgb * vec3(0.20, 0.11, 0.08) * (luma(skinSun) * sunElev * (1.0 - litFace) * 0.16 * wbStr);
         }
         if (HasFlag(kFlagSkinSpecActive)) {
             const vec3 specTotal = skinSpecular + SkinSkyReflection(V, Nw, N, r, skinSpecScale);

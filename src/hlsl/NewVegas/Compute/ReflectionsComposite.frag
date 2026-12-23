@@ -5,6 +5,7 @@
 #include "Reflections.glsl"
 #include "ReflLampHighlight.glsl"   // (2026-11-08 perf-reflfix3) MirrorLampHighlight
 #include "ReflMetalF0.glsl"         // (2026-11-08 perf-reflfix4) fallback metal F0 when AlbedoBuffer is unavailable
+#include "SplitSumGGX.glsl"
 
 // (2026-11-22 upstream 1.1.3 merge) upstream's t_albedo (binding 28) and t_capNormals (29) are the textures Reflections.glsl declares as
 // t_gbAlbedo (30) and t_gbNormals (31), whose bindings 28 / 29 here hold this fork's film and smooth normals: read through those
@@ -12,16 +13,13 @@
 #define t_capNormals t_gbNormals     // CapturedNormals::Texture (COLOR3, GBufferV2 FDSunVisDecode; cb.wetFx2.w > 0.5)
 layout(set = 1, binding = 33) uniform texture2D t_vmCoat;      // VmCoat::CoatTex (R=clearcoat, G=flakeCov, B=pearl, A=sharpness; pc.pass & 4u)
 layout(set = 1, binding = 34) uniform texture2D t_vmFlake;     // VmCoat::FlakeTex (RG=Jacobian dir, B=tiltMag, A=seed; pc.pass & 4u)
+layout(set = 1, binding = 35) uniform texture2D t_puddleBounce;// UNOFFICIAL 2026-12-19 Puddles Traced Wet Bounce Light (half-res blurred; pc.pass & 32u)
 
 float pow5(float x) { float x2 = x * x; return x2 * x2 * x; }
 
 vec3 MultiScatterMetalBoost(vec3 f0, float r, float NdotV, float metal) {
     if (metal <= 0.001) return vec3(1.0);
-    const vec4 c0 = vec4(-1.0, -0.0275, -0.572, 0.022);
-    const vec4 c1 = vec4(1.0, 0.0425, 1.04, -0.04);
-    vec4 mixed = r * c0 + c1;
-    float a004 = min(mixed.x * mixed.x, exp2(-9.28 * NdotV)) * mixed.x + mixed.y;
-    vec2 ab = vec2(-1.04, 1.04) * a004 + mixed.zw;
+    vec2 ab = SplitSumGGX(r, NdotV);
     float ess = clamp(ab.x + ab.y, 0.12, 1.0);
     vec3 comp = 1.0 + f0 * (1.0 / ess - 1.0);
     return mix(vec3(1.0), min(comp, vec3(2.2)), metal);
@@ -100,11 +98,7 @@ vec3 CandyCoatAbsorption(vec3 metalCol, float NdotV, float coatAmt, float metal)
 }
 
 vec3 EnvironmentFresnelF0Tinted(float roughness, float NdotV, vec3 F0, vec3 f90Scale) {
-    const vec4 c0 = vec4(-1.0, -0.0275, -0.572, 0.022);
-    const vec4 c1 = vec4(1.0, 0.0425, 1.04, -0.04);
-    vec4 r = roughness * c0 + c1;
-    float a004 = min(r.x * r.x, exp2(-9.28 * NdotV)) * r.x + r.y;
-    vec2 ab = vec2(-1.04, 1.04) * a004 + r.zw;
+    vec2 ab = SplitSumGGX(roughness, NdotV);
     float f90 = clamp(50.0 * dot(F0, vec3(0.3333)), 0.0, 1.0) * clamp(1.0 - roughness, 0.0, 1.0);
     vec3 F90 = max(vec3(f90) * f90Scale, F0);
     return F0 * ab.x + F90 * ab.y;
@@ -124,6 +118,88 @@ float DecodeGBufferF0(vec2 ruv) {
         if (b < -1.99 && b > -3.01) f0 = 0.02;   // CapturedNoHighlight matte draw
     }
     return f0;
+}
+
+// Experimental fork (RayEngine Glitter.h — Cox & Munk 1954 + Deliot & Belcour 2023):
+// Aliasing-free microfacet sun glints on sunlit standing puddles: world-locked capillary cells with
+// soft round sparks up close that converge analytically to the Cox-Munk glitter path at distance.
+float PuddleGlintHash(uvec3 k) {
+    uint v = k.x * 747796405u + 2891336453u;
+    v ^= k.y * 2654435769u;
+    v = v * 747796405u + 2891336453u;
+    v ^= k.z * 3266489917u;
+    v = ((v >> ((v >> 28u) + 4u)) ^ v) * 277803737u;
+    v = (v >> 22u) ^ v;
+    return float(v >> 8u) * (1.0 / 16777216.0);
+}
+
+float PuddleGlintDot(vec2 inCell, uint ix, uint iy, uint seed) {
+    float radius = 0.34 + 0.14 * PuddleGlintHash(uvec3(ix, iy, seed + 2u));
+    float room = 1.0 - 2.0 * radius;
+    vec2 d = inCell - vec2(radius + room * PuddleGlintHash(uvec3(ix, iy, seed + 3u)),
+                           radius + room * PuddleGlintHash(uvec3(iy, ix, seed + 4u)));
+    float edge = clamp((length(d) / radius - 0.65) * (1.0 / 0.35), 0.0, 1.0);
+    return (1.0 - edge * edge * (3.0 - 2.0 * edge)) / (0.727 * 3.14159265 * radius * radius);
+}
+
+float PuddleGlintLevel(vec2 posM, float cell, int level, float perArea, float tSec, float roundAmt) {
+    vec2 cid = floor(posM / cell);
+    uint ix = uint(int(cid.x)), iy = uint(int(cid.y)), il = uint(level + 64);
+    float mean = perArea * cell * cell;
+    if (!(mean > 1e-5)) return 0.0;
+    float turns = tSec * 3.5 + PuddleGlintHash(uvec3(ix, iy, il ^ 0x9e3779b9u));
+    float whole = floor(turns);
+    float fade = turns - whole;
+    fade = fade * fade * (3.0 - 2.0 * fade);
+    uint t0 = uint(int(whole)), t1 = t0 + 1u;
+    float u0 = PuddleGlintHash(uvec3(ix, iy, il * 131u + t0 * 7919u));
+    float u1 = PuddleGlintHash(uvec3(ix, iy, il * 131u + t1 * 7919u));
+    // Low-mean Bernoulli/Poisson spark approximation (fast, branch-light, converges smoothly to 1.0 at high mean)
+    float a = mean > 4.0 ? clamp(1.0 + (u0 - 0.5) * 2.0 * inversesqrt(mean), 0.0, 3.0)
+                         : ((u0 < 1.0 - exp(-mean)) ? min(1.0 / max(mean, 0.04), 8.0) : 0.0);
+    float b = mean > 4.0 ? clamp(1.0 + (u1 - 0.5) * 2.0 * inversesqrt(mean), 0.0, 3.0)
+                         : ((u1 < 1.0 - exp(-mean)) ? min(1.0 / max(mean, 0.04), 8.0) : 0.0);
+    if (roundAmt > 0.0) {
+        vec2 inCell = posM / cell - cid;
+        if (a > 0.0) a *= 1.0 + roundAmt * (PuddleGlintDot(inCell, ix, iy, il * 139u + t0 * 7919u) - 1.0);
+        if (b > 0.0) b *= 1.0 + roundAmt * (PuddleGlintDot(inCell, ix, iy, il * 139u + t1 * 7919u) - 1.0);
+    }
+    return mix(a, b, fade);
+}
+
+vec3 PuddleSunGlints(vec3 worldPos, vec3 worldN, vec3 toEyeW, vec3 toSunW, float distUnits, float sunAmt, vec3 sunDiskCol, float tSec) {
+    if (sunAmt <= 0.05 || toSunW.z <= 0.03 || worldN.z < 0.55) return vec3(0.0);
+    vec3 h = toEyeW + toSunW;
+    float hLen = length(h);
+    if (hLen < 1e-5) return vec3(0.0);
+    h /= hLen;
+    float cosV = dot(toEyeW, worldN);
+    float cosH = dot(h, worldN);
+    if (h.z < 0.04 || cosV <= 0.02 || cosH <= 0.02) return vec3(0.0);
+    // Isotropic capillary ripple slope variance (sigma_s^2 = 0.0065)
+    const float varS = 0.0065;
+    vec2 slope = -h.xy / h.z + worldN.xy / worldN.z;
+    float reach = dot(slope, slope) / varS;
+    if (reach > 11.0) return vec3(0.0);   // early-out for ~98% of pixels
+    float share = exp(-0.5 * reach) / (6.28318531 * varS * 4.0 * max(cosV, 0.05) * pow(cosH, 4.0));
+    // Share of facets catching the sun disc (angular radius ~0.008 rad softened for puddle ripples)
+    float catching = min(share * max(cosV, 0.05) * cosH * 3.14159265 * 0.008 * 0.008, 1.0);
+    float perArea = 6500.0 * catching;
+    // Pixel footprint in metres (FNV: ~70 units/m)
+    float distM = max(distUnits * (1.0 / 70.0), 0.15);
+    float footprint = max(distM * 0.0014, 0.012);
+    float sz = log2(footprint);
+    float lo = floor(sz);
+    float blend = sz - lo;
+    float cellA = exp2(lo), cellB = exp2(lo + 1.0);
+    vec2 posM = worldPos.xy * (1.0 / 70.0);
+    float ra = clamp(cellA / footprint - 1.5, 0.0, 1.0);
+    float rb = clamp(cellB / footprint - 1.5, 0.0, 1.0);
+    float ratio = mix(PuddleGlintLevel(posM, cellA, int(lo), perArea, tSec, ra),
+                      PuddleGlintLevel(posM, cellB, int(lo) + 1, perArea, tSec, rb), blend);
+    float fresnel = 0.02 + 0.98 * pow(1.0 - clamp(dot(toEyeW, h), 0.0, 1.0), 5.0);
+    float intensity = min(share * min(ratio, 6.0) * fresnel * 0.085, 2.2) * sunAmt;
+    return sunDiskCol * intensity;
 }
 
 // Forward shaders' WetSkyReflection (Includes/Wetness.hlsl + SkyAmbient.hlsl) in the composite's linear space, for both SkylightingMode 0 and 1.
@@ -160,11 +236,7 @@ vec3 WetSkyReflectionLinear(vec3 r) {
 }
 
 float WetFilmReflectance(float NdotV, float rough, float gloss) {
-    const vec4 c0 = vec4(-1.0, -0.0275, -0.572, 0.022);
-    const vec4 c1 = vec4(1.0, 0.0425, 1.04, -0.04);
-    vec4 r = rough * c0 + c1;
-    float a004 = min(r.x * r.x, exp2(-9.28 * NdotV)) * r.x + r.y;
-    vec2 ab = vec2(-1.04, 1.04) * a004 + r.zw;
+    vec2 ab = SplitSumGGX(rough, NdotV);
     return clamp((0.02 * ab.x + ab.y) * gloss, 0.0, 1.0);
 }
 
@@ -218,6 +290,142 @@ vec3 FlashlightHighlight(vec3 P, vec3 N, float roughness, vec3 F0) {
     return min(spec, vec3(cb.flashLook.y));
 }
 
+// UNOFFICIAL 2026-12-19 Full-resolution hybrid traced puddle & wet-road reflection:
+// Marches against the full-res depth + HDR lit scene directly (catching 100% of additive Strip neon bulbs,
+// glowing sign tubes, marquees and starbursts that half-res RT / Tame denoising crush or miss), perturbed
+// by organic rain-ripple waves and anisotropically stretched vertically on damp asphalt & soaked rims.
+vec3 TraceFullResPuddleSSR(vec2 ruv, vec3 surfPos, vec3 V, vec3 Ns, vec3 N, float depth, float standing, float wetRough, out float outConf) {
+    outConf = 0.0;
+    // Standing water forms a flat horizontal plane: on nearly flat roads/puddles, lean strongly to worldUpV
+    // so depth-buffer quantization and DLSS/TAA sub-pixel jitter in Ns cannot shake distant thin reflections.
+    float standingSmooth = smoothstep(0.08, 0.50, standing);
+    vec3 worldUpV = normalize(WorldToViewDir(vec3(0.0, 0.0, 1.0)));
+    float flatRoad = smoothstep(0.85, 0.97, dot(Ns, worldUpV));
+    vec3 Nwet = normalize(mix(Ns, worldUpV, mix(0.60, 0.94, flatRoad) * standingSmooth));
+    float rippleStrength = clamp(PuddleRipplesAmt, 0.0, 2.0);
+    float rippleFade = (1.0 - smoothstep(450.0, 2000.0, depth)) * standingSmooth;
+    if (rippleStrength > 0.005 && rippleFade > 0.01) {
+        vec3 wp = cb.cameraPosition.xyz + ViewToWorldDir(surfPos);
+        // Continuous multi-directional liquid waves driven by real-time PuddleTime (never wraps/snaps every 64 frames).
+        float t = PuddleTime;
+        float rainBoost = mix(1.0, 1.35, saturate(PuddleRainNow));
+        float amp = 0.0075 * rippleStrength * rainBoost * rippleFade;
+        float p1 = wp.x * 0.14 + wp.y * 0.11 + t * 1.95;
+        float p2 = wp.x * 0.23 - wp.y * 0.19 - t * 1.53;
+        float p3 = wp.x * 0.08 - wp.y * 0.27 + t * 1.17;
+        float wx = sin(p1) * 0.50 + cos(p2) * 0.35 + sin(p3) * 0.25;
+        float wy = cos(p1 * 0.91 + 1.3) * 0.50 - sin(p2 * 1.07 + 0.7) * 0.35 + cos(p3 * 0.87) * 0.25;
+        vec3 worldPerturb = vec3(wx * amp, wy * amp, 0.0);
+        vec3 viewPerturb = WorldToViewDir(worldPerturb);
+        viewPerturb -= Nwet * dot(viewPerturb, Nwet);
+        Nwet = normalize(Nwet + viewPerturb);
+    }
+    if (dot(Nwet, V) > 0.0) Nwet = Ns;
+
+    vec3 R = reflect(V, Nwet);
+    float above = dot(R, Ns);
+    if (above < 0.025) R = normalize(R + Ns * (0.025 - above));
+    float towardScreen = saturate(R.z * 3.5 + 0.35);
+    if (towardScreen <= 0.01) return vec3(0.0);
+
+    float maxDist = max(PuddleBounceRadius * 2.4, 3000.0);
+    vec3 start = surfPos + Ns * (0.75 + depth * 0.0022);
+    // Static (non-temporal) step placement: Composite runs AFTER the denoiser, so per-frame NoiseFrame
+    // jitter here causes single-pixel static/sparkling on thin bright lights (e.g. Lucky 38 tower).
+    const int kSteps = 28;
+    float prevT = 0.0;
+    float prevZ = start.z;
+    float hitT = -1.0;
+    for (int i = 1; i <= kSteps; i++) {
+        float s = (float(i) - 0.5) / float(kSteps);
+        float t = maxDist * s * s + 3.0;
+        vec3 q = start + R * t;
+        vec2 quv = ToScreen(q);
+        if (q.z <= nearZ || any(lessThanEqual(quv, vec2(0.0))) || any(greaterThanEqual(quv, cb.renderScale.xy))) break;
+        float sceneZ = readDepthLod(quv);
+        if (sceneZ < farZ * 0.98) {
+            float behind = q.z - sceneZ;
+            float thick = max(abs(q.z - prevZ), 20.0) * 1.55 + t * 0.032;
+            if (behind > 0.0 && behind < thick) {
+                hitT = t;
+                break;
+            }
+        }
+        prevT = t;
+        prevZ = q.z;
+    }
+    if (hitT < 0.0) return vec3(0.0);
+
+    float lo = prevT;
+    float hi = hitT;
+    for (int r = 0; r < 5; r++) {
+        float mid = 0.5 * (lo + hi);
+        vec3 mq = start + R * mid;
+        vec2 muv = ToScreen(mq);
+        if (mq.z > readDepthLod(muv)) hi = mid; else lo = mid;
+    }
+    vec2 hitUV = ToScreen(start + R * hi);
+    float hitZ = readDepthLod(hitUV);
+    if (hitZ >= farZ * 0.98 || IsWeapon(hitUV)) return vec3(0.0);
+
+    vec3 hitCol = linearize(textureLod(sampler2D(t_rendered, LINEAR_S), hitUV, 0.0).rgb);
+    // Roughness-aware anisotropic glossy reflection filter (sharp mirror at rough <= 0.03, silky vertical sheen
+    // on rougher puddles/wet pavement so thin neon towers/signs stay smooth and never alias into pinpoint dots).
+    float blurAmt = max(smoothstep(0.03, 0.22, wetRough), (1.0 - standing) * smoothstep(0.03, 0.18, wetRough));
+    if (blurAmt > 0.04) {
+        float distScale = clamp(hi / 360.0, 0.4, 2.2);
+        float dy = cb.reciprocalResolution.y * distScale * mix(1.0, 4.5, blurAmt);
+        float dx = cb.reciprocalResolution.x * distScale * mix(0.4, 1.8, blurAmt);
+        vec2 maxR = max(cb.renderScale.xy - cb.reciprocalResolution.xy, cb.reciprocalResolution.xy);
+        vec3 sumC = hitCol * 0.40;
+        float sumW = 0.40;
+        float zTol = hitZ * 0.08 + 18.0;
+        vec2 offs[4] = vec2[4](vec2(0.0, -dy), vec2(0.0, dy), vec2(-dx, 0.0), vec2(dx, 0.0));
+        float wts[4] = float[4](0.18, 0.18, 0.12, 0.12);
+        for (int k = 0; k < 4; k++) {
+            vec2 uvk = clamp(hitUV + offs[k], cb.reciprocalResolution.xy, maxR);
+            if (!IsWeapon(uvk) && abs(readDepthLod(uvk) - hitZ) < zTol) {
+                sumC += linearize(textureLod(sampler2D(t_rendered, LINEAR_S), uvk, 0.0).rgb) * wts[k];
+                sumW += wts[k];
+            }
+        }
+        hitCol = sumC / sumW;
+    }
+
+    float lum = luma(hitCol);
+    if (lum > 18.0) hitCol *= 18.0 / lum;
+
+    vec2 edge = min(rectToScreen(hitUV), 1.0 - rectToScreen(hitUV));
+    outConf = saturate(min(edge.x, edge.y) * 14.0) * (1.0 - smoothstep(maxDist * 0.72, maxDist, hi)) * towardScreen;
+    return hitCol;
+}
+
+vec4 SamplePuddleBounceUpsampled(vec2 ruv, float depth, bool pixelWeapon) {
+    vec2 position = ruv / LowTexel - 0.5;
+    vec2 base = floor(position);
+    vec2 fraction = position - base;
+    float tolerance = depth * 0.035 + 4.0;
+    vec4 sum = vec4(0.0);
+    float weights = 1.0e-5;
+    vec2 rectMaxTap = max(cb.renderScale.xy - 0.5 * LowTexel, 0.5 * LowTexel);
+    for (int y = 0; y < 2; y++) {
+        for (int x = 0; x < 2; x++) {
+            vec2 at = clamp((base + vec2(x, y) + 0.5) * LowTexel, 0.5 * LowTexel, rectMaxTap);
+            vec2 tapPixUV = at - 0.5 * (LowTexel - cb.reciprocalResolution.xy);
+            float tapZ = readDepthLod(tapPixUV);
+            float w = (x != 0 ? fraction.x : 1.0 - fraction.x) * (y != 0 ? fraction.y : 1.0 - fraction.y);
+            float zDiff = abs(tapZ - depth);
+            w *= exp(-zDiff / tolerance);
+            if (zDiff > tolerance * 4.0) w *= 1.0e-4;
+            if (IsWeapon(tapPixUV) != pixelWeapon) w *= 1.0e-4;
+            vec4 tap = textureLod(sampler2D(t_puddleBounce, POINT_S), at, 0.0);
+            sum += tap * w;
+            weights += w;
+        }
+    }
+    return sum / weights;
+}
+
 void main() {
     vec2 ruv = screenToRect(uv);
     vec4 color = textureLod(sampler2D(t_rendered, LINEAR_S), ruv, 0.0);
@@ -268,7 +476,22 @@ void main() {
     float roughness;
     float amount = Reflectivity(ruv, depth, N, roughness);
     if (SurfaceWater) { o_color = color; return; }   // UNOFFICIAL 2026-10-31 RT water: the water shaders lay it on next frame
-    if (amount <= 0.0) { o_color = DebugView > 0.0 ? vec4(color.rgb * 0.15, color.a) : color; return; }
+    if (amount <= 0.0) {
+        if (DebugView > 0.0) { o_color = vec4(color.rgb * 0.15, color.a); return; }
+        // Still apply traced wet bounce light on wet curbs/walls even if Reflections amount was 0.
+        if ((pc.pass & 32u) != 0u && PuddleTracedBounce > 0.001 && !IsWeapon(ruv)) {
+            vec4 pb = SamplePuddleBounceUpsampled(ruv, depth, false);
+            if (pb.a > 0.01) {
+                vec4 alb4 = cb.wetFx2.z > 0.5 ? textureLod(sampler2D(t_albedo, POINT_S), ruv, 0.0) : vec4(0.0);
+                vec3 bAlb = alb4.a > 0.5 ? mix(max(alb4.rgb, vec3(0.14)), vec3(0.32), 0.35) : vec3(0.24);
+                vec3 lin0 = linearize(color.rgb) + pb.rgb * bAlb * (PuddleTracedBounce * saturate(pb.a) * 1.15);
+                o_color = vec4(delinearize(lin0), color.a);
+                return;
+            }
+        }
+        o_color = color;
+        return;
+    }
     // UNOFFICIAL 2026-11-20 DebugView 12 (diagnostic): on the reflecting pixels, red how far the normal map bends the reflection away from the
     // smooth normal (full red at 20 degrees; 0 without the normal-mapped normals), green the roughness the reflection is blurred with (after
     // Mirror and the specular AA: 1 full green). Dimmed: no reflection.
@@ -456,7 +679,7 @@ void main() {
         vec3 Rview = reflect(V, N);
         float horizon = saturate(1.0 + 1.2 * dot(Rview, smoothN));
         horizon *= horizon;
-        share *= mix(horizon, 1.0, max(SurfaceMirror, SurfaceStanding));
+        share *= mix(horizon, 1.0, max(max(SurfaceMirror, SurfaceStanding), step(0.001, SurfaceBloodLiquid)));
     }
     // (2026-12-01 PBR puddles) Optional PuddleMirror boost scales with grazing angle (pow(1 - NdotV, 1.5)) instead of forcing a flat
     // opaque top-down mercury sheet; at PuddleMirror = 0 standing water uses pure physical water Fresnel (F0 = 0.02).
@@ -465,9 +688,107 @@ void main() {
         float mirrorFloor = MirrorPuddleShare * saturate(PuddleMirror) * mix(0.04, 1.0, grazingBoost);
         share = max(share, vec3(mirrorFloor * SurfaceStanding * saturate(amount) * saturate(reflection.a)));
     }
+    if (SurfaceBloodLiquid > 0.001) {
+        // UNOFFICIAL 2026-12-15 BloodFluid water/puddle-like liquid reflections controlled live by [Shaders.BloodFluid.Main] Reflectivity (0..2 -> SurfaceBloodLiquid 0..1)
+        // Physical dielectric liquid Fresnel (IOR ~1.35): low at steep top-down angles so deep crimson blood stays red (never purple),
+        // rising smoothly toward puddle-like mirror reflections at grazing angles and along curved meniscus rims.
+        float reflNorm = SurfaceBloodLiquid;
+        float f0Blood = mix(0.015, 0.14, reflNorm * reflNorm * 0.65 + reflNorm * 0.35);
+        float fresPow = mix(3.6, 2.2, reflNorm);
+        float grazing = pow(saturate(1.0 - NdotV), fresPow);
+        float grazeShare = mix(0.35, 0.94, reflNorm);
+        float liquidShare = mix(f0Blood, grazeShare, grazing) * smoothstep(0.0, 0.12, reflNorm);
+        liquidShare *= (1.0 - smoothstep(0.16, 0.36, effRough));
+        share = max(share, vec3(liquidShare * saturate(reflection.a)));
+    }
     vec3 reflected = Untame(reflection.rgb / max(reflection.a, 1.0e-4));
     if (any(isnan(reflected)) || any(isinf(reflected)) || isnan(reflection.a)) { o_color = color; return; }
     vec3 reflectedOut = reflected;
+    // UNOFFICIAL 2026-12-19 Puddles full-resolution hybrid traced reflections (screen-space neon/scene trace merged
+    // seamlessly with RT + 3D cubemap, with organic rain-ripple breakup, anisotropic wet-road streaks, and rich wet Fresnel).
+    if (!pixelWeapon && !SurfaceGlass && SurfaceBloodLiquid <= 0.001 && PuddleTracedRefl > 0.001 && DebugView < 4.5) {
+        float floorMask = saturate((ViewToWorldDir(Ns).z - 0.58) / 0.26);
+        float filmGloss = 0.0;
+        float filmRough = effRough;
+        if (FilmOn) {
+            vec4 f = textureLod(sampler2D(t_film, POINT_S), ruv, 0.0);
+            if (f.g > 0.001) {
+                filmGloss = saturate(saturate((f.r - floor(f.r)) / 0.99) * cb.film.w);
+                filmRough = f.g;
+            }
+        } else {
+            filmGloss = saturate(max(SurfaceWetShare, SurfaceWetGloss));
+            filmRough = SurfaceWetRough;
+        }
+        float wetCore = saturate(max(SurfaceStanding, filmGloss * (1.0 - smoothstep(0.16, 0.45, filmRough)))) * floorMask;
+        wetCore *= 1.0 - smoothstep(0.65 * DrawDistance, DrawDistance, depth);
+        if (wetCore > 0.01) {
+            // Suppress 1-2 pixel high-frequency Cavity micro-puddle speckles on rough asphalt (which sparkle as
+            // sub-pixel static under DLSS/TAA jitter when reflecting bright distant lights like Lucky 38 or neon):
+            // measure local standing-water pool continuity over a 4-tap cross in t_film (already in L1 cache).
+            float poolContinuity = SurfaceStanding;
+            if (FilmOn && SurfaceStanding > 0.01) {
+                vec2 stepPx = cb.reciprocalResolution.xy * 2.0;
+                vec2 maxR = max(cb.renderScale.xy - cb.reciprocalResolution.xy, cb.reciprocalResolution.xy);
+                float standSum = SurfaceStanding;
+                float s0 = FilmStandingShare(textureLod(sampler2D(t_film, POINT_S), clamp(ruv + vec2( stepPx.x, 0.0), cb.reciprocalResolution.xy, maxR), 0.0).g);
+                float s1 = FilmStandingShare(textureLod(sampler2D(t_film, POINT_S), clamp(ruv + vec2(-stepPx.x, 0.0), cb.reciprocalResolution.xy, maxR), 0.0).g);
+                float s2 = FilmStandingShare(textureLod(sampler2D(t_film, POINT_S), clamp(ruv + vec2(0.0,  stepPx.y), cb.reciprocalResolution.xy, maxR), 0.0).g);
+                float s3 = FilmStandingShare(textureLod(sampler2D(t_film, POINT_S), clamp(ruv + vec2(0.0, -stepPx.y), cb.reciprocalResolution.xy, maxR), 0.0).g);
+                float avgStand = (standSum + s0 + s1 + s2 + s3) * 0.2;
+                float minPair = max(min(s0, s1), min(s2, s3));
+                poolContinuity = SurfaceStanding * smoothstep(0.15, 0.60, avgStand) * smoothstep(0.05, 0.35, minPair);
+            }
+            // Only trace un-denoised full-res SSR inside continuous standing pools (not 1-pixel noisy asphalt crevices);
+            // damp asphalt and micro-crevices use the properly denoised glossy RT reflection cleanly.
+            float standingGate = smoothstep(0.12, 0.45, poolContinuity);
+            float ssrGate = standingGate;
+            float ssConf = 0.0;
+            vec3 ssCol = vec3(0.0);
+            if (ssrGate > 0.01) {
+                ssCol = TraceFullResPuddleSSR(ruv, surfPos, V, Ns, N, depth, poolContinuity, filmRough, ssConf);
+                ssConf *= ssrGate;
+            }
+            float tr = PuddleTracedRefl;
+            vec3 hybrid = mix(reflectedOut, ssCol, ssConf * saturate(tr));
+            // Luminous emissive/neon preservation: keep crisp neon punch on continuous standing puddles & verified SSR,
+            // without amplifying faint stray rough-RT variance or 1-pixel crevices on bumpy damp asphalt.
+            float cleanPunchGate = saturate(max(standingGate, ssConf));
+            float rMax = max(hybrid.r, max(hybrid.g, hybrid.b));
+            float rMin = min(hybrid.r, min(hybrid.g, hybrid.b));
+            float rSat = (rMax - rMin) / max(rMax, 1.0e-4);
+            float neonFactor = smoothstep(0.15, 0.95, rMax) * (0.30 + 0.70 * rSat) * cleanPunchGate;
+            float neonPunch = 1.0 + 0.75 * neonFactor * saturate(tr);
+            float artBoost = tr > 1.0 ? (1.0 + (tr - 1.0) * 0.65 * cleanPunchGate) : 1.0;
+            reflectedOut = mix(reflectedOut, hybrid * (neonPunch * artBoost), wetCore * cleanPunchGate);
+
+            // Organic wet-asphalt micro-variation on non-standing damp pavement so wet streets show natural sheen breakup.
+            vec3 wpVar = cb.cameraPosition.xyz + ViewToWorldDir(surfPos);
+            float microWet = PuddleValueNoise(wpVar.xy * 0.018) * 0.65 + PuddleValueNoise(wpVar.xy * 0.055 + 13.7) * 0.35;
+            float asphaltVar = mix(0.62, 1.12, smoothstep(0.22, 0.78, microWet));
+
+            float reflAlpha = max(saturate(reflection.a), ssConf);
+            float graze = pow(saturate(1.0 - NdotV), 1.42);
+            // Deeper nadir transparency for plain sky reflections; stronger nadir reflectance for bright neon/lit architecture.
+            float nadirPuddle = mix(0.15, 0.34, neonFactor);
+            float nadirRoad = mix(0.03, 0.14, neonFactor);
+            float puddleF = mix(nadirPuddle, 0.94, graze) * poolContinuity;
+            float wetRoadF = mix(nadirRoad, 0.58, graze) * wetCore * asphaltVar * (1.0 - poolContinuity) * (1.0 - smoothstep(0.12, 0.38, filmRough));
+            float tracedShare = saturate((puddleF + wetRoadF) * clamp(tr, 0.0, 1.35)) * reflAlpha;
+            share = max(share, vec3(tracedShare));
+            // Sunlit standing-puddle microfacet glints (Cox-Munk + Deliot-Belcour), gated by direct sunlit brightness
+            if (SurfaceStanding > 0.08 && cb.sunAmount.x > 0.05 && cb.sunPosition.z > 0.03) {
+                float litGate = smoothstep(0.025, 0.14, luma(linearize(color.rgb)));
+                if (litGate > 0.01) {
+                    vec3 worldN = normalize(ViewToWorldDir(Ns));
+                    vec3 toEyeW = normalize(ViewToWorldDir(-V));
+                    vec3 glint = PuddleSunGlints(wpVar, worldN, toEyeW, normalize(cb.sunPosition.xyz),
+                        depth, cb.sunAmount.x, linearize(cb.sunDiskColor.rgb), PuddleTime);
+                    reflectedOut += glint * (SurfaceStanding * litGate);
+                }
+            }
+        }
+    }
     if (hasCoat && vmCoat.r > 0.001 && CubeOn > 0.0) {
         vec4 coatEnv = EnvAlong(ViewToWorldDir(reflect(V, SmoothViewNormal(ruv))), 0.015);
         if (coatEnv.a > 0.001) {
@@ -492,9 +813,9 @@ void main() {
         share *= occlusion;
     }
 
-    if (DebugView > 4.5) { o_color = vec4(delinearize(reflected), 1.0); return; }
+    if (DebugView > 4.5) { o_color = vec4(delinearize(reflectedOut), 1.0); return; }
     if (DebugView > 1.5) { o_color = vec4(1.0 - reflection.a, reflection.a, amount * 0.5, 1.0); return; }
-    if (DebugView > 0.5) { o_color = vec4(delinearize(reflected * share), color.a); return; }
+    if (DebugView > 0.5) { o_color = vec4(delinearize(reflectedOut * share), color.a); return; }
 
     vec3 lin = linearize(color.rgb);
     // 1. Subtract forward WetSkyReflection on wet surfaces when using legacy WetFx (DeferredWetness FilmOn already strips its sky via DWSkyKeep).
@@ -514,13 +835,22 @@ void main() {
     float reflectAdd = AddOn ? clamp(cb.data4.z, 0.0, 1.0) : 0.0;
     float nonMetal = clamp(1.0 - SurfaceMetal, 0.0, 1.0);
     vec3 diffuseCeiling = albedoKnown ? max(albedoSample.rgb * (SurfaceRmaos ? 1.5 : 2.0), vec3(SurfaceRmaos ? 0.15 : 0.25)) : vec3(1.0);
-    vec3 bodyToDim = mix(min(lin, diffuseCeiling), lin, SurfaceMirror);
+    vec3 bodyToDim = mix(min(lin, diffuseCeiling), lin, max(SurfaceMirror, smoothstep(0.0, 0.25, SurfaceBloodLiquid)));
     float rmaosMetalReplace = (pixelWeapon ? (1.0 - smoothstep(0.40, 0.85, effRough)) * 0.60 : 0.0) * SurfaceMetal;
     float bodyFactor = SurfaceRmaos
         ? max(nonMetal, rmaosMetalReplace)
         : (pixelWeapon ? max(nonMetal, SurfaceMetal * 0.85) : mix(nonMetal, 1.0, SurfaceMirror));
     vec3 attenShare = share * bodyFactor * (1.0 - reflectAdd);
     lin = (lin - bodyToDim * attenShare) + reflectedOut * share;
+    // UNOFFICIAL 2026-12-19 Puddles Traced Wet Bounce Light (multi-ray depth-occluded GI + 3D cubemap off-screen fill).
+    if ((pc.pass & 8u) != 0u && PuddleTracedBounce > 0.001 && !pixelWeapon && !SurfaceGlass && SurfaceBloodLiquid <= 0.001) {
+        vec4 pb = SamplePuddleBounceUpsampled(ruv, depth, false);
+        if (pb.a > 0.01) {
+            vec3 bAlb = albedoKnown ? mix(max(albedoSample.rgb, vec3(0.14)), vec3(0.32), 0.35) : vec3(0.26);
+            float bMask = saturate(pb.a) * (1.0 - 0.30 * SurfaceStanding);
+            lin += pb.rgb * bAlb * (PuddleTracedBounce * bMask * 1.15);
+        }
+    }
     if (hasCoat && (pc.pass & 4u) != 0u && vmCoat.g > 0.002 && CubeOn > 0.0 && dZ < depth * 0.05 + 2.0) {
         vec2 fVec = vmFlake.rg;
         float fMag = length(fVec);

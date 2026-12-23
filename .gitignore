@@ -15,3 +15,10 @@ tools/nvr-rt-helper/bin/
 tools/nvr-rt-helper/obj/
 tools/nvr-rt-host/fork-path.txt
 __pycache__/
+
+# Local build/dependency artifacts
+lib/imgui/
+lib/toml11/
+packages/
+NewVegasReloaded/Release/
+NewVegasReloaded/Debug/
