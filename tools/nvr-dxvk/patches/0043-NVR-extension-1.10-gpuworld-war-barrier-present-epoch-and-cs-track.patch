@@ -1,0 +1,255 @@
+From 25fb0915d25b488a737b0009096d6ca0d6b14055 Mon Sep 17 00:00:00 2001
+From: mrfury97 <185681564+mrfury97@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 19:51:07 +1300
+Subject: [PATCH] NVR extension 1.10-gpuworld: WAR barrier, Present-driven slot
+ epoch, and per-cmdlist CS tracking
+
+---
+ src/d3d9/d3d9_device.h         |  1 +
+ src/d3d9/d3d9_nvr_bindless.cpp | 70 +++++++++++++++++++++-------------
+ src/d3d9/d3d9_nvr_bindless.h   |  5 ++-
+ src/d3d9/d3d9_nvr_ext.cpp      |  6 +++
+ src/d3d9/d3d9_nvr_ext.h        |  1 +
+ src/d3d9/d3d9_swapchain.cpp    |  1 +
+ src/dxvk/dxvk_context.cpp      |  1 +
+ src/dxvk/dxvk_context.h        |  5 +++
+ 8 files changed, 62 insertions(+), 28 deletions(-)
+
+diff --git a/src/d3d9/d3d9_device.h b/src/d3d9/d3d9_device.h
+index 1403a6d0..45a4f61b 100644
+--- a/src/d3d9/d3d9_device.h
++++ b/src/d3d9/d3d9_device.h
+@@ -940,6 +940,7 @@ namespace dxvk {
+ 
+     void BeginFrame(Rc<DxvkLatencyTracker> LatencyTracker, uint64_t FrameId);
+     void EndFrame(Rc<DxvkLatencyTracker> LatencyTracker);
++    void NvrOnPresent() { m_nvrExt.OnPresent(); }
+ 
+     template <uint32_t Index>
+     void UpdateAnyColorWrites();
+diff --git a/src/d3d9/d3d9_nvr_bindless.cpp b/src/d3d9/d3d9_nvr_bindless.cpp
+index db95fae3..8dc69f21 100755
+--- a/src/d3d9/d3d9_nvr_bindless.cpp
++++ b/src/d3d9/d3d9_nvr_bindless.cpp
+@@ -602,13 +602,29 @@ namespace dxvk {
+       std::move(m_slots[Slot].image),
+       std::move(m_slots[Slot].view),
+       Slot,
+-      m_drawEpoch
++      m_presentEpoch
+     });
+     m_slots[Slot] = RegisteredSlot { };
+     m_pendingClears.push_back(Slot);
+     return D3D_OK;
+   }
+ 
++  void D3D9NvrBindless::OnPresent() {
++    if (!m_initialized)
++      return;
++    std::lock_guard<std::mutex> texLock(m_texMutex);
++    m_presentEpoch++;
++    for (size_t i = 0u; i < m_retiredSlots.size(); ) {
++      if (m_presentEpoch - m_retiredSlots[i].epoch >= 6u) {
++        m_freeSlots.push_back(m_retiredSlots[i].slot);
++        m_retiredSlots[i] = std::move(m_retiredSlots.back());
++        m_retiredSlots.pop_back();
++      } else {
++        i++;
++      }
++    }
++  }
++
+   HRESULT STDMETHODCALLTYPE D3D9NvrBindless::ResetTextures() {
+     D3D9DeviceLock lock = m_device->LockDevice();
+     if (!m_initialized)
+@@ -622,6 +638,7 @@ namespace dxvk {
+     m_lastSet1 = VK_NULL_HANDLE;
+     m_csSlots.clear();
+     m_csActiveSlots.clear();
++    m_csTrackedCmdSeq = 0u;
+ 
+     std::lock_guard<std::mutex> texLock(m_texMutex);
+     m_pendingTransitions.clear();
+@@ -846,16 +863,6 @@ namespace dxvk {
+     std::vector<uint32_t> pendingClears;
+     {
+       std::lock_guard<std::mutex> texLock(m_texMutex);
+-      m_drawEpoch++;
+-      for (size_t i = 0u; i < m_retiredSlots.size(); ) {
+-        if (m_drawEpoch - m_retiredSlots[i].epoch >= 64u) {
+-          m_freeSlots.push_back(m_retiredSlots[i].slot);
+-          m_retiredSlots[i] = std::move(m_retiredSlots.back());
+-          m_retiredSlots.pop_back();
+-        } else {
+-          i++;
+-        }
+-      }
+       pendingTex.swap(m_pendingTransitions);
+       pendingClears.swap(m_pendingClears);
+     }
+@@ -993,22 +1000,26 @@ namespace dxvk {
+         ctx->nvrTrack(pt.view);
+       }
+ 
+-      for (uint32_t slotIdx : m_csActiveSlots) {
+-        CsBoundSlot& cs = m_csSlots[slotIdx];
+-        if (cs.slot == 0u || cs.image == nullptr || cs.view == nullptr)
+-          continue;
+-        ctx->nvrTrackResource(cs.image, DxvkAccess::Read);
+-        VkImageView curH = cs.view->handle();
+-        if (curH != VK_NULL_HANDLE && curH != cs.writtenView) {
+-          Logger::warn(str::format("NVR bindless: slot ", cs.slot, " image view changed after pin; updating descriptor"));
+-          VkDescriptorImageInfo ii = { };
+-          ii.imageView   = curH;
+-          ii.imageLayout = cs.expectedLayout;
+-          pendingWrites.push_back(PendingWrite { cs.slot, ii });
+-          cs.writtenView = curH;
+-          ensureImageLayout(cs.image, cs.view->imageSubresources(), cs.expectedLayout);
+-          ctx->nvrTrack(cs.view);
++      const uint64_t cmdSeq = ctx->nvrCmdListSeq();
++      if (cmdSeq != m_csTrackedCmdSeq) {
++        for (uint32_t slotIdx : m_csActiveSlots) {
++          CsBoundSlot& cs = m_csSlots[slotIdx];
++          if (cs.slot == 0u || cs.image == nullptr || cs.view == nullptr)
++            continue;
++          ctx->nvrTrackResource(cs.image, DxvkAccess::Read);
++          VkImageView curH = cs.view->handle();
++          if (curH != VK_NULL_HANDLE && curH != cs.writtenView) {
++            Logger::warn(str::format("NVR bindless: slot ", cs.slot, " image view changed after pin; updating descriptor"));
++            VkDescriptorImageInfo ii = { };
++            ii.imageView   = curH;
++            ii.imageLayout = cs.expectedLayout;
++            pendingWrites.push_back(PendingWrite { cs.slot, ii });
++            cs.writtenView = curH;
++            ensureImageLayout(cs.image, cs.view->imageSubresources(), cs.expectedLayout);
++            ctx->nvrTrack(cs.view);
++          }
+         }
++        m_csTrackedCmdSeq = cmdSeq;
+       }
+ 
+       if (!pendingWrites.empty()) {
+@@ -1275,7 +1286,11 @@ namespace dxvk {
+ 
+         {
+           VkMemoryBarrier2 postMem = { VK_STRUCTURE_TYPE_MEMORY_BARRIER_2 };
+-          postMem.srcStageMask  = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT
++          postMem.srcStageMask  = VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT
++                                | VK_PIPELINE_STAGE_2_INDEX_INPUT_BIT
++                                | VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT
++                                | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT
++                                | VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT
+                                 | VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT
+                                 | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT;
+           postMem.srcAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT
+@@ -1289,6 +1304,7 @@ namespace dxvk {
+           postMem.dstAccessMask = VK_ACCESS_2_TRANSFER_READ_BIT
+                                 | VK_ACCESS_2_TRANSFER_WRITE_BIT
+                                 | VK_ACCESS_2_SHADER_SAMPLED_READ_BIT
++                                | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT
+                                 | VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT
+                                 | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT
+                                 | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT
+diff --git a/src/d3d9/d3d9_nvr_bindless.h b/src/d3d9/d3d9_nvr_bindless.h
+index 23c08a67..728266ee 100755
+--- a/src/d3d9/d3d9_nvr_bindless.h
++++ b/src/d3d9/d3d9_nvr_bindless.h
+@@ -101,6 +101,8 @@ namespace dxvk {
+     HRESULT STDMETHODCALLTYPE UnregisterBindlessSlot(
+             UINT                    Slot);
+ 
++    void OnPresent();
++
+     HRESULT STDMETHODCALLTYPE ResetTextures();
+ 
+     HRESULT STDMETHODCALLTYPE CreateBindlessPipeline(
+@@ -193,8 +195,9 @@ namespace dxvk {
+     std::vector<RetiredSlot>    m_retiredSlots;
+     std::vector<CsBoundSlot>    m_csSlots;
+     std::vector<uint32_t>       m_csActiveSlots;
++    uint64_t              m_csTrackedCmdSeq = 0u;
+     uint32_t              m_nextSlot = 1u;
+-    uint32_t              m_drawEpoch = 0u;
++    uint32_t              m_presentEpoch = 0u;
+   };
+ 
+ }
+diff --git a/src/d3d9/d3d9_nvr_ext.cpp b/src/d3d9/d3d9_nvr_ext.cpp
+index 820c991c..0be711ab 100644
+--- a/src/d3d9/d3d9_nvr_ext.cpp
++++ b/src/d3d9/d3d9_nvr_ext.cpp
+@@ -2851,6 +2851,12 @@ namespace dxvk {
+   }
+ 
+ 
++  void D3D9NvrExt::OnPresent() {
++    if (m_bindless)
++      m_bindless->OnPresent();
++  }
++
++
+   HRESULT STDMETHODCALLTYPE D3D9NvrExt::SetTextureOverride(
+           IDirect3DBaseTexture9*          pTexture,
+           ID3D9NvrExtSharedImage*         pOverrideImage) {
+diff --git a/src/d3d9/d3d9_nvr_ext.h b/src/d3d9/d3d9_nvr_ext.h
+index 9e1f7341..c07f514b 100644
+--- a/src/d3d9/d3d9_nvr_ext.h
++++ b/src/d3d9/d3d9_nvr_ext.h
+@@ -438,6 +438,7 @@ namespace dxvk {
+     template<typename Fn>
+     inline void EmitCsExt(Fn&& fn);
+     bool UploadAndGenMipsExt(class D3D9CommonTexture* tex);
++    void OnPresent();
+ 
+   private:
+ 
+diff --git a/src/d3d9/d3d9_swapchain.cpp b/src/d3d9/d3d9_swapchain.cpp
+index 2bcf8ec6..55cbfd69 100644
+--- a/src/d3d9/d3d9_swapchain.cpp
++++ b/src/d3d9/d3d9_swapchain.cpp
+@@ -1078,6 +1078,7 @@ namespace dxvk {
+     }
+ 
+     NvrApiClock::FrameEnd(NvrApiClock::now() - nvrWait0);
++    m_parent->NvrOnPresent();
+ 
+     if (m_latencyHud)
+       m_latencyHud->accumulateStats(latencyStats);
+diff --git a/src/dxvk/dxvk_context.cpp b/src/dxvk/dxvk_context.cpp
+index 7470fc5f..b60a78a2 100644
+--- a/src/dxvk/dxvk_context.cpp
++++ b/src/dxvk/dxvk_context.cpp
+@@ -87,6 +87,7 @@ namespace dxvk {
+     m_cmd->init();
+ 
+     m_trackingId += 1u;
++    m_nvrCmdSeq += 1u;
+ 
+     this->beginCurrentCommands();
+   }
+diff --git a/src/dxvk/dxvk_context.h b/src/dxvk/dxvk_context.h
+index ec51cbc0..8bb68a42 100644
+--- a/src/dxvk/dxvk_context.h
++++ b/src/dxvk/dxvk_context.h
+@@ -43,6 +43,10 @@ namespace dxvk {
+      */
+     void beginRecording(
+       const Rc<DxvkCommandList>& cmdList);
++
++    uint64_t nvrCmdListSeq() const {
++      return m_nvrCmdSeq;
++    }
+     
+     /**
+      * \brief Ends command buffer recording
+@@ -1435,6 +1439,7 @@ namespace dxvk {
+     DxvkObjects*            m_common;
+ 
+     uint64_t                m_trackingId = 0u;
++    uint64_t                m_nvrCmdSeq = 0u;
+     uint64_t                m_submitWaitId = 0u;
+     uint64_t                m_submitLastId = 0u;
+     Rc<DxvkFence>           m_trackingFence;
+-- 
+2.56.0.windows.1
+

@@ -1,0 +1,194 @@
+// GPU frustum + stochastic thinning + distance-ring LOD + opaque-world Hi-Z occlusion culling
+// for vanilla/modded grass cards & shadow cascades (1.9-gpuworld).
+// Build: glslangValidator -V --target-env vulkan1.2 -o GpuGrassCardCull.spv GpuGrassCardCull.comp
+#version 450
+#extension GL_GOOGLE_include_directive : enable
+#include "GpuGrassCardCommon.glsl"
+
+layout(local_size_x = 64) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer FrameBuf    { GpuGrassFrame f; };
+layout(set = 0, binding = 1, std430) readonly buffer BatchBuf    { GpuGrassBatch batches[]; };
+layout(set = 0, binding = 2, std430) readonly buffer TuftBuf     { vec4 tufts[]; };
+layout(set = 0, binding = 3, std430) readonly buffer MidHizBuf   { float midHiz[]; };
+layout(set = 0, binding = 4, std430) writeonly buffer VisBuf     { GpuGrassVisibleTuft vis[]; };
+layout(set = 0, binding = 5, std430) buffer IndirectBuf          { DrawIndexedIndirectCmd cmds[]; };
+layout(set = 0, binding = 6, std430) buffer CountBuf             { uint counts[]; };
+
+layout(push_constant) uniform GrassCullPush {
+    vec4  shadowVpRows[4];
+    vec4  shadowParams; // x = maxReachSq (0 = no cap), y = reachStart, z = invReachFadeRange, w = shadowThinStrength
+    uvec4 meta;         // x = mode (0=main, 1=shadow), y = maxVisibleTotal, z = recordStats (1=yes, 0=no), w = cascadeIdx (0=near, >0=mid/far)
+} pc;
+
+void main() {
+    const uint batchIdx = gl_WorkGroupID.x;
+    const uint localIdx = gl_WorkGroupID.y * 64u + gl_LocalInvocationID.x;
+    if (batchIdx >= f.limits.y) return;
+
+    const GpuGrassBatch batch = batches[batchIdx];
+    if (localIdx >= batch.texAndTufts.w) return;
+
+    const uint globalTuftIdx = batch.texAndTufts.z + localIdx;
+    const vec4 inst = tufts[globalTuftIdx];
+    const vec3 relPos = inst.xyz - f.camPos.xyz;
+
+    // Radial distance fade + rotation-invariant LOD size fade
+    const float instDist = length(relPos);
+    const float distFade = 1.0 - clamp((instDist - f.alphaParam.z) / f.alphaParam.w, 0.0, 1.0);
+    const float sclZ = (0.01 * inst.w) * batch.scaleMask.z + 1.0;
+    const float lodFade = GrassLODFade(instDist, sclZ, batch.lodBatch);
+    const float fade = distFade * lodFade;
+    if (fade <= 0.002) {
+        if (pc.meta.x == 0u && pc.meta.z != 0u) {
+            atomicAdd(counts[3], 1u);
+            if (distFade <= 0.002) atomicAdd(counts[6], 1u);
+            if (lodFade <= 0.002) atomicAdd(counts[7], 1u);
+        }
+        return;
+    }
+
+    // Phase 2: Distance-compensated stochastic thinning (world-locked, shared by main & shadow passes)
+    float thinWiden = 1.0;
+    if (f.thinLodParams.y > 0.001 && instDist > f.thinLodParams.x) {
+        const float t = clamp((instDist - f.thinLodParams.x) / max(f.thinRingParams.y - f.thinLodParams.x, 1000.0), 0.0, 1.0);
+        const float keep = 1.0 - f.thinLodParams.y * (t * t * (3.0 - 2.0 * t));
+        if (HashUnit3(ivec3(floor(inst.xyz * 0.25))) >= keep) {
+            if (pc.meta.x == 0u && pc.meta.z != 0u) atomicAdd(counts[8], 1u);
+            return;
+        }
+        thinWiden = clamp(inversesqrt(max(keep, 0.12)), 1.0, 2.15);
+    }
+
+    const uint cap = pc.meta.y;
+
+    if (pc.meta.x == 0u) {
+        // Frustum sphere cull (conservative with wind + bend + thinWiden + 1.22x blade fullness headroom)
+        const float maxScale = max(max(abs(batch.scaleMask.x), abs(batch.scaleMask.y)), abs(batch.scaleMask.z));
+        const float maxS = 1.0 + 0.01 * abs(inst.w) * maxScale;
+        const float fullness = ((batch.geom.w & 16u) == 0u) ? 1.22 : 1.0;
+        const float r = max(batch.scaleMask.w * maxS * thinWiden * fullness + 20.0, 28.0);
+        const vec3 center = relPos + vec3(0.0, 0.0, r * 0.35);
+
+        for (int p = 0; p < 6; p++) {
+            const vec4 pl = f.frustumPlanes[p];
+            if (dot(pl.xyz, center) + pl.w < -r) {
+                if (pc.meta.z != 0u) atomicAdd(counts[4], 1u);
+                return;
+            }
+        }
+
+        // Phase 3: Current-frame opaque-world reversed-Z Hi-Z occlusion test (built after terrain + opaque
+        // world and before any grass draws: zero 1-frame lag, zero grass-on-grass self-occlusion).
+        if (f.hizOrigin.w > 0.5 && f.limits.z != 0u && instDist >= 300.0 && r < instDist * 0.45) {
+            const float rx = max(batch.scaleMask.w * maxS * thinWiden + 10.0, 20.0);
+            const float rz = max(batch.scaleMask.w * maxS + 16.0, 28.0);
+            const vec3 pmin = relPos + vec3(-rx, -rx, -6.0);
+            const vec3 pmax = relPos + vec3( rx,  rx,  rz);
+            const float nearW = max(f.hizFwd.w, 1.0) * 0.5 + 1.0;
+            const float vpW = f.hizDim.z;
+            const float vpH = f.hizDim.w;
+            float umin = 1e9, umax = -1e9, vmin = 1e9, vmax = -1e9, zMaxRev = 0.0;
+            bool crossesNear = false;
+            for (int k = 0; k < 8; k++) {
+                const vec3 wp = vec3(
+                    (k & 1) != 0 ? pmax.x : pmin.x,
+                    (k & 2) != 0 ? pmax.y : pmin.y,
+                    (k & 4) != 0 ? pmax.z : pmin.z);
+                const vec4 clip = vec4(
+                    dot(f.vpRows[0].xyz, wp) + f.vpRows[0].w,
+                    dot(f.vpRows[1].xyz, wp) + f.vpRows[1].w,
+                    dot(f.vpRows[2].xyz, wp) + f.vpRows[2].w,
+                    dot(f.vpRows[3].xyz, wp) + f.vpRows[3].w);
+                if (clip.w <= nearW) { crossesNear = true; break; }
+                const float invW = 1.0 / clip.w;
+                const float u = (clip.x * invW * 0.5 + 0.5) * vpW + 0.5;
+                const float v = (-clip.y * invW * 0.5 + 0.5) * vpH + 0.5;
+                umin = min(umin, u); umax = max(umax, u);
+                vmin = min(vmin, v); vmax = max(vmax, v);
+                zMaxRev = max(zMaxRev, clamp(clip.z * invW, 0.0, 1.0));
+            }
+            const int gw = int(f.hizDim.x), gh = int(f.hizDim.y);
+            if (!crossesNear && gw > 0 && gh > 0 &&
+                umin >= 4.0 && umax <= vpW - 4.0 && vmin >= 4.0 && vmax <= vpH - 4.0) {
+                const int i0 = max(int(floor((umin - 2.0) * 0.125)), 0);
+                const int i1 = min(int(floor((umax + 2.0) * 0.125)), gw - 1);
+                const int j0 = max(int(floor((vmin - 2.0) * 0.125)), 0);
+                const int j1 = min(int(floor((vmax + 2.0) * 0.125)), gh - 1);
+                if (i0 <= i1 && j0 <= j1) {
+                    int L = 0;
+                    while (L < 5 && ((i1 >> L) - (i0 >> L) > 2 || (j1 >> L) - (j0 >> L) > 2)) L++;
+                    const uint base = f.curHizLvl[L].x, lw = f.curHizLvl[L].y;
+                    const float cmpZ = zMaxRev + 1.0e-4;
+                    bool cov = true;
+                    for (int y = j0 >> L; y <= (j1 >> L) && cov; y++) {
+                        for (int x = i0 >> L; x <= (i1 >> L); x++) {
+                            if (cmpZ >= midHiz[base + uint(y) * lw + uint(x)]) { cov = false; break; }
+                        }
+                    }
+                    if (cov) {
+                        if (pc.meta.z != 0u) atomicAdd(counts[5], 1u);
+                        return;
+                    }
+                }
+            }
+        }
+
+        // Phase 1 + 2: Front-to-back distance ring & LOD bucket (0=near LOD0, 1=mid LOD0, 2=LOD1, 3=LOD2)
+        uint ring = 0u;
+        if (instDist >= f.thinLodParams.w)      ring = 3u;
+        else if (instDist >= f.thinLodParams.z) ring = 2u;
+        else if (instDist >= f.thinRingParams.x) ring = 1u;
+
+        const uint cmdIdx = ring * f.limits.y + batchIdx;
+        const uint localSlot = atomicAdd(cmds[cmdIdx].instanceCount, 1u);
+        const uint outIdx = cmds[cmdIdx].firstInstance + localSlot;
+        if (localSlot < batch.texAndTufts.w && outIdx < cap) {
+            vis[outIdx].data = uvec4(batchIdx, globalTuftIdx, floatBitsToUint(fade), packHalf2x16(vec2(thinWiden, float(ring))));
+        }
+        if (pc.meta.z != 0u) {
+            const uint bucket = ((batch.geom.w & 4u) != 0u) ? 1u : 0u;
+            atomicAdd(counts[bucket], 1u);
+            atomicAdd(counts[2], 1u);
+            if (ring <= 1u) atomicAdd(counts[9], 1u);
+            else if (ring == 2u) atomicAdd(counts[10], 1u);
+            else atomicAdd(counts[11], 1u);
+        }
+    } else {
+        // Shadow cascade cull (never Hi-Z culled; commands pre-bound to LOD2 geometry when available)
+        float shadowFade = fade;
+        if (pc.shadowParams.x > 0.0) {
+            const float distSq = dot(relPos, relPos);
+            if (distSq > pc.shadowParams.x) return;
+            if (pc.shadowParams.z > 0.0) {
+                const float dist = sqrt(distSq);
+                const float reachFade = 1.0 - clamp((dist - pc.shadowParams.y) * pc.shadowParams.z, 0.0, 1.0);
+                shadowFade *= reachFade;
+                if (shadowFade <= 0.002) return;
+            }
+        }
+        // World-locked distance/density thinning for cached mid/far cascades (camera-rotation-invariant)
+        if (pc.shadowParams.w > 0.001) {
+            const float sDist = sqrt(max(dot(relPos, relPos), 0.0));
+            const float st = clamp((sDist - 400.0) / max(pc.shadowParams.y - 400.0, 800.0), 0.0, 1.0);
+            const float sKeep = 1.0 - pc.shadowParams.w * (st * st * (3.0 - 2.0 * st));
+            if (HashUnit3(ivec3(floor(inst.xyz * 0.25)) + ivec3(31, 71, 113)) >= sKeep) return;
+            thinWiden = max(thinWiden, clamp(inversesqrt(max(sKeep, 0.12)), 1.0, 2.15));
+        }
+
+        const vec4 sclip = vec4(
+            dot(pc.shadowVpRows[0].xyz, relPos) + pc.shadowVpRows[0].w,
+            dot(pc.shadowVpRows[1].xyz, relPos) + pc.shadowVpRows[1].w,
+            dot(pc.shadowVpRows[2].xyz, relPos) + pc.shadowVpRows[2].w,
+            dot(pc.shadowVpRows[3].xyz, relPos) + pc.shadowVpRows[3].w);
+        const float sw = max(abs(sclip.w), 1.0e-4);
+        const float pad = (pc.meta.w == 0u) ? 0.18 : 0.06;
+        if (abs(sclip.x) > sw + pad || abs(sclip.y) > sw + pad) return;
+
+        const uint localSlot = atomicAdd(cmds[batchIdx].instanceCount, 1u);
+        const uint outIdx = cmds[batchIdx].firstInstance + localSlot;
+        if (localSlot < batch.texAndTufts.w && outIdx < cap) {
+            vis[outIdx].data = uvec4(batchIdx, globalTuftIdx, floatBitsToUint(shadowFade), packHalf2x16(vec2(thinWiden, 0.0)));
+        }
+    }
+}

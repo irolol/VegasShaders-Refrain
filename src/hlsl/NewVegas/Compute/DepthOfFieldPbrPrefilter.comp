@@ -1,0 +1,212 @@
+// AAA PBR DOF Pass 1 (Vulkan Compute): CoC Calculation, Karis HDR Prefilter & Energy-Preserving Highlight Extraction.
+// One thread per half-res pixel (8x8 workgroups):
+//   - Evaluates exact thin-lens signed CoC for all 4 full-res pixels in the 2x2 block
+//   - Applies reversible HDR luminance expansion + Karis firefly-free prefilter
+//   - Outputs min/max depth & near/far CoC into i_cocDepth for hierarchical tile classification
+//   - When hybrid scatter is enabled (High / Cinematic), uses shared-memory 2x2 quad highlight merging
+//     so each 2x2 highlight block emits ONE energy-conserved sprite at its brightness centroid (4x fewer
+//     sprites, zero top-of-screen budget starvation, 4x lower scatter overdraw!), and SUBTRACTS the
+//     extracted energy from every contributing pixel in i_prefilter ONLY when accepted into SpriteBuf!
+#version 450
+#extension GL_GOOGLE_include_directive : enable
+#include "DepthOfFieldPbr.glsl"
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 1, binding = 0) uniform texture2D t_source;         // Full-res sharp scene
+layout(set = 1, binding = 1) uniform texture2D t_combinedDepth;  // CombineDepth R32F
+layout(set = 1, binding = 2) uniform texture2D t_vmDepth;        // Raw 1st-person ViewModel INTZ depth
+layout(set = 1, binding = 3, std430) readonly buffer FocusBuf {
+    PbrFocusData focusState;
+};
+layout(set = 1, binding = 4, rgba16f) writeonly uniform image2D i_prefilter; // Half-res HDR RGB (energy-conserved) + signed CoC
+layout(set = 1, binding = 5, rgba16f) writeonly uniform image2D i_cocDepth;  // (maxNearCoC, maxFarCoC, minDepthM, maxDepthM)
+layout(set = 1, binding = 6, r16f)    writeonly uniform image2D i_hlMask;    // Extracted HDR highlight mask (for Debug Mode 11)
+layout(set = 1, binding = 7, std430) buffer IndirectBuf {
+    uint vertexCount;
+    uint instanceCount;
+    uint firstVertex;
+    uint firstInstance;
+} indirect;
+layout(set = 1, binding = 8, std430) writeonly buffer SpriteBuf {
+    PbrBokehSprite sprites[];
+};
+
+shared vec4  s_extHdr[64];   // rgb = candidate extracted HDR energy, a = candidate extractF
+shared vec4  s_meta[64];     // x = peakLuma, y = outCoC, z = minDepth, w = 1 if active
+shared uint  s_accepted[16]; // 1 if this 2x2 quad's merged sprite was accepted into SpriteBuf
+
+void main() {
+    ivec2 h = ivec2(gl_GlobalInvocationID.xy);
+    uint lx = gl_LocalInvocationID.x;
+    uint ly = gl_LocalInvocationID.y;
+    uint lid = ly * 8u + lx;
+    uint quadIdx = (ly >> 1u) * 4u + (lx >> 1u);
+    bool inBounds = (h.x < int(pc.dimX) && h.y < int(pc.dimY));
+
+    vec3  outHdr   = vec3(0.0);
+    float outCoC   = 0.0;
+    float maxNear  = 0.0;
+    float maxFar   = 0.0;
+    float minDepth = 1.0e6;
+    float maxDepth = 0.0;
+    float peakLuma = 0.0;
+    float extractF = 0.0;
+    vec3  candExt  = vec3(0.0);
+    vec2  centerUV = (vec2(h) + 0.5) * u.halfRes.zw;
+
+    if (inBounds) {
+        float focusMeters = max(focusState.focusMeters, 0.15);
+        vec2 px = u.res.zw;
+        vec2 baseUV = (vec2(h) * 2.0 + 0.5) * px;
+
+        vec2 offs[4] = vec2[4](
+            vec2(0.0, 0.0),
+            vec2(px.x, 0.0),
+            vec2(0.0, px.y),
+            vec2(px.x, px.y)
+        );
+
+        vec3  cHdr[4];
+        float coc[4];
+        float depthM[4];
+
+        for (int i = 0; i < 4; i++) {
+            vec2 suv = clamp(baseUV + offs[i], vec2(0.0), vec2(1.0));
+            vec3 srgb = textureLod(sampler2D(t_source, PBR_POINT), suv, 0.0).rgb;
+            vec3 lin = max(linearize(max(srgb, vec3(0.0))), vec3(0.0));
+            cHdr[i] = PbrExpandHDR(lin);
+
+            float dUnits, vmUnits;
+            bool isVm;
+            PbrSampleDepth(t_combinedDepth, t_vmDepth, suv, dUnits, isVm, vmUnits);
+            coc[i] = PbrComputeSignedCoC(suv, dUnits, isVm, vmUnits, focusMeters);
+            depthM[i] = (isVm ? vmUnits : dUnits) * MetersPerUnit;
+
+            maxNear  = max(maxNear,  max(-coc[i], 0.0));
+            maxFar   = max(maxFar,   max( coc[i], 0.0));
+            minDepth = min(minDepth, depthM[i]);
+            maxDepth = max(maxDepth, depthM[i]);
+            peakLuma = max(peakLuma, luma(cHdr[i]));
+        }
+
+        // Karis anti-flicker luma weighting + field-similarity weighting
+        vec3  sumRGB   = vec3(0.0);
+        float sumW     = 0.0;
+        float sumCoC   = 0.0;
+        float fieldSum = 0.0;
+
+        for (int i = 0; i < 4; i++) {
+            float kw = PbrKarisWeight(cHdr[i]);
+            float fieldW = (maxNear > 0.5) ? (0.25 + saturate(-coc[i] / max(maxNear, 1.0))) :
+                           (maxFar  > 0.5) ? (0.25 + saturate( coc[i] / max(maxFar,  1.0))) : 1.0;
+            float w = kw * fieldW;
+            sumRGB   += cHdr[i] * w;
+            sumCoC   += coc[i] * fieldW;
+            sumW     += w;
+            fieldSum += fieldW;
+        }
+
+        outHdr = sumRGB / max(sumW, 1.0e-5);
+        outCoC = sumCoC / max(fieldSum, 1.0e-5);
+
+        // Candidate HDR highlight test (isolated bright out-of-focus lights/neon/glints)
+        float absCoC = abs(outCoC);
+        float thresh = max(u.hdr.y, 0.25);
+        if (FlagScatterEnabled() && u.hdr.z > 0.01 && absCoC >= 2.25 && peakLuma > thresh) {
+            float ringScale = u.res.y / 1080.0;
+            float neighLuma = 0.0;
+            for (int k = 0; k < 4; k++) {
+                float a = float(k) * 1.5707963 + 0.7853982;
+                vec2 d1 = vec2(cos(a), sin(a)) * (8.0 * ringScale) * px;
+                vec2 d2 = vec2(cos(a + 0.7853982), sin(a + 0.7853982)) * (16.0 * ringScale) * px;
+                vec3 n1 = PbrExpandHDR(linearize(max(textureLod(sampler2D(t_source, PBR_LINEAR), clamp(centerUV + d1, vec2(0.0), vec2(1.0)), 0.0).rgb, vec3(0.0))));
+                vec3 n2 = PbrExpandHDR(linearize(max(textureLod(sampler2D(t_source, PBR_LINEAR), clamp(centerUV + d2, vec2(0.0), vec2(1.0)), 0.0).rgb, vec3(0.0))));
+                neighLuma += luma(n1) + luma(n2);
+            }
+            neighLuma *= 0.125;
+
+            float bright   = saturate((peakLuma - thresh) / max(thresh * 0.75, 0.25));
+            float standOut = saturate((peakLuma - neighLuma * 1.25) / max(0.32 * peakLuma, 0.06));
+            float cocGate  = smoothstep(2.25, 4.5, absCoC);
+            float ef = bright * standOut * cocGate;
+            if (ef > 0.12) {
+                extractF = ef;
+                candExt  = outHdr * saturate(ef * 0.85);
+            }
+        }
+    }
+
+    s_extHdr[lid] = vec4(candExt, extractF);
+    s_meta[lid]   = vec4(peakLuma, outCoC, minDepth, (extractF > 0.0) ? 1.0 : 0.0);
+    if (lid < 16u) s_accepted[lid] = 0u;
+    barrier();
+
+    // Top-left lane of each 2x2 half-res quad merges qualifying candidates into ONE sprite!
+    if ((lx & 1u) == 0u && (ly & 1u) == 0u) {
+        uint base = ly * 8u + lx;
+        uint ids[4] = uint[4](base, base + 1u, base + 8u, base + 9u);
+        vec2 offs2[4] = vec2[4](vec2(0.0, 0.0), vec2(1.0, 0.0), vec2(0.0, 1.0), vec2(1.0, 1.0));
+
+        vec3  sumEnergy = vec3(0.0);
+        vec2  sumPos    = vec2(0.0);
+        float sumW      = 0.0;
+        float maxEF     = 0.0;
+        float bestLuma  = -1.0;
+        float bestCoC   = 0.0;
+        float bestDepth = 1.0e6;
+
+        for (int k = 0; k < 4; k++) {
+            vec4 eh = s_extHdr[ids[k]];
+            vec4 mt = s_meta[ids[k]];
+            if (mt.w > 0.5) {
+                float w = max(luma(eh.rgb), 1.0e-4);
+                sumEnergy += eh.rgb;
+                sumPos    += (vec2(h) + offs2[k] + 0.5) * w;
+                sumW      += w;
+                maxEF      = max(maxEF, eh.a);
+                bestDepth  = min(bestDepth, mt.z);
+                if (mt.x > bestLuma) {
+                    bestLuma = mt.x;
+                    bestCoC  = mt.y;
+                }
+            }
+        }
+
+        if (sumW > 1.0e-4) {
+            uint maxSpr = uint(max(u.quality.y * u.cameraDelta.w, 64.0));
+            if (indirect.instanceCount < maxSpr) {
+                uint slot = atomicAdd(indirect.instanceCount, 1u);
+                if (slot < maxSpr) {
+                    vec2 centroidHalf = sumPos / sumW;
+                    PbrBokehSprite s;
+                    s.posHalf   = centroidHalf;
+                    s.cocFull   = bestCoC;
+                    s.depthM    = bestDepth;
+                    s.energy    = sumEnergy * u.hdr.z;
+                    s.highlight = maxEF;
+                    s.screenUV  = centroidHalf * u.halfRes.zw;
+                    s.pad       = vec2(0.0);
+                    sprites[slot] = s;
+                    s_accepted[quadIdx] = 1u;
+                } else {
+                    atomicMin(indirect.instanceCount, maxSpr);
+                }
+            }
+        }
+    }
+    barrier();
+
+    if (!inBounds) return;
+
+    float hlVis = 0.0;
+    if (extractF > 0.0 && s_accepted[quadIdx] != 0u) {
+        // Strictly subtract only what was actually emitted into SpriteBuf (100% energy-conserving!)
+        outHdr = max(outHdr - candExt, vec3(0.0));
+        hlVis  = extractF;
+    }
+
+    imageStore(i_prefilter, h, vec4(outHdr, outCoC));
+    imageStore(i_cocDepth,  h, vec4(maxNear, maxFar, minDepth, maxDepth));
+    imageStore(i_hlMask,    h, vec4(hlVis, 0.0, 0.0, 0.0));
+}

@@ -1,0 +1,288 @@
+// GPU frustum + 2-pass Hi-Z occlusion culling for static opaque world meshes (1.9-gpuworld).
+//
+// Build:
+//   glslangValidator -V --target-env vulkan1.2 -o GpuWorldCullPass1.spv GpuWorldCull.comp
+//   glslangValidator -V --target-env vulkan1.2 -DPASS2 -o GpuWorldCullPass2.spv GpuWorldCull.comp
+#version 450
+#extension GL_GOOGLE_include_directive : enable
+#include "GpuWorldCommon.glsl"
+
+layout(local_size_x = 64) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer FrameBuf     { GpuWorldFrame f; };
+layout(set = 0, binding = 1, std430) readonly buffer InstancesBuf { GpuWorldInstance instances[]; };
+// Prev-frame linear-depth Hi-Z from Occlusion (Pass 1) OR current-frame reversed-Z MidHiz (Pass 2)
+layout(set = 0, binding = 2, std430) readonly buffer PrevHizBuf   { vec2 prevHiz[]; };
+layout(set = 0, binding = 3, std430) readonly buffer MidHizBuf    { float midHiz[]; };
+
+// Indirect region layout (stride = 20 bytes per DrawIndexedIndirectCmd):
+//   region 0: Pass 1 Opaque Back-culled      [0 .. cap-1]
+//   region 1: Pass 1 Opaque Two-sided        [cap .. 2*cap-1]
+//   region 2: Pass 2 Opaque Back-culled      [2*cap .. 3*cap-1]
+//   region 3: Pass 2 Opaque Two-sided        [3*cap .. 4*cap-1]
+//   region 4: Pass 1 Alpha Back-culled       [4*cap .. 5*cap-1]
+//   region 5: Pass 1 Alpha Two-sided         [5*cap .. 6*cap-1]
+//   region 6: Pass 2 Alpha Back-culled       [6*cap .. 7*cap-1]
+//   region 7: Pass 2 Alpha Two-sided         [7*cap .. 8*cap-1]
+layout(set = 0, binding = 4, std430) writeonly buffer IndirectBuf { DrawIndexedIndirectCmd cmds[]; };
+
+// counts[0] = p1OpaqueBack, counts[1] = p1OpaqueTwoSided, counts[2] = rejectedCount,
+// counts[3] = p2OpaqueBack, counts[4] = p2OpaqueTwoSided,
+// counts[5] = frustumCulled, counts[6] = p1HizOccluded, counts[7] = p2Dropped,
+// counts[8] = p1AlphaBack, counts[9] = p1AlphaTwoSided,
+// counts[10] = p2AlphaBack, counts[11] = p2AlphaTwoSided
+layout(set = 0, binding = 5, std430) buffer CountBuf   { uint counts[]; };
+layout(set = 0, binding = 6, std430) buffer RejectBuf  { uint rejected[]; };
+
+void TransformCorners(in GpuWorldInstance inst, out vec3 c[8]) {
+    const vec3 b0 = inst.bmin.xyz;
+    const vec3 b1 = inst.bmax.xyz;
+    const vec3 delta = (f.camWorldPos.w > 0.5 || f.outerDelta.w > 0.5) ? f.outerDelta.xyz : vec3(0.0);
+    for (int k = 0; k < 8; k++) {
+        const vec3 p = vec3(
+            (k & 1) != 0 ? b1.x : b0.x,
+            (k & 2) != 0 ? b1.y : b0.y,
+            (k & 4) != 0 ? b1.z : b0.z);
+        c[k] = vec3(
+            dot(inst.row0.xyz, p) + inst.row0.w,
+            dot(inst.row1.xyz, p) + inst.row1.w,
+            dot(inst.row2.xyz, p) + inst.row2.w) - delta;
+    }
+}
+
+void BuildHizCorners(in vec3 corners[8], out vec3 hizCorners[8], out float worldH, out float worldSpan) {
+    vec3 wmin = corners[0], wmax = corners[0];
+    for (int k = 1; k < 8; k++) {
+        wmin = min(wmin, corners[k]);
+        wmax = max(wmax, corners[k]);
+    }
+    const vec3 wext = wmax - wmin;
+    worldH = wext.z;
+    worldSpan = max(max(wext.x, wext.y), worldH);
+    const vec3 padMin = wmin - vec3(4.0);
+    const vec3 padMax = wmax + vec3(4.0, 4.0, worldH < 28.0 ? 16.0 : 4.0);
+    for (int k = 0; k < 8; k++) {
+        hizCorners[k] = vec3(
+            (k & 1) != 0 ? padMax.x : padMin.x,
+            (k & 2) != 0 ? padMax.y : padMin.y,
+            (k & 4) != 0 ? padMax.z : padMin.z);
+    }
+}
+
+void EmitCmd(uint instIdx, uint slotOffset, uint countSlot, uint cap) {
+    const GpuWorldInstance inst = instances[instIdx];
+    const uint local = atomicAdd(counts[countSlot], 1u);
+    if (local >= cap) {
+        atomicAdd(counts[7], 1u);
+        return;
+    }
+    DrawIndexedIndirectCmd cmd;
+    cmd.indexCount    = inst.geom.y;
+    cmd.instanceCount = 1u;
+    cmd.firstIndex    = inst.geom.x;
+    cmd.vertexOffset  = int(inst.geom.z);
+    cmd.firstInstance = instIdx;
+    cmds[slotOffset + local] = cmd;
+}
+
+void main() {
+    const uint gid = gl_GlobalInvocationID.x;
+    const uint instCount = uint(f.misc.x + 0.5);
+    const uint cap = uint(f.misc2.w + 0.5);
+
+#ifdef PASS2
+    const uint rejTotal = counts[2];
+    if (gid >= rejTotal || gid >= cap) return;
+    const uint idx = rejected[gid];
+    if (idx >= instCount) return;
+
+    const GpuWorldInstance inst = instances[idx];
+    if (inst.geom.y == 0u) return;
+    vec3 corners[8];
+    TransformCorners(inst, corners);
+    vec3 hizCorners[8];
+    float worldH, worldSpan;
+    BuildHizCorners(corners, hizCorners, worldH, worldSpan);
+
+    bool visible = (worldSpan < 40.0);
+    if (!visible) {
+        const float nearW = max(f.hizFwd.w, 1.0) * 0.5 + 1.0;
+        float umin = 1e9, umax = -1e9, vmin = 1e9, vmax = -1e9, zMaxRev = 0.0, minW = 1e30;
+        bool crossesNear = false;
+        for (int k = 0; k < 8; k++) {
+            const vec3 wp = hizCorners[k];
+            const vec4 clip = vec4(
+                dot(f.vpRows[0].xyz, wp) + f.vpRows[0].w,
+                dot(f.vpRows[1].xyz, wp) + f.vpRows[1].w,
+                dot(f.vpRows[2].xyz, wp) + f.vpRows[2].w,
+                dot(f.vpRows[3].xyz, wp) + f.vpRows[3].w);
+            if (clip.w <= nearW) { crossesNear = true; break; }
+            minW = min(minW, clip.w);
+            const float invW = 1.0 / clip.w;
+            const float u = (clip.x * invW * 0.5 + 0.5) * f.viewport.x + 0.5;
+            const float v = (-clip.y * invW * 0.5 + 0.5) * f.viewport.y + 0.5;
+            umin = min(umin, u); umax = max(umax, u);
+            vmin = min(vmin, v); vmax = max(vmax, v);
+            zMaxRev = max(zMaxRev, clamp(clip.z * invW, 0.0, 1.0));
+        }
+
+        visible = crossesNear || (minW < 300.0) || (worldH < 28.0 && minW < 2400.0);
+        if (!visible) {
+            const int gw = int(f.hizDim.z), gh = int(f.hizDim.w);
+            if (gw <= 0 || gh <= 0) {
+                visible = true;
+            } else {
+                int i0 = max(int(floor((umin - 2.0) * 0.125)), 0);
+                int i1 = min(int(floor((umax + 2.0) * 0.125)), gw - 1);
+                int j0 = max(int(floor((vmin - 2.0) * 0.125)), 0);
+                int j1 = min(int(floor((vmax + 2.0) * 0.125)), gh - 1);
+                if (i0 > i1 || j0 > j1) {
+                    visible = false;
+                } else {
+                    int L = 0;
+                    while (L < 5 && ((i1 >> L) - (i0 >> L) > 2 || (j1 >> L) - (j0 >> L) > 2)) L++;
+                    const uint base = f.curHizLvl[L].x, lw = f.curHizLvl[L].y;
+                    const float cmpZ = zMaxRev + 1.0e-4;
+                    bool cov = true;
+                    for (int y = j0 >> L; y <= (j1 >> L) && cov; y++) {
+                        for (int x = i0 >> L; x <= (i1 >> L); x++) {
+                            if (cmpZ >= midHiz[base + uint(y) * lw + uint(x)]) { cov = false; break; }
+                        }
+                    }
+                    visible = !cov;
+                }
+            }
+        }
+    }
+
+    if (visible) {
+        const bool twoSided = (inst.geom.w & GW_FLAG_TWO_SIDED) != 0u;
+        const bool needsDiscard = ((inst.geom.w & GW_FLAG_ALPHA_TEST) != 0u) || (abs(inst.bmax.w) < 0.999);
+        const uint region = (needsDiscard ? 6u : 2u) + (twoSided ? 1u : 0u);
+        const uint countSlot = (needsDiscard ? 10u : 3u) + (twoSided ? 1u : 0u);
+        EmitCmd(idx, region * cap, countSlot, cap);
+    }
+#else
+    if (gid >= instCount) return;
+    const GpuWorldInstance inst = instances[gid];
+    if (inst.geom.y == 0u) return;
+
+    vec3 corners[8];
+    TransformCorners(inst, corners);
+
+    bool needsDiscard = ((inst.geom.w & GW_FLAG_ALPHA_TEST) != 0u) || (abs(inst.bmax.w) < 0.999);
+    if (f.camWorldPos.w > 0.5) {
+        vec2 wminXY = corners[0].xy, wmaxXY = corners[0].xy;
+        for (int k = 1; k < 8; k++) {
+            wminXY = min(wminXY, corners[k].xy);
+            wmaxXY = max(wmaxXY, corners[k].xy);
+        }
+        const vec2 nearXY = clamp(vec2(0.0), wminXY, wmaxXY);
+        const float minDistXY = length(nearXY);
+        const float maxDistXY = length(max(abs(wminXY), abs(wmaxXY)));
+        const uint matCls = (inst.geom.w >> 8u) & 0xFu;
+        const bool isOuterGrass = ((inst.geom.w & GW_FLAG_SKINNED) == 0u) && ((inst.geom.w & GW_FLAG_OUTER_GRASS) != 0u);
+        const bool isOuterBush  = ((inst.geom.w & GW_FLAG_SKINNED) == 0u) && ((inst.geom.w & GW_FLAG_OUTER_BUSH) != 0u);
+        const bool isOuterWater = ((inst.geom.w & GW_FLAG_SKINNED) == 0u) && ((inst.geom.w & GW_FLAG_OUTER_WATER) != 0u);
+        float clipRad = 0.0;
+        float invFeath = 0.0;
+        if (matCls == 4u || isOuterWater) {
+            clipRad  = f.outerTerClip.x;
+            invFeath = f.outerTerClip.y;
+        } else if (isOuterGrass || isOuterBush) {
+            needsDiscard = true;
+            if (f.outerGrassFade.w <= 0.0) {
+                atomicAdd(counts[5], 1u);
+                return;
+            }
+            // UNOFFICIAL 2026-12-11 (12-10 off-work audit): a grass batch wholly inside the inner fade start is discarded pixel by
+            // pixel (GpuWorld.frag gIn = 0); skip it here instead. (Bushes have no inner fade.)
+            if (isOuterGrass && f.outerGrassFade.y > f.outerGrassFade.x && maxDistXY < f.outerGrassFade.x - 64.0) {
+                atomicAdd(counts[5], 1u);
+                return;
+            }
+            clipRad  = f.outerGrassFade.w;
+            invFeath = 1.0 / max(f.outerGrassFade.w - f.outerGrassFade.z, 1.0);
+        } else {
+            clipRad  = f.outerObjClip.x;
+            invFeath = f.outerObjClip.y;
+        }
+        if (clipRad > 0.0) {
+            if (minDistXY > clipRad + 64.0) {
+                atomicAdd(counts[5], 1u);
+                return;
+            }
+            const float feathWidth = 1.0 / max(invFeath, 1.0e-6);
+            if (maxDistXY > clipRad - feathWidth) {
+                needsDiscard = true;
+            }
+        }
+    }
+
+    // 1. Exact world-AABB 6-plane frustum test (conservative: only cull if all 8 corners outside same plane)
+    for (int p = 0; p < 6; p++) {
+        const vec4 pl = f.frustumPlanes[p];
+        bool allOut = true;
+        for (int k = 0; k < 8; k++) {
+            if (dot(pl.xyz, corners[k]) + pl.w >= -1.0) { allOut = false; break; }
+        }
+        if (allOut) {
+            atomicAdd(counts[5], 1u);
+            return;
+        }
+    }
+
+    // 2. Previous-frame Hi-Z occlusion test (mirrors Occlusion::GpuHizBuf)
+    bool occluded = false;
+    vec3 hizCorners[8];
+    float worldH, worldSpan;
+    BuildHizCorners(corners, hizCorners, worldH, worldSpan);
+    if (f.hizOrigin.w > 0.5 && worldSpan >= 40.0) {
+        const float zNear = max(f.hizFwd.w, 1.0) + 1.0;
+        float umin = 1e9, umax = -1e9, wmin = 1e9, wmax = -1e9, zmin = 1e30;
+        bool zOk = true;
+        for (int k = 0; k < 8; k++) {
+            const vec3 q = hizCorners[k] + f.hizOrigin.xyz;
+            const float z = dot(q, f.hizFwd.xyz);
+            if (z < zNear) { zOk = false; break; }
+            const float iz = 1.0 / z;
+            const float u = dot(q, f.hizSide.xyz) * iz + f.hizSide.w;
+            const float w = dot(q, f.hizUp.xyz) * iz + f.hizUp.w;
+            umin = min(umin, u); umax = max(umax, u);
+            wmin = min(wmin, w); wmax = max(wmax, w);
+            zmin = min(zmin, z);
+        }
+        if (zOk && zmin >= 300.0 && !(worldH < 28.0 && zmin < 2400.0) &&
+            umin >= 0.0 && umax <= f.hizDim.x && wmin >= 0.0 && wmax <= f.hizDim.y) {
+            const int w0 = int(f.hizDim.x), h0 = int(f.hizDim.y);
+            int i0 = max(int(floor(umin - 1.0)), 0), i1 = min(int(floor(umax + 1.0)), w0 - 1);
+            int j0 = max(int(floor(wmin - 1.0)), 0), j1 = min(int(floor(wmax + 1.0)), h0 - 1);
+            int L = 0;
+            while (L < 5 && ((i1 >> L) - (i0 >> L) > 2 || (j1 >> L) - (j0 >> L) > 2)) L++;
+            const uint base = f.prevHizLvl[L].x, lw = f.prevHizLvl[L].y;
+            const float limit = zmin - (20.0 + zmin * 0.01);
+            bool cov = true;
+            for (int y = j0 >> L; y <= (j1 >> L) && cov; y++) {
+                for (int x = i0 >> L; x <= (i1 >> L); x++) {
+                    if (!(prevHiz[base + uint(y) * lw + uint(x)].x < limit)) { cov = false; break; }
+                }
+            }
+            occluded = cov;
+        }
+    }
+
+    if (occluded) {
+        atomicAdd(counts[6], 1u);
+        if (f.misc2.z > 0.5) {
+            const uint r = atomicAdd(counts[2], 1u);
+            if (r < cap) rejected[r] = gid;
+        }
+        return;
+    }
+
+    const bool twoSided = (inst.geom.w & GW_FLAG_TWO_SIDED) != 0u;
+    const uint region = (needsDiscard ? 4u : 0u) + (twoSided ? 1u : 0u);
+    const uint countSlot = (needsDiscard ? 8u : 0u) + (twoSided ? 1u : 0u);
+    EmitCmd(gid, region * cap, countSlot, cap);
+#endif
+}

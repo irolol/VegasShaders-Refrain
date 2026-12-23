@@ -1,0 +1,81 @@
+# UNOFFICIAL 2026-10-26: compile-time variants of Vulkan pass shaders (tools/nvr-dxvk/compile-compute.sh): <frag> <name suffix> <defines>.
+# Each line becomes <frag>-<suffix>.spv. The C++ asks for the variant first and falls back to the generic <frag>.spv.
+# VolumetricFog: the D3D9 techniques' uniform bools + PHYSICAL_SKY_ON (VolumetricFog.glsl FOG_VARIANT). Looks: modern, legacy, classic.
+VolumetricFogEstimate l0c0i0p0 -DFOG_VARIANT -DFOG_MODE=0 -DFOG_LEGACY=0 -DFOG_CLASSIC=0 -DFOG_INTERIOR=0 -DFOG_PHYSICAL=0
+VolumetricFogEstimate l0c0i1p0 -DFOG_VARIANT -DFOG_MODE=0 -DFOG_LEGACY=0 -DFOG_CLASSIC=0 -DFOG_INTERIOR=1 -DFOG_PHYSICAL=0
+VolumetricFogEstimate l1c0i0p0 -DFOG_VARIANT -DFOG_MODE=0 -DFOG_LEGACY=1 -DFOG_CLASSIC=0 -DFOG_INTERIOR=0 -DFOG_PHYSICAL=0
+VolumetricFogEstimate l1c0i1p0 -DFOG_VARIANT -DFOG_MODE=0 -DFOG_LEGACY=1 -DFOG_CLASSIC=0 -DFOG_INTERIOR=1 -DFOG_PHYSICAL=0
+VolumetricFogEstimate l0c1i0p0 -DFOG_VARIANT -DFOG_MODE=0 -DFOG_LEGACY=0 -DFOG_CLASSIC=1 -DFOG_INTERIOR=0 -DFOG_PHYSICAL=0
+VolumetricFogEstimate l0c1i1p0 -DFOG_VARIANT -DFOG_MODE=0 -DFOG_LEGACY=0 -DFOG_CLASSIC=1 -DFOG_INTERIOR=1 -DFOG_PHYSICAL=0
+VolumetricFogApply m0l0c0p0 -DFOG_VARIANT -DFOG_MODE=0 -DFOG_LEGACY=0 -DFOG_CLASSIC=0 -DFOG_INTERIOR=0 -DFOG_PHYSICAL=0
+VolumetricFogApply m0l1c0p0 -DFOG_VARIANT -DFOG_MODE=0 -DFOG_LEGACY=1 -DFOG_CLASSIC=0 -DFOG_INTERIOR=0 -DFOG_PHYSICAL=0
+VolumetricFogApply m0l0c1p0 -DFOG_VARIANT -DFOG_MODE=0 -DFOG_LEGACY=0 -DFOG_CLASSIC=1 -DFOG_INTERIOR=0 -DFOG_PHYSICAL=0
+VolumetricFogApply m1l0c0p0 -DFOG_VARIANT -DFOG_MODE=1 -DFOG_LEGACY=0 -DFOG_CLASSIC=0 -DFOG_INTERIOR=0 -DFOG_PHYSICAL=0
+VolumetricFogApply m1l1c0p0 -DFOG_VARIANT -DFOG_MODE=1 -DFOG_LEGACY=1 -DFOG_CLASSIC=0 -DFOG_INTERIOR=0 -DFOG_PHYSICAL=0
+VolumetricFogApply m1l0c1p0 -DFOG_VARIANT -DFOG_MODE=1 -DFOG_LEGACY=0 -DFOG_CLASSIC=1 -DFOG_INTERIOR=0 -DFOG_PHYSICAL=0
+VolumetricFogApply m2l0c0p0 -DFOG_VARIANT -DFOG_MODE=2 -DFOG_LEGACY=0 -DFOG_CLASSIC=0 -DFOG_INTERIOR=0 -DFOG_PHYSICAL=0
+VolumetricFogApply m2l1c0p0 -DFOG_VARIANT -DFOG_MODE=2 -DFOG_LEGACY=1 -DFOG_CLASSIC=0 -DFOG_INTERIOR=0 -DFOG_PHYSICAL=0
+VolumetricFogApply m2l0c1p0 -DFOG_VARIANT -DFOG_MODE=2 -DFOG_LEGACY=0 -DFOG_CLASSIC=1 -DFOG_INTERIOR=0 -DFOG_PHYSICAL=0
+VolumetricFogApply m3l0c0p0 -DFOG_VARIANT -DFOG_MODE=3 -DFOG_LEGACY=0 -DFOG_CLASSIC=0 -DFOG_INTERIOR=0 -DFOG_PHYSICAL=0
+VolumetricFogApply m4l0c0p0 -DFOG_VARIANT -DFOG_MODE=4 -DFOG_LEGACY=0 -DFOG_CLASSIC=0 -DFOG_INTERIOR=0 -DFOG_PHYSICAL=0
+VolumetricFogApply m4l1c0p0 -DFOG_VARIANT -DFOG_MODE=4 -DFOG_LEGACY=1 -DFOG_CLASSIC=0 -DFOG_INTERIOR=0 -DFOG_PHYSICAL=0
+VolumetricFogApply m4l0c1p0 -DFOG_VARIANT -DFOG_MODE=4 -DFOG_LEGACY=0 -DFOG_CLASSIC=1 -DFOG_INTERIOR=0 -DFOG_PHYSICAL=0
+VolumetricFogEstimate l0c0i0p1 -DFOG_VARIANT -DFOG_MODE=0 -DFOG_LEGACY=0 -DFOG_CLASSIC=0 -DFOG_INTERIOR=0 -DFOG_PHYSICAL=1
+VolumetricFogEstimate l0c0i1p1 -DFOG_VARIANT -DFOG_MODE=0 -DFOG_LEGACY=0 -DFOG_CLASSIC=0 -DFOG_INTERIOR=1 -DFOG_PHYSICAL=1
+VolumetricFogEstimate l1c0i0p1 -DFOG_VARIANT -DFOG_MODE=0 -DFOG_LEGACY=1 -DFOG_CLASSIC=0 -DFOG_INTERIOR=0 -DFOG_PHYSICAL=1
+VolumetricFogEstimate l1c0i1p1 -DFOG_VARIANT -DFOG_MODE=0 -DFOG_LEGACY=1 -DFOG_CLASSIC=0 -DFOG_INTERIOR=1 -DFOG_PHYSICAL=1
+VolumetricFogEstimate l0c1i0p1 -DFOG_VARIANT -DFOG_MODE=0 -DFOG_LEGACY=0 -DFOG_CLASSIC=1 -DFOG_INTERIOR=0 -DFOG_PHYSICAL=1
+VolumetricFogEstimate l0c1i1p1 -DFOG_VARIANT -DFOG_MODE=0 -DFOG_LEGACY=0 -DFOG_CLASSIC=1 -DFOG_INTERIOR=1 -DFOG_PHYSICAL=1
+VolumetricFogApply m0l0c0p1 -DFOG_VARIANT -DFOG_MODE=0 -DFOG_LEGACY=0 -DFOG_CLASSIC=0 -DFOG_INTERIOR=0 -DFOG_PHYSICAL=1
+VolumetricFogApply m0l1c0p1 -DFOG_VARIANT -DFOG_MODE=0 -DFOG_LEGACY=1 -DFOG_CLASSIC=0 -DFOG_INTERIOR=0 -DFOG_PHYSICAL=1
+VolumetricFogApply m0l0c1p1 -DFOG_VARIANT -DFOG_MODE=0 -DFOG_LEGACY=0 -DFOG_CLASSIC=1 -DFOG_INTERIOR=0 -DFOG_PHYSICAL=1
+VolumetricFogApply m1l0c0p1 -DFOG_VARIANT -DFOG_MODE=1 -DFOG_LEGACY=0 -DFOG_CLASSIC=0 -DFOG_INTERIOR=0 -DFOG_PHYSICAL=1
+VolumetricFogApply m1l1c0p1 -DFOG_VARIANT -DFOG_MODE=1 -DFOG_LEGACY=1 -DFOG_CLASSIC=0 -DFOG_INTERIOR=0 -DFOG_PHYSICAL=1
+VolumetricFogApply m1l0c1p1 -DFOG_VARIANT -DFOG_MODE=1 -DFOG_LEGACY=0 -DFOG_CLASSIC=1 -DFOG_INTERIOR=0 -DFOG_PHYSICAL=1
+VolumetricFogApply m2l0c0p1 -DFOG_VARIANT -DFOG_MODE=2 -DFOG_LEGACY=0 -DFOG_CLASSIC=0 -DFOG_INTERIOR=0 -DFOG_PHYSICAL=1
+VolumetricFogApply m2l1c0p1 -DFOG_VARIANT -DFOG_MODE=2 -DFOG_LEGACY=1 -DFOG_CLASSIC=0 -DFOG_INTERIOR=0 -DFOG_PHYSICAL=1
+VolumetricFogApply m2l0c1p1 -DFOG_VARIANT -DFOG_MODE=2 -DFOG_LEGACY=0 -DFOG_CLASSIC=1 -DFOG_INTERIOR=0 -DFOG_PHYSICAL=1
+VolumetricFogApply m3l0c0p1 -DFOG_VARIANT -DFOG_MODE=3 -DFOG_LEGACY=0 -DFOG_CLASSIC=0 -DFOG_INTERIOR=0 -DFOG_PHYSICAL=1
+VolumetricFogApply m4l0c0p1 -DFOG_VARIANT -DFOG_MODE=4 -DFOG_LEGACY=0 -DFOG_CLASSIC=0 -DFOG_INTERIOR=0 -DFOG_PHYSICAL=1
+VolumetricFogApply m4l1c0p1 -DFOG_VARIANT -DFOG_MODE=4 -DFOG_LEGACY=1 -DFOG_CLASSIC=0 -DFOG_INTERIOR=0 -DFOG_PHYSICAL=1
+VolumetricFogApply m4l0c1p1 -DFOG_VARIANT -DFOG_MODE=4 -DFOG_LEGACY=0 -DFOG_CLASSIC=1 -DFOG_INTERIOR=0 -DFOG_PHYSICAL=1
+# SMAA's edge detection: the five D3D9 techniques (SMAAEdges.frag pc.mode).
+SMAAEdges m0 -DSMAA_EDGE_MODE=0
+SMAAEdges m1 -DSMAA_EDGE_MODE=1
+SMAAEdges m2 -DSMAA_EDGE_MODE=2
+SMAAEdges m3 -DSMAA_EDGE_MODE=3
+SMAAEdges m4 -DSMAA_EDGE_MODE=4
+# AmbientOcclusion's estimate: PackedEstimate / GTAOEstimate (AmbientOcclusion.glsl pc.gtaoEstimate).
+AmbientOcclusionEstimate g0 -DAO_GTAO=0
+AmbientOcclusionEstimate g1 -DAO_GTAO=1
+# PointShadows: merged / batch (AddShadowedLamps) / half-resolution mask (PointShadows.frag pc.mode).
+PointShadows m0 -DPOINT_SHADOW_MODE=0
+PointShadows m1 -DPOINT_SHADOW_MODE=1
+PointShadows m2 -DPOINT_SHADOW_MODE=2
+# TEST 2026-10-26 (NvrDxvkTestSuffix x / y / z / e): the merged pass without its cube map reads / its eleven shadowed lamps /
+# its other lamps / anything but the depth and normal reads, to see what the pass's time is made of (not for play).
+PointShadows m0x -DPOINT_SHADOW_MODE=0 -DPS_TEST_NO_CUBES
+PointShadows m0y -DPOINT_SHADOW_MODE=0 -DPS_TEST_NO_SHADOWED
+PointShadows m0z -DPOINT_SHADOW_MODE=0 -DPS_TEST_NO_LAMPS
+PointShadows m0e -DPOINT_SHADOW_MODE=0 -DPS_TEST_EMPTY
+SunShadowsApply c1 -DCHARACTER_SHADOW_MAP=1
+# TEST 2026-10-26 (NvrDxvkTestSuffix n / s / k / f): the desert's fog estimate without its noise reads / shadow visibility / sky colour / all three
+VolumetricFogEstimate l0c0i0p1n -DFOG_VARIANT -DFOG_MODE=0 -DFOG_LEGACY=0 -DFOG_CLASSIC=0 -DFOG_INTERIOR=0 -DFOG_PHYSICAL=1 -DFOG_TEST_NO_NOISE
+VolumetricFogEstimate l0c0i0p1s -DFOG_VARIANT -DFOG_MODE=0 -DFOG_LEGACY=0 -DFOG_CLASSIC=0 -DFOG_INTERIOR=0 -DFOG_PHYSICAL=1 -DFOG_TEST_NO_SHADOW
+VolumetricFogEstimate l0c0i0p1k -DFOG_VARIANT -DFOG_MODE=0 -DFOG_LEGACY=0 -DFOG_CLASSIC=0 -DFOG_INTERIOR=0 -DFOG_PHYSICAL=1 -DFOG_TEST_NO_SKY
+VolumetricFogEstimate l0c0i0p1f -DFOG_VARIANT -DFOG_MODE=0 -DFOG_LEGACY=0 -DFOG_CLASSIC=0 -DFOG_INTERIOR=0 -DFOG_PHYSICAL=1 -DFOG_TEST_NO_NOISE -DFOG_TEST_NO_SHADOW -DFOG_TEST_NO_SKY
+# UNOFFICIAL 2026-10-27 (deep/fork2-ssgi) [Shaders.AmbientLight.Main] ComputeGI: Estimate with the bounce light (the GI pass) at
+# ComputeGIQuality 0 / 1 / 2 (slices x steps: 2 x 4 = Estimate's own 16 taps, 3 x 6 = 36, 4 x 8 = 64; loaded by name, not through
+# NvrDxvkVariants), and AmbientLight's apply with the bounce light added (effects/AmbientLight.cpp ExtGIEstimate*, ExtGIApply).
+AmbientLightEstimate gi0 -DNVR_GI -DGI_SLICES=2 -DGI_STEPS=4
+AmbientLightEstimate gi1 -DNVR_GI -DGI_SLICES=3 -DGI_STEPS=6
+AmbientLightEstimate gi2 -DNVR_GI -DGI_SLICES=4 -DGI_STEPS=8
+AmbientLightApply gi -DNVR_GI_APPLY
+# UNOFFICIAL 2026-11-15 (rt-denoise-inputs, docs/next/RT-DENOISE-INPUTS.md): test-only switches of [Main.Main.RayTracing], each its own .spv so the
+# plain pass stays byte for byte as before. PTDenoiseConfidence / GIDenoiseConfidence: the RGB temporal pass reading the 1/5-size history
+# confidence (RtDenoiseConfidence.frag). RRMirrorMotion: DLSS RR's guide pass writing the virtual point's motion at flat path-traced mirrors.
+RtDenoiseTemporalRgb conf -DNVR_CONFIDENCE
+DlssRRGuides mirror -DNVR_RR_MIRROR_MOTION
+DeferredLamps fast -DDL_FAST_PATH
+DeferredSun fast -DDS_FAST_PATH
+AmbientLightApply gi-fast -DNVR_GI_APPLY -DAL_FAST_PATH

@@ -1,0 +1,3642 @@
+
+[_Main]
+
+[_Main.CameraMode]
+
+[_Main.CameraMode.Main]
+ChasingFirst = false
+ChasingThird = false
+Crosshair = 0
+Enabled = false
+FoV = 90.0
+
+[_Main.CameraMode.Positioning]
+AimingOffsetX = -1.0
+AimingOffsetY = 15.0
+AimingOffsetZ = 4.5
+DialogOffsetX = -50.0
+DialogOffsetY = -50.0
+DialogOffsetZ = 10.0
+OffsetX = 0.0
+OffsetY = 15.0
+OffsetZ = 5.0
+
+[_Main.Develop]
+
+[_Main.Develop.Main]
+CrashTest = 0
+DebugMode = false
+DebugVar1 = 0.0
+DebugVar2 = 0.0
+DebugVar3 = 0.0
+DebugVar4 = 0.0
+FailShaders = ""
+FlashSelfTestEffect = "VolumetricLight"
+FlashSelfTestEvery = 0
+FrameJournal = false
+GpuDebugLabels = false
+RenderDocCaptureFrames = 1
+RenderDocCaptureKey = 0
+RtAtlasSlotCap = 0
+ShaderSlotCapOverride = 0
+StallTest = 0
+TargetInventory = false
+TraceShaders = 25
+
+[_Main.Develop.PerformanceProbe]
+AutosaveSeconds = 60.0
+FrameCsvMaxMB = 64
+LiveHud = true
+LiveKey = 88
+LiveKeyShift = true
+LiveRequest = 0
+LiveSampleHz = 500
+MaxSpikes = 200
+NearDepth = 8
+SpikeMs = 33.4
+
+[_Main.Develop.PixelInspector]
+Enabled = false
+LogEvery = 0
+X = 960
+Y = 540
+
+[_Main.Develop.ShaderCounters]
+ReflectionsHiZ = false
+
+
+[_Main.FlyCam]
+
+[_Main.FlyCam.Main]
+Enabled = true
+KeyAdd = 78
+KeySubtract = 74
+ScrollMultiplier = 2.0
+StepValue = 1.0
+
+
+[_Main.FrameRate]
+
+[_Main.FrameRate.SmartControl]
+FlowControl = -0.5
+SmartControl = false
+SmartControlFPS = 60
+
+[_Main.FrameRate.Stuttering]
+BackgroundThreadPriority = 5
+SmartBackgroundProcess = false
+
+
+[_Main.Main]
+
+[_Main.Main.Misc]
+ActorsInOnePass = false
+AssetHelper = true
+BeatDetect = false
+BlendedLayerFix = true
+CasterView = 0
+ClusteredLamps = 0
+DxvkAdapterNameFromPrefs = true
+DxvkCompilerThreads = 3
+DxvkDescriptorHeapOff = true
+DxvkPresentInterval = -1
+DxvkSkipUnusedIcd = true
+FlashDetect = false
+FlashStages = 1
+GBufferCensus = 0
+GBufferCensusEvery = 10.0
+GBufferCensusMerge = 0
+GameShaderPairCheck = true
+GameShaderPairRepair = true
+HDRScreenshot = false
+HistoryWatch = false
+IgnorePluginConflicts = false
+LampCapsCensus = 0
+LampCapsStats = 0
+LampReachMargin = 16.0
+LampTableCheck = false
+LampsDepthFirst = 0
+LampsDepthFirstCount = 0
+LampsDepthFirstMinLamps = 0
+LampsInOnePass = false
+LandAllLamps = false
+LightCommonLamps = true
+LockpickEffects = false
+ManyLampsGlow = true
+ManyLampsOnePass = true
+MoreLampsPerObject = true
+ParityCount = 3
+ParityFrames = 64
+ParityKey = "Live"
+ParitySection = "Shaders.ShadowsInteriors.Deferred"
+ParityTest = false
+PbrPopLog = 0
+PbrPopSpecLODEnd = 0.0
+PresetManagerEnabled = false
+PresetOldDefaults = false
+RenderEffects = true
+RenderPreTonemapping = true
+RenderScaleGuard = true
+ReplaceIntro = false
+RetryFailedEffects = true
+ScreenshotKey = 87
+ShaderFallback = true
+SpecularLODPasses = false
+
+[_Main.Main.Performance]
+AmbientLightBlurCompute = false
+AmbientLightSmoothCompute = false
+ArrivalSampler = 0
+AvgLumaCompute = true
+AvgLumaComputeCheck = 0
+BatchBoneUploads = true
+CasterListCache = false
+ChainUsesGameTexture = true
+CompositeApply = true
+CubeFaceCopySkip = true
+CubeFaceCopySkipCheck = 0
+CubeFaceViewCull = true
+CubeFaceViewCullCheck = 0
+EffectNoPreshaders = false
+FastCasterHash = true
+FastConstantMapSort = true
+FogReferenceTest = 0
+FrameChain = true
+GpuDrivenWorld = true
+GpuDrivenWorldDebug = 0
+GpuDrivenWorldOuterGrassRing = 0
+GpuDrivenWorldOuterRing = 9
+GpuDrivenWorldOuterTexMax = 1024
+GpuDrivenWorldRing0 = true
+GpuDrivenWorldRing0Bypass = true
+GpuDrivenWorldTwoPass = true
+GrassTiming = 0
+HiddenObjectCulling = true
+HiddenObjectCullingMaxAge = 4
+IOWorker2 = 1
+InteriorShadowFold = true
+InteriorShadowFoldCheck = 0
+InteriorShadowFoldRound = 0
+LampMaskScissor = true
+LampMaskScissorCheck = 0
+LampPassOrderLog = 0
+LampScissor = true
+LampScissorExact = true
+LeanHooks = true
+MenuHiddenLean = true
+MenuSceneGuard = true
+MergeCopies = 0
+MergedDepthNormals = false
+NewEffectCompiler = true
+NvrDxvkAmbientLight = true
+NvrDxvkClouds = true
+NvrDxvkDeferred = true
+NvrDxvkDisplacement = false
+NvrDxvkKeepD3D9 = ""
+NvrDxvkMixCheck = false
+NvrDxvkPasses = true
+NvrDxvkReplacements = false
+NvrDxvkStencil = true
+NvrDxvkTestSuffix = ""
+NvrDxvkVariants = true
+NvrSm6Shaders = false
+Occlusion = 1
+OcclusionDebug = 0
+OcclusionWorker = true
+ParallelShaderCompile = true
+PassSort = 0
+PortalVisibilityCulling = true
+PreDecodeCache = true
+ReShadeBeforeHUD = true
+ReShadeDepthCheck = 0
+ReShadeDepthCompat = false
+ReShadeDepthNearRemap = true
+ReShadeGameValues = true
+ReShadeMenuGuard = false
+ReShadeMenuGuardEffects = ""
+ReShadeMenuGuardVATS = false
+ReShadeNVRDepth = true
+ReShadeUnderNVRMenu = true
+SettingsCache = true
+ShaderCompileThreads = 0
+ShaderWarmUp2 = 0
+ShaderWarmUp2BudgetMs = 150
+ShaderWarmUp2MinMs = 0.0
+SkinnedShadowFaceTest = true
+SkipIdentityExposure = true
+SkipRedundantConstants = true
+SkyOnWorker = true
+SkyOnWorkerCheck = 0
+SlimDepthBuffer = true
+TargetReleaseSeconds = 0.0
+TextureOffload = false
+TextureOffloadMinDim = 1024
+TrimLampPasses = true
+WorldSceneGuard = true
+
+[_Main.Main.Precipitations]
+RemovePrecipitations = false
+
+[_Main.Main.Quality]
+BackDepth = false
+BackDepthDistance = 1500.0
+CapturedBlendedAlpha = true
+CapturedBumpNormals = true
+CapturedCoverage = true
+CapturedGrass = true
+CapturedGrassColour = 1.0
+CapturedGrassNormals = true
+CapturedGrassPlant = false
+CapturedGrassSaturation = 1.0
+CapturedGrassShade = 1.0
+CapturedGrassTint = 1.0
+CapturedLeaves = true
+CapturedNormalsLeanHook = true
+DeferredADFog = false
+DeferredALAlbedo = false
+DeferredALAlbedoGain = 1.0
+DeferredBulletHoles = false
+DeferredBumpedNormals = true
+DeferredDecals = true
+DeferredDepthProbe = 0
+DeferredEnvFade = true
+DeferredEyes = false
+DeferredFirstPerson = true
+DeferredFirstPersonBodycam = true
+DeferredFirstPersonFlashlight = true
+DeferredFirstPersonLive = true
+DeferredFoliageLamps = false
+DeferredHair = true
+DeferredHairLive = true
+DeferredRRGuides = false
+DeferredReflections = false
+DeferredRendererLive = true
+DeferredRtSunFirst = true
+DeferredSheen = 0.0
+DeferredSkin = true
+DeferredSkinAD = true
+DeferredSkinBlur = true
+DeferredSkinLive = true
+DeferredSkinSSS = 2
+DeferredStandalone = true
+DeferredTiledLight = true
+DeferredTransparents = 1
+DeferredWetLampFilm = true
+DeferredWetness = true
+DistantLand = 0
+DistantLandSuppressVanilla = 0
+FirstPersonNativeDebug = 0
+FirstPersonNativeSamples = 4
+FirstPersonNativeScale = false
+GBufferView = 0
+GearWeather = false
+GearWeatherDebug = 0
+GearWeatherForce = 0
+GearWeatherFrost = 1.0
+GearWeatherMud = 1.0
+GearWeatherSand = 1.0
+GearWeatherScale = 3.0
+GearWeatherSkin = 0.5
+GearWeatherSpeed = 1.0
+GearWeatherStrength = 1.0
+GearWeatherWet = 1.0
+MaterialBufferCheckEvery = 0
+MaterialBufferSkin = true
+MaterialSSS = 0
+MaxQuality = false
+MsaaEdgeDebugView = 0
+MsaaEdgeFix = true
+ObjectMotion = true
+ObjectMotionIdentity = true
+ObjectMotionSkipCameraFollow = true
+SharedDrawState = true
+SharedNoise = true
+SmoothNormals = 0
+UnifiedReflections = true
+
+[_Main.Main.RayTracing]
+ActorFlushPerSpace = true
+ActorRadius = 3000.0
+ActorRebuildInterval = 16
+ActorStillSkip = false
+ActorStillThreshold = 0.05
+ActorUpdateInterval = 1
+Actors = true
+AlbedoDetail = 128
+AlphaDetail = 256
+AlphaTested = true
+ArenaMB = 32
+AtlasPipelineRetry = 600
+AtlasSlotReuse = true
+BlendedHair = true
+BuildNearRadius = 2048.0
+BuildTrianglesPerFrame = 0
+Compact = false
+CullSmallAngle = 0.0
+Decals = true
+DenoiseBackbone = false
+DenoiseMaxHistorySeconds = 0.0
+DenoiseTimeBased = true
+DisplaceMaxSplit = 8
+DisplaceMaxTriangles = 262144
+DisplaceRefresh = 32.0
+DisplaceSpacing = 16.0
+DisplaceTextureRelease = true
+DisplaceTrianglesPerFrame = 2000000
+Displacement = true
+FaceMorphRadius = 800.0
+FaceMorphs = true
+FarLandLOD = true
+FarObjectLOD = true
+FarRadius = 40000
+FirstPersonBody = true
+GIDenoiseConfidence = 2.5
+GlowTextures = true
+Grass = true
+GrassMaxTufts = 8192
+GrassRadius = 1500.0
+HelperGpuPriority = 1
+HelperRestarts = 0
+HelperWait = 1
+HitTextures = true
+IdleStopMinutes = 5.0
+LeafCards = 0
+LeafCardsOpaque = false
+NormalTextures = false
+OpacityMicromaps = true
+OverlapExchange = 0
+PTAlbedoCoverage = true
+PTAlbedoGamma = true
+PTAllLamps = -1
+PTAmbient = 0.0
+PTBlendedLayer = 0
+PTBounceAlpha = 1
+PTBounceDistance = 0
+PTBounceHalf = -1
+PTBounceLights = 0
+PTBounceRoughen = -1
+PTBounces = 4
+PTBumpDetail = 1.0
+PTBumpNormals = true
+PTCacheCell = 8
+PTCacheEntriesLog2 = 20
+PTCacheMaxAge = 120
+PTCacheMaxFrames = 8
+PTCacheMaxSamples = 256
+PTCacheMinSamples = 8
+PTCacheShort = 0
+PTClamp = 0.0
+PTClothSheen = 0.5
+PTContactLength = 24.0
+PTContactShadows = 1.0
+PTDebugView = 0
+PTDenoise = false
+PTDenoiseAntiFirefly = -1
+PTDenoiseAntiLag = 3.0
+PTDenoiseCeiling = 200
+PTDenoiseClamp = 0.0
+PTDenoiseConfidence = 0.0
+PTDenoiseFireflyK = 2.0
+PTDenoiseFireflySpread = 4
+PTDenoiseGuide = 0.35
+PTDenoiseHistory = 32
+PTDenoiseHistoryFix = 3.0
+PTDenoiseIterations = 2
+PTDenoiseMeanVariance = 2.0
+PTDenoiseMirrorHistory = 12.0
+PTDenoiseMirrorSurface = 0.1
+PTDenoiseMovingHistory = 8
+PTDenoiseObjectMotion = true
+PTDenoisePeopleHistory = 4.0
+PTDenoiseSigma = 1.0
+PTDenoiseSplit = true
+PTDenoiseSplitSun = true
+PTDenoiseUnderRr = 0
+PTDenoiseVirtual = true
+PTDetail = 1.0
+PTDetailEdge = 2.0
+PTDetailRadius = 4.0
+PTEarlyLook = 0
+PTEmissive = -1
+PTEmissiveCut = 0.02
+PTEmissiveFloor = 0.0
+PTEmissiveHits = 0
+PTEmissiveMax = 64
+PTEmissiveRoulette = 0.0
+PTEmissiveTriangles = 65536
+PTExposure = 1.0
+PTFarBlend = true
+PTFarBlendShadows = false
+PTFarBlendWidth = 0.2
+PTFarMatch = 0
+PTFarMatchLimit = 2.0
+PTFarMatchReach = 0.5
+PTFarView = 0
+PTFlashOwnPixels = true
+PTFlashRasterShape = false
+PTFoliage = 0.4
+PTGameFog = 1.0
+PTGameLamps = 4
+PTGlass = 2
+PTGlassSurface = 1.0
+PTGlassTint = 0.5
+PTGlow = 1.0
+PTGlowFromFrame = true
+PTGlowLights = false
+PTGlowTexel = 0.02
+PTGrassOwnPixel = true
+PTHairOverSky = true
+PTIndirectClamp = 0
+PTLampFalloff = 0
+PTLampGain = 1.6
+PTLastBounce = -1
+PTLastSky = -1
+PTLightGrid = true
+PTLightGridMinLamps = 40
+PTMatteNoHighlight = true
+PTMaxSamples = 4096
+PTOwnShadows = true
+PTPrimary = true
+PTRadianceCache = -1
+PTRealtime = false
+PTRealtimeClamp = 4
+PTRealtimeLevel = 0
+PTReflectionsOff = true
+PTReplace = false
+PTRestirCGNS = 0
+PTRestirDI = -1
+PTRestirDILampMatch = 32.0
+PTRestirDIMaxM = 20
+PTRestirDINormal = 0.9
+PTRestirDIPlane = 0.05
+PTRestirDIRadius = 16
+PTRestirDIRays = 0
+PTRestirDISpatial = 2
+PTRestirDepth = 0.03
+PTRestirDupMap = false
+PTRestirGI = false
+PTRestirMaxM = 20
+PTRestirNormal = 0.9
+PTRestirRadius = 16
+PTRestirSpatial = 4
+PTRoughFresnel = 1.0
+PTRouletteFrom = 0
+PTSamples = 1
+PTScreenOwn = true
+PTScreenOwnNarrow = true
+PTSkin = 1.0
+PTSky = 0.25
+PTSpecular = true
+PTSplit = 0.0
+PTStandDownRT = true
+PTViewModel = true
+PTWaterMask = true
+PlantSway = true
+RRMirrorMotion = false
+RTExteriors = false
+RTInteriors = false
+RealNormalMaps = true
+RealTextureBudgetMB = 0
+RealTextureCompressed = true
+RealTextureKeepFrames = 3600
+RealTextureMaxSize = 0
+RealTextures = true
+ReferencePT = false
+RidersWithSameFrame = true
+SceneLogCap = 3000
+SceneRadius = 8192
+TessStartSlack = true
+VramWatch = true
+
+[_Main.Main.ReducedQuality]
+AOLowRes = false
+CachedDistantShadows = true
+CheapReflections = false
+CheapUnderwaterTerrain = false
+FXAA = false
+GodRaysLowRes = false
+LampShadowMoveTolerance = 0.0
+NearCascadeInterval = 1
+ParallaxLite = false
+PointShadowInterval = 1
+StaggeredSunShadows = false
+SunCacheByChange = false
+SunCacheMaxAge = 30
+SunCacheMoveShare = 0.05
+SunLayers = false
+SunLayersDebug = 0
+SunLayersMargin = 128
+SunLayersMaxAge = 600
+SunLayersTreesMoving = true
+
+[_Main.Main.Scope]
+Clouds = true
+Detect = true
+FogStrength = 1.0
+FullFrame = false
+KeepOverlayBlack = true
+KeepRenderScale = true
+OwnCamera = true
+PostEffects = 0
+Shaders = 1
+Skin = true
+Water = 0
+
+[_Main.Main.Water]
+ForceReflections = true
+ReflectionClipFix = true
+RemoveUnderwater = false
+
+
+[_Main.Menu]
+
+[_Main.Menu.Developer]
+AdvancedSettings = true
+DeveloperOptions = true
+InternalTools = false
+PathTracingNotes = true
+ShowInternal = true
+
+[_Main.Menu.Keys]
+EntryUseNumpad = true
+KeyAdd = 78
+KeyDown = 208
+KeyEditing = 156
+KeyEnable = 24
+KeyLeft = 203
+KeyPageDown = 209
+KeyPageUp = 201
+KeyRight = 205
+KeySave = 28
+KeySubtract = 74
+KeyUp = 200
+MasterSwitchModifier = 2
+
+[_Main.Menu.Style]
+CustomAccent = ""
+CustomBackground = ""
+CustomBorder = ""
+CustomField = ""
+CustomHeading = ""
+CustomImage = ""
+CustomImageFit = ""
+CustomImageOpacity = -1.0
+CustomOpacity = 0.0
+CustomPanel = ""
+CustomRounding = -1.0
+CustomSelection = ""
+CustomSlider = ""
+CustomText = ""
+ItemColumnSize = 300
+MainItemColumnSize = 100
+PositionX = 60
+PositionY = 60
+RowSpace = 0
+RowsPerPage = 35
+SidebarWidth = 260
+Skin = "Pip-Boy"
+TextColorEditing = "255,100,50"
+TextColorEnabled = "100,170,90"
+TextColorNormal = "240,200,80"
+TextColorSelected = "255,255,255"
+TextFont = "Calibri"
+TextFontStatus = "Consolas"
+TextShadowColorEditing = "50,50,50"
+TextShadowColorEnabled = "50,50,50"
+TextShadowColorNormal = "50,50,50"
+TextShadowColorSelected = "50,50,50"
+TextSize = 22
+TextSizeStatus = 12
+TitleColumnSize = 850
+
+
+[_Main.Transitions]
+
+[_Main.Transitions.Main]
+TransitionCurvePower = 1.0
+
+
+[_Main.WeatherMode]
+
+[_Main.WeatherMode.General]
+CoeffFogB = 0.86
+CoeffFogG = 0.88
+CoeffFogR = 0.9
+CoeffNightB = 0.5
+CoeffNightG = 0.6
+CoeffNightR = 0.6
+CoeffSunB = 0.8
+CoeffSunG = 0.9
+CoeffSunR = 1.0
+
+[_Main.WeatherMode.Main]
+Enabled = false
+
+
+[_Shaders]
+
+[_Shaders.AmbientLight]
+
+[_Shaders.AmbientLight.Main]
+AlbedoBuffer = false
+AlbedoFallbackCap = 0.028481
+AmbientFloor = 0.085443
+AmbientFloorInterior = 0.281646
+AmbientFloorNight = -1.0
+AmbientReplace = 0.787342
+AmbientReplaceInterior = 0.775316
+AmbientReplaceNight = -1.0
+BlurRadius = 1.95836
+BrightnessFade = 0.0
+ComputeGI = false
+ComputeGIQuality = 2
+ComputeGIStrength = 20.0
+ComputeGITest = 0
+ComputeGIThickness = 20.0
+ComputeGIThinOcclusion = false
+DarkestOcclusion = 0.214937
+DebugGIExposure = 0.01
+DebugView = 0
+DrawDistance = 50000.0
+EdgeReject = true
+ExteriorBalance = true
+GIGrassBlur = true
+GISingleHistory = true
+GridBlocking = 0.101266
+GridBounce = 6.83549
+GridCellSize = 800.0
+GridColour = 0.566791
+GridFine = true
+GridLamps = 9.87171
+GridScreenStrength = 10.0794
+GridSpread = 0.406593
+GridSteps = 5
+GridWallMemory = true
+HorizonBias = 1.0
+InteriorBalance = true
+InteriorBounceShare = 1.0
+LowScaleFullRes = true
+MinReach = true
+MinReachTexels = 1.0
+NoEdgeOutline = true
+NormalSmoothing = 36
+NormalSmoothingWorld = 0.0
+OcclusionStrength = 2.52451
+Radius = 406.813
+RoomGI = false
+SlimPrep = true
+SunGI = false
+Temporal = true
+TemporalJitterFix = true
+
+[_Shaders.AmbientLight.Status]
+Enabled = true
+
+[_Shaders.AmbientOcclusion]
+
+[_Shaders.AmbientOcclusion.Exteriors]
+AngleBias = 1.6
+BlurDropThreshold = 8.0
+BlurRadiusMultiplier = 2.0
+ClampStrength = 0.25
+Enabled = true
+LumThreshold = 0.7
+Range = 30.0
+Samples = 5
+StrengthMultiplier = 1.0
+
+[_Shaders.AmbientOcclusion.FastPaths]
+Enabled = true
+
+[_Shaders.AmbientOcclusion.GTAO]
+Enabled = false
+MaxRadius = 64.0
+
+[_Shaders.AmbientOcclusion.Interiors]
+AngleBias = 0.0
+BlurDropThreshold = 8.0
+BlurRadiusMultiplier = 2.0
+ClampStrength = 0.2
+Enabled = true
+LumThreshold = 0.5
+Range = 30.0
+Samples = 5
+StrengthMultiplier = 1.0
+
+[_Shaders.AmbientOcclusion.RT]
+AOAlpha = 1
+CacheCascades = 2
+CacheCellSize = 128.0
+CacheExteriors = true
+CacheFrames = 16
+CacheRays = 8
+CacheRaysExterior = 4
+CacheSpread = 8
+CacheSpreadExterior = 8
+CacheStrength = 1.0
+CacheVisibility = true
+DebugView = 0
+Denoise = true
+DenoiseKernel = 3
+Distance = 120.0
+Enabled = false
+GI = true
+GIAmbient = 1.0
+GIAmbientInterior = 1.0
+GIAmbientUnits = true
+GIClamp = 2.12857
+GIClampInterior = 1.03297
+GIClampNight = -1.0
+GIDenoiseAntiFirefly = true
+GIDenoiseAntiLag = 3.0
+GIDenoiseFireflyK = 2.0
+GIDenoiseFireflySpread = 4
+GIDenoiseRoomGI = true
+GIDenoiseSunGI = true
+GIDenoiseTune = 2
+GIDistance = 1500.0
+GIDistanceInterior = 3647.81
+GIGameLamps = true
+GIGrassDenoise = 3
+GIInterleave = 1
+GILeafTransmission = 0.0
+GIMovingHistory = 4
+GIOffscreen = 1.0
+GIReuse = 8
+GIReuseShuffle = true
+GIReuseSpread = true
+GISamplePoints = true
+GIScreenAmbientOut = false
+GIScreenLight = false
+GISky = 1.0
+GISkyNight = -1.0
+GISpatial = 2
+GIStrength = 12.53
+GIStrengthInterior = 1.30769
+GIStrengthNight = -1.0
+GISunDuskFade = -1.0
+GIValidate = true
+GlowDirect = 5.0
+GlowDirectInterior = 5.0
+GlowGI = 0.0
+GlowGIInterior = 1.5
+GlowGINight = -1.0
+Interleave = 1
+LegacyTilt = 0.0
+LegacyTiltInterior = -1.0
+NormalGuard = true
+OcclusionOnD3D9 = true
+RadianceCache = true
+RayCount = 2
+RoomGIGlow = 1.0
+RtFarFade = true
+SampleLockFix = true
+Sky = true
+SkyDistance = 800.0
+SkyInsideFix = true
+SkyMissNightAmbient = -1.0
+SkyMissSH = true
+SkyRays = 16
+SkySoftEdges = true
+
+[_Shaders.AmbientOcclusion.Skylighting]
+AmbientScale = 1.0
+CleanMap = true
+DebugView = 0
+DepthNormals = false
+Distance = 800.0
+Enabled = false
+LightCap = 0.1
+MapRefresh = 60
+MinReflection = 0.1
+MoveRefresh = 200.0
+OpenSides = 1.0
+OpenThreshold = 0.85
+OwnProjection = false
+Reflections = false
+ShareApply = true
+SoftWidth = 40.0
+Strength = 1.0
+Version = 2
+
+[_Shaders.AmbientOcclusion.Status]
+Enabled = false
+
+
+[_Shaders.BloodFluid]
+
+[_Shaders.BloodFluid.Main]
+BMovieMode = false
+DebugView = 0
+DismemberBoost = 1.6
+Distance = 1800.0
+DragSmears = true
+DryTime = 90.0
+Footprints = true
+GeyserStrength = 1.0
+Geysers = true
+GibBursts = true
+HideVanillaDecals = false
+LensSplats = true
+Meniscus = 1.0
+PoolVolume = 1.0
+SpreadSpeed = 1.0
+Strength = 1.0
+Viscosity = 1.0
+WallSplatSize = 1.0
+WallSplats = true
+
+[_Shaders.BloodFluid.Status]
+Enabled = false
+
+
+[_Shaders.Bloom]
+
+[_Shaders.Bloom.Interiors]
+Blending = 0.04
+GlowBoost = 0.0
+PassBlending = 0.0
+Passes = 8
+Spread = 0.0
+Strength = 1.0
+
+[_Shaders.Bloom.Main]
+AntiFlicker = true
+Blending = 0.04
+GlowBoost = 1.0
+GlowLightLevel = 1.5
+LinearLight = true
+PassBlending = 0.0
+Passes = 8
+Spread = 0.0
+Strength = 1.0
+
+[_Shaders.Bloom.Night]
+Blending = 0.04
+GlowBoost = 0.0
+PassBlending = 0.0
+Passes = 8
+Spread = 0.0
+Strength = 1.0
+
+[_Shaders.Bloom.Status]
+Enabled = true
+
+
+[_Shaders.BloomLegacy]
+
+[_Shaders.BloomLegacy.Exteriors]
+BloomIntensity = 1.4
+BloomSaturation = 1.2
+Luminance = 0.06
+MiddleGray = 0.18
+OriginalIntensity = 1.0
+OriginalSaturation = 1.0
+WhiteCutOff = 0.8
+
+[_Shaders.BloomLegacy.Interiors]
+BloomIntensity = 1.4
+BloomSaturation = 1.2
+Luminance = 0.06
+MiddleGray = 0.18
+OriginalIntensity = 1.0
+OriginalSaturation = 1.0
+WhiteCutOff = 0.8
+
+[_Shaders.BloomLegacy.Status]
+Enabled = false
+
+
+[_Shaders.Bodycam]
+
+[_Shaders.Bodycam.Interiors]
+AutoExposure = 0.8
+Autofocus = 0.8
+Blocks = 0.2
+Border = 0.95
+BorderShape = 0.75
+Bounce = 1.0
+Breakup = 1.0
+Breathing = 0.65
+CameraInertia = 0.75
+ChromaSubsample = 0.75
+ColourSplit = 0.0
+ColumnNoise = 0.8
+Contrast = 1.25
+Cool = 0.3
+EdgeBlur = 1.6
+Exposure = 1.25
+ExposureSpeed = 1.5
+Fisheye = 0.45
+FitEdges = 0.9
+Fringe = 3.1
+Glow = 0.8
+Grain = 2.0
+GunJolt = 1.0
+Hiccups = 0.3
+LensBlur = 0.5
+LensDirt = 0.4
+Lift = 0.3
+LightSmear = 0.6
+LowLight = 0.2
+MosquitoNoise = 0.45
+MotionBlur = 0.5
+NearBlur = 0.75
+NearDistance = 110.0
+Overload = 1.0
+PFrameTrails = 0.35
+RollingShutter = 1.0
+Saturation = 0.6
+Sharpen = 0.5
+Text = 0.0
+Tint = 0.55
+VeilingGlare = 0.45
+VideoFps = 30
+Vignette = 0.75
+
+[_Shaders.Bodycam.Main]
+AutoExposure = 0.8
+Autofocus = 0.8
+Blocks = 0.2
+Border = 0.95
+BorderShape = 0.75
+Bounce = 1.0
+Breakup = 0.1
+Breathing = 0.65
+CameraInertia = 0.75
+ChromaSubsample = 0.75
+ColourSplit = 0.0
+ColumnNoise = 0.6
+Contrast = 1.25
+Cool = 1.0
+EdgeBlur = 1.6
+Exposure = 0.75
+ExposureSpeed = 1.5
+Fisheye = 0.45
+FitEdges = 0.9
+FreeViewRestore = true
+Fringe = 3.1
+Glow = 0.8
+Grain = 2.0
+GunJolt = 1.0
+Hiccups = 0.3
+LensBlur = 0.5
+LensDirt = 0.4
+Lift = 0.2
+LightSmear = 0.3
+LowLight = 0.0
+Mic = 0.0
+MicBits = 10
+MicCompression = 0.7
+MicGain = 6.0
+MicHiss = 0.3
+MicSampleRate = 16000
+MicTone = 0.7
+MinimalHud = false
+MinimalHudAutoFade = true
+MinimalHudOpacity = 0.22
+MosquitoNoise = 0.45
+MotionBlur = 0.5
+NearBlur = 0.75
+NearDistance = 110.0
+OsdStyle = 1
+Overload = 1.0
+PFrameTrails = 0.35
+RollingShutter = 0.1
+Saturation = 0.7
+Sharpen = 0.5
+Text = 0.0
+TextSize = 4.0
+Tint = 0.55
+VeilingGlare = 0.65
+VideoFps = 30
+Vignette = 0.75
+WideView = 0.0
+
+[_Shaders.Bodycam.Night]
+AutoExposure = 0.8
+Autofocus = 0.8
+Blocks = 0.3
+Border = 0.95
+BorderShape = 0.75
+Bounce = 1.0
+Breakup = 1.0
+Breathing = 0.65
+CameraInertia = 0.75
+ChromaSubsample = 0.75
+ColourSplit = 0.0
+ColumnNoise = 1.0
+Contrast = 1.1
+Cool = 0.4
+EdgeBlur = 1.6
+Exposure = 0.7
+ExposureSpeed = 1.5
+Fisheye = 0.45
+FitEdges = 0.9
+Fringe = 3.1
+Glow = 0.8
+Grain = 2.0
+GunJolt = 1.0
+Hiccups = 0.3
+LensBlur = 0.5
+LensDirt = 0.4
+Lift = 0.4
+LightSmear = 1.0
+LowLight = 0.6
+MosquitoNoise = 0.45
+MotionBlur = 0.5
+NearBlur = 0.75
+NearDistance = 110.0
+Overload = 1.2
+PFrameTrails = 0.45
+RollingShutter = 1.0
+Saturation = 0.8
+Sharpen = 0.5
+Text = 0.0
+Tint = 0.55
+VeilingGlare = 0.35
+VideoFps = 30
+Vignette = 0.75
+
+[_Shaders.Bodycam.Status]
+Enabled = false
+
+
+[_Shaders.BounceLight]
+
+[_Shaders.BounceLight.Main]
+BlurRadius = 2.56509
+DrawDistance = 6000.0
+HalfSamples = false
+HardEdges = true
+MultiBounce = 0.940828
+OffScreenLight = 1.43195
+QuarterResolution = true
+Radius = 150.0
+Strength = 0.532544
+Temporal = true
+TemporalJitterFix = true
+
+[_Shaders.BounceLight.Status]
+Enabled = false
+
+
+[_Shaders.Cinema]
+
+[_Shaders.Cinema.Main]
+AspectRatio = 2.35
+ChromaticAberration = 0.5
+FilmGrainAmount = 0.0
+LetterBoxDepth = 0.0
+Mode = 0
+OverlayStrength = 0.0
+VignetteDarkness = 0.0
+VignetteRadius = 0.0
+
+[_Shaders.Cinema.Status]
+Enabled = false
+
+
+[_Shaders.Cloth]
+
+[_Shaders.Cloth.Interiors]
+Enabled = false
+FlutterAmount = 0.1
+FlutterSpeed = 0.8
+RippleAmount = 0.3
+Strength = 1.0
+Wavelength = 400.0
+WindIntensity = 2.0
+WindSpeed = 80.0
+
+[_Shaders.Cloth.Main]
+AutoDetect = false
+AutoShare = 2.0
+CalmFactor = 0.6
+Enabled = false
+Exclude = "scape,probe,microbe,wardrobe,drobe,content,intent,extent,patent,potent,latent,flagpole,flagstone,pole,stone"
+ExcludeParts = "hat,helmet,head,hair,glove,boot,shoe,mask,goggle,hand,body,beard,mouth,teeth,eyes"
+FlutterAmount = 0.35
+FlutterSpeed = 3.0
+ForceOff = "gore/,meatcap,creatures/"
+HeightBottom = 25.0
+HeightFromFeet = true
+HeightTop = 95.0
+Keywords = "cape,cloak,duster,coat,flag,banner,curtain,drape,tarp,poncho,robe,scarf,shawl,tent,lucassimms/outfit,mysteriousstranger/outfit,rangerarmor/nv_ranger,rangerpatrol,rileysranger/outfit,oasisdruid/outfit,wastelanddoctor01/outfit,projectpuritydoctor/outfit,bosscribe/outfit,arcadesdoctor,combatranger,riotgear"
+LegCut = 14.0
+LimbFade = 6.0
+LimbGap = 1.0
+LogAuto = true
+LogMatches = false
+MaskMode = 2
+MotionDamping = 0.25
+MotionDrag = 0.1
+MotionIndoors = true
+MotionMax = 30.0
+MotionSpring = 1.5
+PinFraction = 0.4
+RippleAmount = 0.5
+RippleScale = 0.012
+SkinMask = 1
+SkinSpace = 1
+StillWeights = true
+StrideLength = 250.0
+StrideSwing = 6.0
+TimeOffset = 0.0
+TurnLag = 0.12
+UseGameWind = true
+UseSkeleton = true
+UseWeights = true
+WalkDamping = 0.2
+WalkDrag = 1.0
+WalkDragCap = 180.0
+WalkHang = 1.0
+WalkHemSmooth = 1.0
+WalkLegMargin = 1.5
+WalkMaxAngle = 35.0
+WalkMaxSwing = 25.0
+WalkSim = true
+WalkSpring = 1.4
+Wavelength = 260.0
+WindDirX = 1.0
+WindDirY = 0.0
+WindDirZ = 0.0
+WindIntensity = 6.0
+WindSpeed = 220.0
+
+
+[_Shaders.CloudShadows]
+
+[_Shaders.CloudShadows.Main]
+DebugView = 0
+Density = 3.0
+Enabled = false
+FlickerThreshold = 0.06
+FlickerWatch = 0
+HazardLog = 0
+Height = 140000.0
+JitterFix = true
+OldSunModel = false
+SkipCascadeCheck = true
+Speed = 1.0
+Strength = 0.6
+TargetFix = false
+TileSize = 400000.0
+WaterDeepShare = 0.2
+WaterShadows = false
+
+
+[_Shaders.Coloring]
+
+[_Shaders.Coloring.Default]
+BaseGamma = 1.6
+Bleach = 0.1
+BleachLuma = 0.2
+ColorCurve = 1.2
+ColorCurveB = 1.0
+ColorCurveG = 1.0
+ColorCurveR = 0.9
+Contrast = 0.8
+EffectGamma = 0.9
+EffectGammaB = 1.0
+EffectGammaG = 1.0
+EffectGammaR = 1.0
+Fade = 0.0
+Linearization = 1.1
+Saturation = -0.1
+Strength = 0.5
+
+[_Shaders.Coloring.Status]
+Enabled = false
+
+
+[_Shaders.ContactHardening]
+
+[_Shaders.ContactHardening.Main]
+AtNight = false
+MaxSoftness = 4.0
+Smooth = true
+SunSize = 1.0
+
+[_Shaders.ContactHardening.Status]
+Enabled = true
+
+
+[_Shaders.Debug]
+
+[_Shaders.Debug.Main]
+ClipView = 0
+
+[_Shaders.Debug.Status]
+Enabled = false
+
+
+[_Shaders.DepthOfField]
+
+[_Shaders.DepthOfField.Bokeh]
+Bokeh = true
+BokehIntensity = 1.0
+BokehMaxSprites = 4096
+BokehRotation = 0.0
+BokehShape = 6
+BokehSize = 12.0
+BokehThreshold = 0.75
+
+[_Shaders.DepthOfField.FirstPersonView]
+BaseBlurRadius = 1.0
+BlurFallOff = 1.5
+DiameterRange = 0.8
+DistantBlur = true
+DistantBlurEndRange = 150000
+DistantBlurStartRange = 30000
+DistantBlurStrength = 1.0
+Enabled = true
+Mode = 0
+NearBlurCutOff = 100
+Radius = 1.5
+
+[_Shaders.DepthOfField.Modern]
+AdsApertureScale = 1.00288
+AdsClearRadius = 0.35
+AdsWeaponBlur = 1.0
+AnamorphicSqueeze = 1.0
+Aperture = 4.29137
+ApertureRotation = -75.1079
+BladeCurvature = 0.0
+BokehBlades = 5
+BokehDistortion = 0.107914
+BokehHighlight = 1.85614
+CatEye = 0.641547
+ChromaticAberration = 0.863311
+CropFactor = 1.0036
+DebugView = 0
+DialogueAperture = 1.0
+Diffraction = 0.535971
+DynamicScaling = true
+DynamicTargetFps = 60.0
+Enabled = true
+FarBlur = 1.22667
+FocalLength = 52.0436
+FocusDeadband = 0.0816331
+FocusSpeed = 0.0983453
+LensBreathing = 0.279137
+ManualFocus = 0.0
+MaxBlur = 19.3669
+NearBlur = 0.0
+OnionRing = 1.0
+OpticalVignetting = 0.296835
+PipBoyBlur = 1.0
+PipBoyFocus = 0.608813
+PupilClipping = 0.5
+Quality = 1
+ScatterEnabled = true
+ScatterIntensity = 1.81295
+ScatterMaxSprites = 8192
+ScatterThreshold = 0.562593
+SensorSize = 53.8417
+SphericalAberration = -0.13093
+TemporalStability = 0.666367
+WeaponBlur = 0.0
+
+[_Shaders.DepthOfField.Status]
+Enabled = true
+JitterFix = true
+
+[_Shaders.DepthOfField.ThirdPersonView]
+BaseBlurRadius = 2.0
+BlurFallOff = 1.5
+DiameterRange = 0.8
+DistantBlur = true
+DistantBlurEndRange = 150000
+DistantBlurStartRange = 30000
+DistantBlurStrength = 1.0
+Enabled = true
+Mode = 0
+NearBlurCutOff = 200
+Radius = 1.5
+
+[_Shaders.DepthOfField.VanityView]
+BaseBlurRadius = 2.0
+BlurFallOff = 1.5
+DiameterRange = 0.8
+DistantBlur = true
+DistantBlurEndRange = 150000
+DistantBlurStartRange = 30000
+DistantBlurStrength = 1.0
+Enabled = true
+Mode = 0
+NearBlurCutOff = 0
+Radius = 1.5
+
+
+[_Shaders.DitherBuster]
+
+[_Shaders.DitherBuster.Main]
+DeDither = false
+DebugView = 0
+DitherThreshold = 0.08
+GateSoftness = 0.0
+MaskPower = 0.5
+Radius = 1.0
+Strength = 1.0
+
+[_Shaders.DitherBuster.Status]
+Enabled = false
+
+
+[_Shaders.Dream]
+
+[_Shaders.Dream.Main]
+Breathing = true
+BreathingSpeed = 1.0
+ColourSplit = 1.0
+Datamosh = 1.0
+Dither = 1.0
+GlitchInterval = 85.0
+HueDrift = 1.0
+Level = 0.5
+LowHealth = 0.0
+Macroblocks = 1.0
+Melt = 1.0
+MeltInterval = 7.0
+PixelSize = 0.0
+Saturation = 1.0
+Tracers = 1.0
+Tunnel = 1.0
+TunnelDelay = 4.0
+Vignette = 1.0
+Warp = 1.0
+
+[_Shaders.Dream.Status]
+Enabled = false
+
+
+[_Shaders.DustMotes]
+
+[_Shaders.DustMotes.Main]
+Brightness = 2.2
+DebugView = 0
+Density = 0.5
+Drift = 1.0
+Exteriors = true
+Glint = 0.45
+Interiors = true
+MaxDistance = 250.0
+Size = 0.15
+SunShare = 0.0
+
+[_Shaders.DustMotes.Status]
+Enabled = false
+
+
+[_Shaders.Exposure]
+
+[_Shaders.Exposure.Interiors]
+AdaptExposure = 1.0
+AdaptWeatherLight = 0.0
+AdaptWhiteBalance = 1.0
+DarkAdaptSpeed = 0.2
+LightAdaptSpeed = 0.2
+MaxBrightness = 0.3
+MinBrightness = 1.0
+
+[_Shaders.Exposure.Main]
+AdaptExposure = 1.0
+AdaptWeatherLight = 1.0
+AdaptWhiteBalance = 1.0
+DarkAdaptSpeed = 0.2
+Histogram = false
+HistogramHighPercent = 5
+HistogramLowPercent = 10
+LightAdaptSpeed = 0.2
+MaxBrightness = 0.5
+MinBrightness = 0.2
+Mode = 0
+
+[_Shaders.Exposure.Night]
+AdaptExposure = 1.0
+AdaptWeatherLight = 1.0
+AdaptWhiteBalance = 1.0
+DarkAdaptSpeed = 0.2
+LightAdaptSpeed = 0.2
+MaxBrightness = 0.0
+MinBrightness = 0.3
+
+[_Shaders.Exposure.Status]
+Enabled = false
+
+
+[_Shaders.Flashlight]
+
+[_Shaders.Flashlight.Deferred]
+BeamAnisotropy = 0.45
+BeamStrength = 1.0
+Cookie = 0.0133333
+DebugView = 0
+Falloff = 6.56
+GameLight = false
+GameLightTest = 0
+GameLightUnderPT = false
+HairAndEyes = true
+HairUnderPT = true
+JitterExact = true
+ShadowBias = 0.0
+ShadowMapSize = 2048
+ShadowSoftness = 5.0
+Shadows = true
+SpecularBit = true
+TestForceOn = false
+ViewModelFromEye = true
+
+[_Shaders.Flashlight.Interiors]
+Angle = -1.0
+ColorB = -1.0
+ColorG = -1.0
+ColorR = -1.0
+Dimmer = -1.0
+Distance = -1.0
+HotspotLimit = -1.0
+NearFade = -1.0
+
+[_Shaders.Flashlight.Main]
+Angle = 30.0
+AttachToMuzzle = true
+AttachToWeapon = true
+ColorB = 1.0
+ColorG = 2.0
+ColorR = 2.0
+Dimmer = 4.0
+Distance = 1000
+HotspotLimit = 0.0
+NearFade = 0.0
+OffsetX = 0.0
+OffsetY = 0.0
+OffsetZ = 0.0
+SoftEdges = false
+UseOwnColour = false
+
+[_Shaders.Flashlight.Status]
+Enabled = true
+
+
+[_Shaders.Foliage]
+
+[_Shaders.Foliage.Main]
+Power = 4.0
+SunGate = 4.0
+Translucency = 0.0
+
+
+[_Shaders.GPUParticles]
+
+[_Shaders.GPUParticles.Main]
+Count = 32768
+Enabled = false
+Opacity = 0.8
+Radius = 1200
+Size = 1.0
+Speed = 1.0
+Splashes = true
+
+
+[_Shaders.GodRays]
+
+[_Shaders.GodRays.Coloring]
+RayB = 1.0
+RayG = 1.0
+RayR = 1.0
+Saturate = 0.0
+
+[_Shaders.GodRays.Main]
+DayMultiplier = 0.397
+LightShaftPasses = 16
+Luminance = 2.529
+NightMultiplier = 0.5
+ProbeLog = 0
+RayDensity = 1.0
+RayIntensity = 1.0
+RayLength = 1.0
+RayVisibility = 50.0
+SkipEmpty = false
+SkipIdle = true
+SunGlareEnabled = true
+SunsetGlareFix = true
+TimeEnabled = false
+
+[_Shaders.GodRays.Status]
+Enabled = true
+
+
+[_Shaders.Grass]
+
+[_Shaders.Grass.GPUGrass]
+Bend = 0.465
+BladeDistance = 7000.0
+Blades = 64
+BladesFar = 8
+Coverage = 1.0
+DebugView = 0
+Density = 1.0
+DetailDistance = 1200.0
+Droop = 0.5
+Enabled = false
+ExtraRadius = 60.0
+Flutter = 0.15
+HeightScale = 0.9
+KeepCards = false
+Kink = 0.5
+LengthMin = 0.4
+LodFar = 2500.0
+LodNear = 600.0
+Log = 0
+MaxBlades = 524288
+MinPixelWidth = 0.75
+ModelCacheSeconds = 60.0
+Saturation = 1.0
+Spread = 0.15
+TipLift = 0.3
+TipReach = 1.0
+Variation = 0.2
+
+[_Shaders.Grass.Interaction]
+Debug = false
+Enabled = true
+PositionLagSeconds = 0.0588187
+Radius = 50.0
+SpeedForMax = 300.0
+SpringBackSeconds = 0.5
+StrengthMax = 150.0
+StrengthStanding = 25.0
+
+[_Shaders.Grass.LOD]
+DetailStrength = 0.0
+DetailVertices = 2521.53
+Enabled = true
+FadePixels = 2.86095
+MinPixels = 0.0
+
+[_Shaders.Grass.Lights]
+Enabled = true
+MaxLights = 8
+Strength = 1.0
+
+[_Shaders.Grass.Main]
+Brightness = 3.56213
+CastShadows = true
+CastShadowsBlack = false
+CastShadowsReach = 4000.0
+DrawFirst = true
+DrawFirstCull = true
+DrawFirstRestore = 5
+GameShaderFix = true
+NightBrightness = 1.0
+ScaleX = 1.0
+ScaleY = 1.0
+ScaleZ = 1.0
+ShadowFix = true
+SkyLightScale = true
+
+[_Shaders.Grass.NormalMaps]
+EnableSpecular = false
+Enabled = false
+Glossiness = 1.0
+SpecularStrength = 1.21301
+Strength = 0.218935
+
+[_Shaders.Grass.Status]
+Enabled = true
+
+[_Shaders.Grass.StutterFix]
+Budget = 150
+Enabled = true
+KeepOffscreen = true
+MemoEmpty = true
+NearRadius = 3000.0
+SkipTurnOnly = true
+
+[_Shaders.Grass.Wind]
+Direction = 0.0
+Enabled = false
+Flutter = 0.3
+GustSize = 1200.0
+GustSpeed = 300.0
+GustStrength = 2.0
+Log = 0
+TimeOffset = 0.0
+UseGameWind = true
+
+
+[_Shaders.GunFX]
+
+[_Shaders.GunFX.Main]
+AfterFireTrail = true
+BarrelGlow = true
+BulletTunnels = true
+CoolRate = 1.0
+DebugView = 0
+EjectionSmoke = true
+EnergyWeapons = false
+FlashBounce = true
+FlashStrength = 1.0
+GlowMetalOnly = true
+GlowStrength = 1.0
+HazeStrength = 1.0
+HeatHaze = true
+HeatPerShot = 0.85
+HeatSmoke = true
+MuzzleBlast = true
+MuzzlePuff = true
+RoomHaze = true
+SmokeDensity = 1.0
+Sparks = true
+VolumetricSmoke = true
+
+[_Shaders.GunFX.Status]
+Enabled = true
+
+
+[_Shaders.HDR]
+
+[_Shaders.HDR.Main]
+CaptureFrame = 0
+Enabled = false
+Gamma22 = true
+HighlightKnee = 0.5
+HighlightStrength = 1.0
+HudThreshold = 1.5
+IgnoreDisplayCheck = false
+Mode = 1
+PaperWhiteNits = 200
+PeakNits = 0
+ShowHudMask = false
+
+
+[_Shaders.HandBlood]
+
+[_Shaders.HandBlood.Main]
+Brightness = 1.0
+CellSize = 1.5
+ColorB = 0.012
+ColorG = 0.012
+ColorR = 0.11
+DebugView = 0
+DryTime = 90.0
+FadeTime = 600.0
+PerHit = 0.35
+Reach = 220.0
+Run = 1.0
+RunTime = 4.0
+
+[_Shaders.HandBlood.Status]
+Enabled = false
+
+
+[_Shaders.HeatHaze]
+
+[_Shaders.HeatHaze.Main]
+CloudyScale = 0.35
+FullDistance = 12000.0
+HorizonBand = 0.25
+NoiseScale = 40.0
+PeakHour = 14.5
+Speed = 0.6
+StartDistance = 1500.0
+Strength = 2.5
+
+[_Shaders.HeatHaze.Status]
+Enabled = false
+
+
+[_Shaders.ImageAdjust]
+
+[_Shaders.ImageAdjust.Interiors]
+Brightness = 1.0
+Contrast = 1.0
+DarkColorB = 1.0
+DarkColorG = 1.0
+DarkColorR = 1.0
+LightColorB = 1.0
+LightColorG = 1.0
+LightColorR = 1.0
+Saturation = 1.0
+Strength = 1.0
+
+[_Shaders.ImageAdjust.Main]
+Brightness = 1.0
+Contrast = 1.0
+DarkColorB = 1.0
+DarkColorG = 1.0
+DarkColorR = 1.0
+LightColorB = 1.0
+LightColorG = 1.0
+LightColorR = 1.0
+Saturation = 1.0
+Strength = 1.0
+
+[_Shaders.ImageAdjust.Night]
+Brightness = 1.0
+Contrast = 1.0
+DarkColorB = 1.0
+DarkColorG = 1.0
+DarkColorR = 1.0
+LightColorB = 1.0
+LightColorG = 1.0
+LightColorR = 1.0
+Saturation = 1.0
+Strength = 1.0
+
+[_Shaders.ImageAdjust.Status]
+Enabled = false
+
+
+[_Shaders.LUT]
+
+[_Shaders.LUT.Main]
+DayLUT = "neutral_lut.png"
+HDRCompat = true
+InteriorLUT = "neutral_lut.png"
+NightLUT = "neutral_lut.png"
+PreTonemapping = false
+Strength = 1.0
+
+[_Shaders.LUT.Status]
+Enabled = false
+
+
+[_Shaders.Lens]
+
+[_Shaders.Lens.Interiors]
+BloomExponent = 0.6
+Smudginess = 0.2
+Strength = 0.05
+
+[_Shaders.Lens.Main]
+BloomExponent = 0.7
+Smudginess = 0.0
+Strength = 0.4
+
+[_Shaders.Lens.Night]
+BloomExponent = 0.7
+Smudginess = 0.4
+Strength = 0.4
+
+[_Shaders.Lens.Status]
+Enabled = false
+
+
+[_Shaders.LocalExposure]
+
+[_Shaders.LocalExposure.Main]
+Blur = 2.64349
+DebugView = 0
+EdgeGuard = 1.0
+Exteriors = true
+Highlights = 0.3
+Interiors = true
+Shadows = 0.4
+
+[_Shaders.LocalExposure.Status]
+Enabled = false
+
+
+[_Shaders.LowHF]
+
+[_Shaders.LowHF.Main]
+BlurMultiplier = 0.2
+DarknessMultiplier = 1.0
+FatigueLimit = 0.25
+HealthLimit = 0.5
+LumaMultiplier = 1.0
+VignetteMultiplier = 1.0
+
+[_Shaders.LowHF.Status]
+Enabled = false
+
+
+[_Shaders.MotionBlur]
+
+[_Shaders.MotionBlur.FirstPersonView]
+BlurCutOff = 15.0
+BlurOffsetMax = 24.0
+BlurScale = 4.0
+Enabled = true
+GaussianWeight = 6.0
+
+[_Shaders.MotionBlur.Status]
+Enabled = false
+
+[_Shaders.MotionBlur.ThirdPersonView]
+BlurCutOff = 15.0
+BlurOffsetMax = 24.0
+BlurScale = 4.0
+Enabled = false
+GaussianWeight = 6.0
+
+
+[_Shaders.PBR]
+
+[_Shaders.PBR.Dust]
+Amount = 0.25
+ColorB = 0.0986816
+ColorG = 0.117443
+ColorR = 0.131831
+Enabled = false
+Exteriors = true
+Interiors = false
+Patchiness = 0.8
+Size = 600.0
+UpFrom = 0.55
+UpFull = 0.85
+Variation = 0.7
+
+[_Shaders.PBR.EnvMaps]
+CubeReflections = 0.921567
+FromGameData = false
+FromGameDataAmount = 1.0
+FromGameDataNoMask = 1.0
+Lighting = 0.666667
+Strength = 0.901961
+WithMetal = 0.617647
+
+[_Shaders.PBR.Interiors]
+AOScale = 1.0
+AmbientScale = 1.0
+LightingScale = 1.0
+MetalnessScale = 1.0
+Roughness = 1.0
+RoughnessScale = 0.996569
+Saturation = 1.0
+SkylightingDirectionality = 0.6
+SkylightingSaturation = 1.0
+SkylightingScale = 0.0
+
+[_Shaders.PBR.LampFalloff]
+Brightness = 1.08077
+Exterior = true
+Falloff = 0.25
+Interior = true
+MatchEverywhere = false
+
+[_Shaders.PBR.Linear]
+ExactPassSums = 0
+FalloffMatch = 1.0
+Gamma = 2.2
+NightGamma = 0.0
+PreDecode = true
+
+[_Shaders.PBR.Main]
+AOScale = 1.0
+AmbientScale = 0.5
+DecoupleGlowMaps = true
+DxvkLampBranches = true
+EnergySplit = false
+EyeShaderOld = false
+FoldHighlights = true
+GameShaderEyes = true
+GameShadersInMenus = true
+GlowScale = 0.830215
+HairHighlight = 0.615385
+HairHighlightGameLook = true
+HighlightSums = true
+LampDistanceFix = true
+LampReachSkip = true
+LampSums = true
+LightingScale = 1.0
+MarkShadersFamily = 0
+MarkShadersFrom = 0
+MarkShadersTo = 0
+MarkShadersVanilla = 0
+MarkShadersVsFrom = 0
+MarkShadersVsTo = 0
+MetalnessScale = 1.0072
+PbrV2 = true
+ReflectivityExterior = 1.77
+ReflectivityInterior = 1.0
+Roughness = 1.0
+RoughnessScale = 1.00771
+Saturation = 1.0
+SkylightingDirectionality = 0.6
+SkylightingMode = 0
+SkylightingSaturation = 1.0
+SkylightingScale = 0.5
+SmithCorrelated = 0
+SmithCorrelatedTest = 1.0
+SmoothObjectNormals = true
+SpecularDistance = 100000.0
+SpecularFade = true
+UnlitShadowSkip = true
+VanillaBridge = true
+VanillaBridgeAmount = 1.0
+VanillaBridgeDielectricMax = 0.04
+VanillaBridgeOverMaps = false
+
+[_Shaders.PBR.MaterialRules]
+DebugView = false
+Enabled = true
+LogMatches = false
+
+[_Shaders.PBR.Metal]
+Clearcoat = 1.0
+ColourEnd = 0.9
+ColourStart = 0.25
+CubeReflections = 1.0
+DebugView = 0
+FadeDistance = 0.0
+FirstPerson = 0.8
+GreyMetal = 0.45
+MetalOn = true
+Pearlescence = 0.1
+PolishedRoughness = 0.5
+Reflections = 1.0
+Roughness = 0.082
+SharpSky = 0.5
+World = 0.154
+WorldGreyMetal = 0.112
+
+[_Shaders.PBR.MicroShadow]
+Bounce = 0.369825
+Enabled = true
+Strength = 0.718935
+
+[_Shaders.PBR.Night]
+AOScale = 1.0
+AmbientScale = 0.5
+LightingScale = 1.0
+MetalnessScale = 1.0
+Roughness = 1.0
+RoughnessScale = 1.0
+Saturation = 1.0
+SkylightingDirectionality = 0.6
+SkylightingSaturation = 1.0
+SkylightingScale = 0.5
+
+[_Shaders.PBR.NightRain]
+AOScale = 1.0
+AmbientScale = 0.5
+LightingScale = 1.0
+MetalnessScale = 1.0
+Roughness = 1.0
+RoughnessScale = 1.0
+Saturation = 1.0
+SkylightingDirectionality = 0.6
+SkylightingSaturation = 1.0
+SkylightingScale = 0.5
+
+[_Shaders.PBR.Rain]
+AOScale = 1.0
+AmbientScale = 0.5
+LightingScale = 1.15
+MetalnessScale = 1.0
+Roughness = 1.0
+RoughnessScale = 1.0
+Saturation = 1.0
+SkylightingDirectionality = 0.6
+SkylightingSaturation = 1.0
+SkylightingScale = 0.5
+
+[_Shaders.PBR.Rmaos]
+BudgetMB = 0
+DebugView = 0
+Enabled = true
+FadeIn = 0.5
+KeepSeconds = 30.0
+LogMatches = false
+MetalFromMap = true
+Occlusion = 1.0
+On = true
+ReloadTest = 0
+SpecularFromMap = true
+UploadBudget = 0.0
+
+[_Shaders.PBR.ShadowDetail]
+BumpedSkylight = 1.0
+Enabled = true
+MicroCavity = 0.65
+SkySheen = 0.45
+WarmBounce = 0.65
+
+[_Shaders.PBR.Status]
+Enabled = true
+
+
+[_Shaders.POM]
+
+[_Shaders.POM.Displacement]
+Center = 0.5
+Contrast = 2.0
+DebugView = 0
+EdgeFade = 1.5
+EdgePixels = 12.0
+Enabled = false
+FadeEnd = 2048.0
+FadeStart = 1024.0
+FixedFactor = 0
+LodBias = 0.0
+MaxFactor = 16
+SameHeight = true
+Strength = 8.0
+Winding = 0
+
+[_Shaders.POM.Main]
+HeightMapScale = 0.4
+ShadowsMaxDistance = 2048.0
+
+[_Shaders.POM.Status]
+Enabled = true
+
+
+[_Shaders.Particles]
+
+[_Shaders.Particles.Main]
+MeshSoftScale = 0.25
+SoftScale = 0.25
+Strength = 1.0
+SunPhase = 0.3
+SunShare = 0.6
+
+[_Shaders.Particles.Status]
+Enabled = true
+
+
+[_Shaders.PipboyFit]
+
+[_Shaders.PipboyFit.Main]
+Axis = 0
+CenterY = 0.1
+CenterZ = 0.4
+Enabled = true
+End = 17.0
+Exclude = "pipboy"
+Falloff = 2.0
+Knee = 0.7
+PowerArmor = true
+RadiusY = 2.6
+RadiusZ = 2.6
+Start = 4.5
+Strength = 1.0
+ThirdPerson = true
+WristScale = 0.6
+
+
+[_Shaders.Plants]
+
+[_Shaders.Plants.Wind]
+Bend = 6.0
+Enabled = false
+Exclude = "cactus,stump,agave,dead"
+Flutter = 0.25
+Keywords = "creosote,sagebrush,josh,yucca,mesquite,coyotetobacco,maize"
+LeafFlutter = 0.12
+LeafGust = 1.5
+LeafHeight = 120.0
+LeafLean = 0.0
+Log = 0
+StiffHeight = 200.0
+
+
+[_Shaders.Precipitations]
+
+[_Shaders.Precipitations.Main]
+Bloom = 0.5
+Coloring = 1.1
+ForceRain = false
+Opacity = 1.0
+Refraction = 1.0
+SkipHiddenLayers = true
+Speed = 3.0
+VerticalScale = 1.6
+
+[_Shaders.Precipitations.Status]
+Enabled = true
+
+
+[_Shaders.Puddles]
+
+[_Shaders.Puddles.Debug]
+DebugView = 0
+LevelOverride = -1.0
+
+[_Shaders.Puddles.Main]
+Cavity = 1.802
+Coverage = 0.34
+Darkening = 1.0
+DryHours = 3.0
+EdgeSoftness = 0.178
+FillHours = 0.375
+MapMode = true
+Mirror = 0.0
+NightDrying = 0.35
+ObjectPuddles = false
+Quality = 2
+ReflectionPuddles = true
+Ripples = 2.0
+Roughness = 0.02
+Size = 150.0
+SlopeFull = 1.0
+SlopeStart = 0.5
+WetRing = 0.5
+
+[_Shaders.Puddles.Status]
+Enabled = true
+
+
+[_Shaders.Reflections]
+
+[_Shaders.Reflections.Main]
+BlurRadius = 1.7
+BumpStrength = 1.0
+CloudSky = true
+CubeCapture = 0.466011
+CubeDistance = 5753.59
+CubeFaceInterval = 4
+CubeFade = 0.2
+CubeLean = true
+CubeMap = true
+CubeMode = 2
+CubeMoveThreshold = 256.0
+CubeRefreshSeconds = 30.0
+CubeResolution = 128
+CubeStrength = 1.8202
+DampTrace = true
+DebugView = 0
+DrawDistance = 9900.0
+ForwardWetFilm = false
+GlassReflect = 0.35
+GlassRoughness = 0.01
+GridBrightness = 1.74817
+GridFallback = true
+GroundSheen = 0.930719
+InteriorFloors = 0.0
+KeepFlashlight = true
+MaterialAware = 1
+MaterialBufferRoughness = false
+MaterialMaxRoughness = 0.644201
+MaterialReflect = 0.907675
+MaterialRoughnessScale = 1.03709
+MaxDistance = 5905.0
+Mirror = 0.0
+MirrorLampHighlight = 1.0
+MirrorSmoothOnly = false
+ProbeStrength = 1.0504
+RainWetness = 0.81
+ReflectAdd = 0.547194
+ReplaceForward = true
+Roughness = 0.02
+RoughnessOverrides = "nv_ultralux_centertiles:0.1, ul_marbleblack:0.12"
+SkyFallback = true
+SpecularOcclusion = 0.500719
+SpecularOcclusionLevel = 0.737913
+Steps = 24
+Temporal = 0.26
+TemporalJitterFix = true
+Thickness = 1.0
+TraceAllSurfaces = true
+WaterReflect = true
+WaterSkipPlanar = true
+WetRoughness = 0.157482
+WetWalls = 0.47
+WorldCubeDump = 0
+
+[_Shaders.Reflections.RT]
+AlphaSolid = false
+ContactSharpness = 0.382017
+ContactSpread = 1.01673
+DebugView = 0
+Denoiser = true
+DenoiserAntiLag = 2.5
+DenoiserBlur = 10.0
+DenoiserCore = 0
+DenoiserDebugView = 0
+DenoiserHistory = 32.0
+DenoiserMirrorHistory = 4.0
+Distance = 6000.0
+Enabled = true
+EstimateBrightness = 1.76979
+FollowRenderScale = true
+GlowBrightness = 11.2806
+HitAmbientGrid = true
+HitFlashlight = true
+HitLamps = true
+HitTextures = true
+MaxRoughness = 0.570508
+MetalBounce = 0.607918
+MirrorJitter = 1
+MirrorJitterHistory = 8.0
+RayReuse = false
+RaysOnly = true
+ReuseRoughness = 0.2
+RideMainExchange = true
+RoughReach = 0.35
+RoughShare = 0.3
+ScreenTolerance = 0.008
+ShadeOffscreen = true
+SkyPanorama = true
+SplitTest = false
+SunShadows = true
+VisibleNormals = true
+Water = false
+WaterPlanarRefresh = 8
+WaterRoughness = 0.06
+WaterSkipPlanar = false
+Weapon = 1.0547
+WeaponHands = false
+WeaponMetal = 0.558183
+WeaponRoughness = 0.479754
+
+[_Shaders.Reflections.Status]
+Enabled = true
+
+
+[_Shaders.SMAA]
+
+[_Shaders.SMAA.Main]
+DeDither = false
+DepthOffset = 0.0
+DepthThreshold = 0.005
+EdgeDetection = 3
+LocalContrast = 2.0
+MaxSearchSteps = 32
+Predication = false
+PredicationScale = 2.0
+PredicationStrength = 0.4
+SubpixelShift = 0.0
+Threshold = 0.05
+WithTAA = false
+
+[_Shaders.SMAA.Status]
+Enabled = false
+
+
+[_Shaders.Sandstorm]
+
+[_Shaders.Sandstorm.Main]
+Billowing = 0.7
+Brightness = 1.0
+CharactersKeepDepth = 1
+DustColorB = 0.48
+DustColorG = 0.68
+DustColorR = 0.86
+EmissiveDistance = 400.0
+EmissiveThreshold = 3.0
+FadeSpeed = 0.25
+FastPath = 1
+FineShelter = 1
+FixedTime = -1.0
+ForceStorm = 0
+GrassWind = 3.0
+HeightFalloff = 2500.0
+Keyword = "sandstorm,duststorm"
+LightScattering = 1.0
+MinWindSpeed = 700.0
+NoiseScale = 900.0
+Octaves = 3
+SoftEdges = 1
+Steps = 12
+StreakStrength = 1.0
+SunScattering = 1.5
+ThroughBlended = 1
+TreeWind = 2.5
+Visibility = 2200.0
+WindSpeed = 2000.0
+
+[_Shaders.Sandstorm.Status]
+Enabled = false
+
+
+[_Shaders.ShadowsExteriors]
+
+[_Shaders.ShadowsExteriors.Deferred]
+AuthoredHighlight = true
+CanopyShadow = true
+DebugView = 0
+HighlightFade = true
+LandCrackShadow = true
+MatchSunDisc = false
+MicroShadow = true
+ParallaxShadow = true
+PhysicalSun = true
+PhysicalSunAmbientBalance = 0.6
+PhysicalSunArc = true
+PhysicalSunStrength = 1.0
+RealSunPath = 1
+Shadows = true
+SunAzimuthOffset = 0.828461
+SunColorFromLight = true
+SunNoonElevation = 49.0491
+SunSheen = 1.05183
+SunSheenRoughness = 0.68142
+
+[_Shaders.ShadowsExteriors.Forms]
+Activators = true
+Actors = true
+AlphaEnabled = true
+Apparatus = false
+Books = false
+Containers = true
+Doors = true
+Furniture = true
+Lod = true
+MinRadius = 1.0
+Misc = true
+Statics = true
+Terrain = true
+Trees = true
+
+[_Shaders.ShadowsExteriors.FormsOrtho]
+Activators = false
+Actors = false
+AlphaEnabled = false
+Apparatus = false
+Books = false
+Containers = false
+Doors = false
+Furniture = false
+Lod = false
+MinRadius = 1.0
+Misc = true
+Statics = true
+Terrain = true
+Trees = true
+
+[_Shaders.ShadowsExteriors.Main]
+CasterReachEverywhere = false
+CharacterObjectReach = false
+CharacterObjectReachLog = false
+CharacterShadowReach = 0.5
+CharacterShadowSoftness = 0.4
+Darkness = 0.75
+Enabled = true
+FitToDepth = false
+FitToDepthDebug = 0
+FitToDepthLog = false
+ForwardShadows = true
+NightMinDarkness = 0.65
+OverheadSunFix = true
+Quality = 4
+SkinnedAlphaTest = true
+SkipWhenFaded = true
+SkipWhenFadedCheck = 0
+SmoothCharacterShadows = true
+SunCascadeLeanDraws = true
+SunCascadeOneWalk = true
+SunCascadeSkipFlat = true
+SunCascadeStats = 0
+SunCascadeVerify = 0
+TwoSidedCasters = true
+UsePointShadowsDay = false
+UsePointShadowsNight = true
+
+[_Shaders.ShadowsExteriors.Ortho]
+Distance = 3000
+LimitFrequency = true
+ProbeDump = 0
+Resolution = 2
+
+[_Shaders.ShadowsExteriors.RT]
+CloudShadows = false
+ContactLength = 24.0
+ContactShadows = 1.0
+DebugView = 0
+Denoise = true
+DenoiseKernel = 5
+DenoiserCore = 0
+DenoiserDebugView = 0
+DenoiserFixes = false
+DenoiserHistory = 32.0
+DenoiserMaxRadius = 32.0
+DenoiserStabilize = 4.0
+Enabled = false
+ForwardDepthTolerance = 0.02
+ForwardLookup = true
+HalfResolution = false
+LeafSoftEdges = false
+LeafTransmission = 0.0
+Mode = 1
+NearestBlocker = false
+NormalBias = 2.0
+NormalBiasPerUnit = 0.0005
+Penumbra = false
+PenumbraMaxRadius = 32.0
+Range = 6000
+RayLength = 30000
+RealSun = false
+ShadowDenoiser = true
+StartBias = 1.0
+Strength = 1.0
+SunAngle = 0.0
+TraceFixes = false
+
+[_Shaders.ShadowsExteriors.SSShadows]
+BilinearThreshold = 0.115977
+Enabled = true
+LampFadeLength = 2459.57
+LampFadeStart = 7898.35
+Lamps = 1
+SampleCount = 2
+ShadowContrast = 4.0
+SurfaceThickness = 0.0240385
+
+[_Shaders.ShadowsExteriors.ScreenSpace]
+BlurRadius = 1.0
+Enabled = false
+FastPaths = true
+Intensity = 0.315
+NearFade = 400.0
+RenderDistance = 180000
+Sharp = false
+
+[_Shaders.ShadowsExteriors.ShadowMaps]
+Anisotropy = 0
+CascadeLambda = 0.988607
+CascadeResolution = 2
+CasterCulling = true
+CasterDrop = 2048.0
+CasterFadeMin = 0.25
+CasterMargin = 256.0
+CharacterShadowMap = true
+CharacterShadowMapBias = 0.15
+CharacterShadowMapBlend = 12
+CharacterShadowMapDebug = 0
+CharacterShadowMapFit = 0
+CharacterShadowMapLog = false
+CharacterShadowMapMargin = 24
+CharacterShadowMapNpcDistance = 400.0
+CharacterShadowMapNpcResolution = 1024
+CharacterShadowMapNpcs = 0
+CharacterShadowMapOthers = false
+CharacterShadowMapResolution = 1024
+CharacterShadowMapTarget = 0
+Distance = 6000
+HandoverBlend = 70
+LimitFrequency = true
+LodSkipLoaded = true
+Mipmaps = false
+PlayerInNear = 0
+PlayerInNearLog = false
+SkipCoveredCasters = true
+SmoothFilter = false
+
+[_Shaders.ShadowsExteriors.Status]
+Enabled = true
+
+[_Shaders.ShadowsExteriors.SunSmoothing]
+CrossFade = false
+DeferredFade = true
+GlideSeconds = 3.0
+MaxJumpAngle = 5.0
+PitchStepSize = 15.0
+QuantizeSun = 1
+SmoothSun = 1
+SmoothingFactor = 0.174
+YawStepSize = 15.0
+
+[_Shaders.ShadowsExteriors.TerrainShadows]
+Bias = 64.0
+Contrast = 8.0
+Darkness = 0.0
+DebugView = 0
+Deferred = true
+Enabled = true
+MaxResolution = 1
+Softness = 1.0
+Strength = 1.0
+UseHeightMapFile = true
+
+
+[_Shaders.ShadowsInteriors]
+
+[_Shaders.ShadowsInteriors.Atlas]
+Dump = 0
+NearCubeSize = 1024
+NearTiles = 8
+Size = 8192
+TableLamps = false
+TableLampsLive = true
+TableLampsParity = false
+TraceSlot = 0
+TruePCF = true
+WorldStartConvert = false
+
+[_Shaders.ShadowsInteriors.Capsules]
+Capsules = true
+Contact = true
+ContactBias = 0.002
+ContactJitter = false
+ContactLength = 20.0
+ContactSteps = 12
+ContactStrength = 1.0
+ContactThickness = 6.0
+DropActors = true
+Enabled = false
+InvisibleLightSize = 32.0
+LampSize = 6.0
+MaxActors = 8
+MaxDistance = 2000.0
+PlayerFirstPerson = false
+RadiusScale = 1.0
+RankBy = 0
+SelfMargin = 2.0
+StartOffset = 0.5
+StartOffsetPerUnit = 0.002
+Strength = 1.0
+
+[_Shaders.ShadowsInteriors.Deferred]
+DebugView = 0
+JitterExact = true
+LandLampModel = true
+Live = true
+PrecisionBias = 4.4
+ReplaceScreenShadows = true
+Shadows = true
+StableOrder = true
+
+[_Shaders.ShadowsInteriors.Forward]
+AutoNormalOffset = true
+Bias = 0.018
+CameraIndependent = true
+ContactHardening = true
+ContactHardeningMinSoftness = 0.2
+ContactHardeningStrength = 2.0
+DarkeningBlur = false
+DebugView = 0
+EvenTaps = true
+FadeIn = 0.25
+FadeOut = 0.25
+FillLightRadius = 722
+FillLightShadowStrength = 0.412088
+FirstPerson = true
+FixtureDistance = 48.0
+InvisibleLightShadowStrength = 1.0
+InvisibleLightSize = 0.0
+InvisibleShadowFromLamp = 0.0
+KeepDarkening = false
+KeepLampsInView = true
+LampGlassShadows = true
+LampModelDistance = 160.0
+LampModelOwnDistance = 24.0
+LampModelShadows = true
+LampRanking = 1
+LampSize = 1.0
+LampSwitchMargin = 0.2
+LogLamps = false
+MagnifiedSoftness = 1.0
+MaskHalfRes = false
+MaxSoftness = 1.0
+NoShadowLampModels = "lantern,lamplightlamp"
+NormalOffset = 0.0
+OwnFixtureDistance = 32.0
+OwnGlassDistance = 24.0
+PoolDrawsPerFrame = 2
+PoolLamps = 0
+Quality = 1
+ScopeFix = true
+ShadowClusterDistance = 77.3626
+ShadowClusterEnabled = true
+ShadowClusterInvisibleOnly = true
+ShadowClusterMinLights = 0
+ShadowContrast = 0.0
+ShadowHold = 2.0
+SkipOwnFixture = true
+SmoothEdges = true
+Softness = 0.694505
+SteadyLampShadows = true
+Strength = 1.0
+TexelFilter = false
+VisibleRanking = 1
+
+[_Shaders.ShadowsInteriors.Main]
+Activators = true
+Actors = true
+AlphaEnabled = true
+Apparatus = true
+Books = true
+ContactDistance = 3000.0
+ContactLength = 40.0
+ContactShadows = 0.0
+ContactThickness = 12.0
+Containers = true
+CubeReleaseSeconds = 30.0
+Darkness = 1.0
+Doors = true
+DrawDistance = 4000
+EdgeFade = 0.0
+ExteriorLightPoints = 12
+ForwardReachMask = 2
+Furniture = true
+LampReachMask = false
+LightPoints = 24
+LightRadiusMult = 1.5
+MaskSkipFar = true
+MinRadius = 10.0
+Misc = true
+NearFade = 12.0
+PlayerInsideLamp = true
+PlayerLampMargin = 16.0
+PlayerShadowFirstPerson = false
+PlayerShadowThirdPerson = true
+Quality = 1
+RedrawActorsOnly = true
+ShadowCubeMapSize = 512
+SkinnedAlphaTest = true
+Statics = true
+TorchesCastShadows = true
+TwoSidedCasters = false
+UseCastShadowFlag = false
+
+[_Shaders.ShadowsInteriors.RT]
+ActorsFromCubeMaps = true
+AlphaTest = true
+ContactLength = 107.9
+ContactShadows = 0.0
+DebugLamp = 0
+DebugView = 0
+Denoise = false
+DenoiseHistory = 5.0
+DenoiseLamps = 4
+DenoiseLampsByCoverage = false
+DenoiserCore = 0
+DenoiserDebugView = 0
+DenoiserHistory = 32.0
+DenoiserMaxRadius = 32.0
+DenoiserStabilize = 4.0
+DepthTolerance = 0.02
+Enabled = false
+ExteriorDebug = 0
+ExteriorForward = false
+ExteriorLampStop = 40.0
+ExteriorManyLights = true
+Exteriors = false
+FillLightShadowStrength = 1.0
+Filter = -1
+FilterDepthSigma = 1.0
+FilterNormalPower = 32.0
+FilterStep = 2
+Flashlight = false
+FlashlightStop = 40.0
+FollowRenderScale = false
+Interleave = 1
+InvisibleLightRadius = 26.8565
+Jitter = -1
+LampRadius = 1.0
+LampStop = 12.0
+LampsPerPixel = 2
+Live = true
+ManyLights = true
+ManyLightsHistory = 1
+ManyLightsMax = 254
+ManyLightsOneRay = true
+ManyLightsRays = 1
+ManyLightsRestStride = 2
+ManyLightsSampleFix = true
+ManyLightsSpatial = 1
+MaxLamps = 63
+MovingCasterHistory = 2
+OneSided = false
+PhysicalLampMax = 62.0
+PhysicalLampMin = 2.0
+PhysicalLampPerReach = 0.0
+PhysicalLampScale = 1.0
+PhysicalLampSize = true
+PhysicalLampSizeAll = false
+PhysicalLampUnknown = 0.0
+RankBy = 1
+Rays = 1
+SameFrame = true
+ShadowDenoiser = true
+SkipLampGlass = true
+SkipLampModels = true
+SkipTracedCubes = true
+StartOffset = 0.5
+StartOffsetPerUnit = 0.002
+
+[_Shaders.ShadowsInteriors.Status]
+Enabled = true
+
+
+[_Shaders.Sharpening]
+
+[_Shaders.Sharpening.Interiors]
+Clamp = 0.2
+Offset = 50.0
+Strength = 0.806667
+
+[_Shaders.Sharpening.Main]
+Clamp = 0.2
+Offset = 50.0
+Strength = 1.0
+
+[_Shaders.Sharpening.Status]
+Enabled = true
+
+
+[_Shaders.Skin]
+
+[_Shaders.Skin.Debug]
+BindFaceGenMaps = true
+DebugView = 0
+LegacyFaceShadows = false
+LogDraws = 0
+
+[_Shaders.Skin.Interiors]
+AlbedoDetail = 1.0
+DepthFollow = 1.0
+FalloffBlue = 0.322
+FalloffGreen = 0.5
+FalloffRed = 0.1
+Roughness = 0.78868
+Saturation = 1.0
+Scattering = 1.37582
+ScreenSpace = true
+ShadowScatter = 1.0
+SpecularStrength = 2.0
+StrengthBlue = 0.428
+StrengthGreen = 0.5
+StrengthRed = 1.8
+Translucency = 1.61544
+Width = 32.0878
+
+[_Shaders.Skin.Main]
+MuteGameHighlights = true
+OverrideVanillaPlusSkin = true
+RainWetness = 0.42
+Roughness = 0.777447
+Saturation = 1.0
+Scattering = 1.0
+ShadowScatter = 1.0
+SkyReflection = 1.08029
+SpecularStrength = 2.0
+Translucency = 2.0
+VanillaMatchedHighlights = 1.0
+
+[_Shaders.Skin.SSS]
+AlbedoDetail = 1.0
+DebugView = 0
+DepthFollow = 1.0
+Kernel = 1
+Radius = 0.891
+ScatterBlue = 0.32
+ScatterGreen = 0.9
+ScatterRed = 1.005
+Transmission = false
+
+[_Shaders.Skin.Scattering]
+AlbedoDetail = 1.0
+DepthFollow = 0.333
+FalloffBlue = 0.3
+FalloffGreen = 0.37
+FalloffRed = 0.51
+ScreenSpace = true
+StrengthBlue = 0.28
+StrengthGreen = 0.41
+StrengthRed = 0.719
+Width = 30.3669
+
+[_Shaders.Skin.Status]
+Enabled = true
+
+
+[_Shaders.Sky]
+
+[_Shaders.Sky.Clouds]
+Brightness = 1.0
+SphericalNormals = false
+Transparency = 1.0
+UseNormals = false
+
+[_Shaders.Sky.Main]
+AthmosphereThickness = 2.0
+ColorLook = true
+GlareStrength = 1.0
+MoonBrightness = 1.0
+SaturationDay = 1.04304
+SaturationNight = 1.0
+StarStrength = 1.0
+StarTwinkle = 1.0
+SunInfluence = 1.0
+SunStrength = 1.0
+SunsetB = 0.03
+SunsetG = 0.0
+SunsetR = 0.5
+TintDayB = 0.685454
+TintDayG = 0.427556
+TintDayR = 0.157537
+TintGradientHeight = 0.3
+TintHorizonDayB = 1.0
+TintHorizonDayG = 1.0
+TintHorizonDayR = 1.0
+TintHorizonNightB = 1.0
+TintHorizonNightG = 1.0
+TintHorizonNightR = 1.0
+TintKeepsBrightness = true
+TintNightB = 1.0
+TintNightG = 1.0
+TintNightR = 1.0
+UseSunDiskColor = false
+
+[_Shaders.Sky.Physical]
+Brightness = 1.0
+Enabled = true
+ExactSunlight = true
+GroundAlbedo = 0.3
+Haze = 2.89349
+LightsObjects = false
+MultipleScattering = false
+WeatherTint = 0.0
+
+[_Shaders.Sky.Status]
+Enabled = true
+
+
+[_Shaders.SkyDither]
+
+[_Shaders.SkyDither.Main]
+AtToneMap = true
+Pattern = 0
+SkyOnly = true
+Strength = 1.0
+
+[_Shaders.SkyDither.Status]
+Enabled = true
+
+
+[_Shaders.Snow]
+
+[_Shaders.Snow.Main]
+Flakes = 0.5
+ForceSnow = true
+Speed = 1.4
+WorldCloudWind = 0.7
+WorldDensity = 1.0
+WorldDistance = 1200
+WorldFlakeSize = 1.8
+WorldOpacity = 0.8
+WorldPlantWind = 0.0
+WorldSpace = false
+WorldSurfaceMarks = true
+
+[_Shaders.Snow.Status]
+Enabled = false
+
+
+[_Shaders.SnowAccumulation]
+
+[_Shaders.SnowAccumulation.Main]
+BlurNormDropThreshhold = 120
+BlurRadiusMultiplier = 2.0
+CapturedNormals = false
+CapturedNormalsDebugView = 0
+Decrease = 12.0
+FollowJitter = true
+Increase = 0.3
+Look = 1
+NormalSmoothing = 32.0
+Persistent = false
+PersistentDebugView = 0
+PersistentDrifts = 0.5
+PersistentFootprintShape = 0
+PersistentFootprintSize = 10
+PersistentFootprints = 0.7
+PersistentMapResolution = 1024
+PersistentMapSize = 8192
+PersistentShade = 0.35
+SnowColorB = 0.8
+SnowColorG = 0.9
+SnowColorR = 0.9
+SunPower = 1.0
+
+[_Shaders.SnowAccumulation.Status]
+Enabled = false
+
+
+[_Shaders.Specular]
+
+[_Shaders.Specular.Exterior]
+DistanceFade = 30000
+Reflectance = 0.04
+Roughness = 0.8
+SkyReflections = 0.3
+SpecularAA = 1.0
+SunStrength = 0.6
+
+[_Shaders.Specular.Rain]
+DistanceFade = 30000
+Reflectance = 0.04
+Roughness = 0.55
+SkyReflections = 0.4
+SpecularAA = 1.0
+SunStrength = 0.6
+
+[_Shaders.Specular.Status]
+Enabled = false
+
+
+[_Shaders.SunFar]
+
+[_Shaders.SunFar.Status]
+Enabled = true
+
+
+[_Shaders.SunGlare]
+
+[_Shaders.SunGlare.Main]
+Chromatic = 0.116
+CloudContrastHigh = 3.0
+CloudContrastLow = 1.3
+DebugView = 0
+EaseFrames = 8
+HaloSize = 0.042
+HaloStrength = 1.0
+SpikeLength = 0.056
+SpikeRotation = 14.0
+SpikeStrength = 2.5
+SpikeWidth = 0.001
+Spikes = 16
+StreakLength = 0.111
+StreakStrength = 1.0
+StreakWidth = 0.004
+Strength = 0.928057
+SunSize = 0.0231655
+SunsetStrength = 2.02878
+
+[_Shaders.SunGlare.Status]
+Enabled = false
+
+
+[_Shaders.TAA]
+
+[_Shaders.TAA.Cutouts]
+EdgeWidth = 1.0
+Enabled = true
+FarCoverage = false
+FarCoverageScale = 0.1
+HashStyle = -1
+Mode = 2
+
+[_Shaders.TAA.DLSS]
+Enabled = true
+HelperExactInputs = 1
+HelperFailTest = 0
+HelperGpuPriority = 1
+HelperTest = 0
+HelperWait = 1
+JitterFlip = 0
+Preset = 1
+RRAlbedo = 0
+RRDepthLinear = false
+RRKeepDenoisers = false
+RRNormals = 0
+RRPreset = 0
+RRRoughness = 0.6
+RRTracedCurve = true
+RayReconstruction = false
+RenderScale = 1.0
+WeaponMask = 1.0
+
+[_Shaders.TAA.FSR]
+DebugView = 0
+EffectsAfterUpscale = false
+Enabled = false
+PreTonemapHDR = true
+ReactiveDebug = false
+ReactiveMask = 0.0
+ReactiveMax = 0.9
+ReactiveMaxDistance = 12000.0
+ReactiveThreshold = 0.04
+RenderScale = 1.0
+Sharpness = 0.4
+SmoothEffects = true
+WeaponReactive = 1.0
+
+[_Shaders.TAA.FrameWarp]
+DebugForceYawDeg = 0.0
+Enabled = true
+MaskFirstPerson = true
+MaxAngleDeg = 6.9
+
+[_Shaders.TAA.Main]
+BackboneReset = true
+ClipGamma = 1.0
+DebugView = 0
+HistoryWeight = 0.9
+Jitter = true
+MipBias = -0.5
+Sharpness = 0.5
+WeaponAA = true
+WeaponTAA = 1.0
+
+[_Shaders.TAA.Status]
+Enabled = true
+
+
+[_Shaders.Terrain]
+
+[_Shaders.Terrain.Blending]
+BlendDistance = 10.0
+Debug = false
+DebugView = 0
+Enabled = true
+GroundWidth = 24.0
+HeightBlend = 1.0
+HeightEdge = 2
+MaxDistance = 4096.0
+MinPixels = 3.0
+ShadowDrop = 1.0
+SlopeBlend = 1.0
+
+[_Shaders.Terrain.Displacement]
+BendNormals = true
+BorderGrid = 2048.0
+BumpSize = 150.0
+CastShadows = true
+Center = 0.5
+ContactShadowsOutside = true
+Contrast = 4.0
+DebugView = 0
+EdgeGrowth = 0.01
+EdgeLength = 12.0
+Enabled = false
+FadeEnd = 2048.0
+FadeStart = 1024.0
+FarHysteresis = 0.0
+FarUntessellated = true
+FixedFactor = 0
+IgnoreMipBias = true
+LodBias = 0.0
+MaxFactor = 16
+ObjectBlend = false
+ObjectBlendKeep = 0.0
+ObjectBlendShadows = false
+ObjectBlendWidth = 32.0
+ShadowSlack = 0.0
+Strength = 10.0
+Winding = 0
+
+[_Shaders.Terrain.Erosion]
+Depth = 1.0
+Enabled = true
+FarDetail = 1.0
+FarDistance = 40000.0
+GullyDarkening = 0.35
+NearDistance = 8000.0
+NearStrength = 0.15
+Spacing = 1024.0
+
+[_Shaders.Terrain.LOD]
+LODNoiseScale = 0.7
+LODNoiseTile = 2.7
+
+[_Shaders.Terrain.LODBlending]
+Brightness = 1.0
+DisableVertexColors = false
+Enabled = true
+Gamma = 1.0
+
+[_Shaders.Terrain.Macro]
+Brightness = 0.4
+Enabled = false
+Size = 2000.0
+Strength = 1.0
+Tint = 0.25
+
+[_Shaders.Terrain.Main]
+AmbientScale = 0.5
+LightingScale = 1.0
+Metallicness = 0.0
+Roughness = 1.0
+SkylightingDirectionality = 0.6
+SkylightingSaturation = 1.0
+SkylightingScale = 0.5
+TerrainSaturation = 1.0
+UsePBR = true
+
+[_Shaders.Terrain.Night]
+AmbientScale = 0.5
+LightingScale = 1.0
+Metallicness = 0.0
+Roughness = 1.0
+SkylightingDirectionality = 0.6
+SkylightingSaturation = 1.0
+SkylightingScale = 0.5
+TerrainSaturation = 1.0
+
+[_Shaders.Terrain.NightRain]
+AmbientScale = 0.5
+LightingScale = 1.0
+Metallicness = 0.0
+Roughness = 0.6
+SkylightingDirectionality = 0.6
+SkylightingSaturation = 1.0
+SkylightingScale = 0.5
+TerrainSaturation = 1.0
+
+[_Shaders.Terrain.Parallax]
+Enabled = true
+Height = 0.099
+HeightBlend = true
+HighQuality = true
+IsoHeightTaps = true
+MaxDistance = 2048
+ShadowBounce = 0.0
+Shadows = true
+ShadowsAtNight = false
+ShadowsIntensity = 8.0
+ShadowsMaxDistance = 2048.0
+SkipEmptyLayers = true
+
+[_Shaders.Terrain.Rain]
+AmbientScale = 0.8
+LightingScale = 1.0
+Metallicness = 0.0
+Roughness = 1.0
+SkylightingDirectionality = 0.5
+SkylightingSaturation = 1.0
+SkylightingScale = 0.5
+TerrainSaturation = 1.0
+
+[_Shaders.Terrain.Status]
+Enabled = true
+
+[_Shaders.Terrain.Variation]
+Enabled = true
+HeightInfluence = 0.730786
+Layers = 2
+NormalMaps = true
+Scale = 1.0
+StartDistance = 0.0
+StartFade = 512.0
+
+
+[_Shaders.Tonemapping]
+
+[_Shaders.Tonemapping.Interiors]
+Exposure = 2.0
+Gamma = 2.2
+HighlightSaturation = 1.0
+Linearization = 2.2
+NightShift = 0.25
+NightShiftLevel = 0.15
+PointLightMultiplier = 1.0
+Saturation = 1.0
+SkyMultiplier = 1.0
+ToneMappingColor = 0.0
+TonemapBrightness = 1.0
+TonemapContrast = 1.0
+TonemapMidpoint = 1.0
+TonemapShoulder = 1.0
+TonemapWhitePoint = 1.0
+TonemappingMode = 9
+WeatherContrast = 0.0
+WeatherModifier = 0.0
+
+[_Shaders.Tonemapping.Main]
+AgxContrast = false
+Exposure = 1.0
+Gamma = 2.2
+HighlightSaturation = 1.0
+HueSafeClip = true
+Linearization = 2.2
+NightShift = 0.0
+NightShiftEnabled = false
+NightShiftLevel = 0.15
+PointLightMultiplier = 1.0
+Saturation = 0.952658
+SkyMultiplier = 1.6568
+ToneMappingColor = 0.0
+TonemapBrightness = 1.0
+TonemapContrast = 1.0
+TonemapMidpoint = 1.0
+TonemapShoulder = 1.0
+TonemapWhitePoint = 1.0
+TonemappingMode = 9
+WeatherContrast = 0.0
+WeatherModifier = 1.0
+
+[_Shaders.Tonemapping.Night]
+Exposure = 1.5
+Gamma = 2.2
+HighlightSaturation = 1.0
+Linearization = 2.2
+NightShift = 0.6
+NightShiftLevel = 0.15
+PointLightMultiplier = 1.0
+Saturation = 1.0
+SkyMultiplier = 1.0
+ToneMappingColor = 1.0
+TonemapBrightness = 1.0
+TonemapContrast = 1.0
+TonemapMidpoint = 1.0
+TonemapShoulder = 1.0
+TonemapWhitePoint = 1.0
+WeatherContrast = 0.0
+WeatherModifier = 1.0
+
+[_Shaders.Tonemapping.Status]
+Enabled = true
+
+
+[_Shaders.Underwater]
+
+[_Shaders.Underwater.Status]
+Enabled = true
+
+
+[_Shaders.VolumetricClouds]
+
+[_Shaders.VolumetricClouds.Main]
+AmbientStrength = 0.316452
+Brightness = 0.367084
+CloudBase = 1401.2
+CoverageCloudy = 0.877215
+CoveragePleasant = 0.596204
+CoverageRainy = 0.95
+CoverageSnow = 0.9
+CumulusShape = 1.0
+Density = 0.342085
+DetailSize = 562.976
+DetailSmoothness = 0.572785
+EdgeSharpness = 1.91139
+Erosion = 0.5
+Evolution = 8.0
+FineDetail = 0.0316456
+FineDetailSize = 10.0
+FixedMarchExit = false
+ForwardScattering = 0.401586
+ForwardShadows = false
+FromWeatherTextures = 1.0
+GameTime = true
+HalfResolution = false
+HazeDistance = 30000.0
+HideGameClouds = true
+History = 0.8
+JitterWrap = false
+MaxDistance = 80000.0
+PhysicalMoonlight = false
+PhysicalShadows = false
+PhysicalSkyLight = true
+PlantShadows = true
+ReflectionDebug = 0
+Resolution = 0
+ShadowDebug = false
+ShadowPrefilter = false
+ShadowRange = 30000.0
+ShadowResolution = 256
+ShadowSoftness = 1.0
+Shadows = 0.0
+ShapeSize = 18357.6
+ShapeSmoothing = 0.0
+Sharpness = 0.5
+Stable = false
+Steps = 48
+SunStrength = 1.65313
+Thickness = 3704.43
+TowerAnvil = 1.0
+TowerHeight = 5.0
+Towering = 0.0
+Turbulence = 1.53165
+WaterReflections = 1.0
+WeatherSize = 18721.5
+WeatherTint = 0.5
+WindSpeed = 1.0
+
+[_Shaders.VolumetricClouds.Status]
+Enabled = true
+
+
+[_Shaders.VolumetricFog]
+
+[_Shaders.VolumetricFog.Interiors]
+Amount = 0.25
+BaseDensity = 0.3
+CloudyDisablesSkyFilter = true
+Extinction = 0.4
+FogSaturation = 0.5
+GameFogFloor = 1.0
+GameFogStart = -1.0
+HeightFalloff = 50.0
+HeightFogBlend = 1.0
+HeightFogDensity = 0.6
+HeightFogDist = 0.4
+HeightFogFalloff = 50.0
+HeightFogHeight = 0.0
+HeightFogInscattering = 0.35
+HeightFogRolloff = 1.3
+HeightFogSaturation = 0.5
+HeightInfluence = 0.0
+Inscattering = 0.35
+LampHaze = 0.02
+LampHazeAnisotropy = 0.3
+LampHazeCore = 0.1
+LampHazeEnabled = false
+LampHazeMaxLamps = 8
+LampHazeShadowCell = 8
+LampHazeShadowSamples = 4
+LampHazeShadowTemporal = 0.8
+LampHazeShadows = false
+MaxHeight = 0.0
+MinimumBaseFog = 0.3
+NoiseScale = 1.0
+NoiseStrength = 0.5
+RainyDisablesSkyFilter = true
+SimpleFogBlend = 0.2
+SimpleFogHeight = 0.5
+StartDistance = 0.0
+WeatherImpact = 0.0
+WindAngle = 0.0
+WindSpeed = 0.1
+
+[_Shaders.VolumetricFog.Main]
+AerialDayFadeStart = 0.85
+AerialRangeStart = 0.3
+AerialStartDistance = 138460.0
+AerialStrength = 1.947
+AerialTintB = 1.0
+AerialTintBlend = 1.0
+AerialTintG = 0.999925
+AerialTintR = 0.9999
+Amount = 0.974634
+BaseDensity = 0.708862
+ClassicLook = 0
+ClearWeatherFar = 26000.0
+CloudyDisablesSkyFilter = true
+DistantFogBlend = 0.1042
+DistantFogHeight = 0.1
+DistantFogRange = 0.9
+DistantFogStart = 22784.0
+EdgeAA = 0.4
+Extinction = 3.0
+FogNight = 2.0
+FogSaturation = 1.0
+FogVolume = true
+FoggyWeatherFar = 12000.0
+FoggyWeatherImpact = 1.0
+GameFogFloor = 0.120422
+GameFogStart = -1.0
+HeightFalloff = 50.0
+HeightFogBlend = 1.0
+HeightFogDensity = 0.6
+HeightFogDist = 0.4
+HeightFogFalloff = 50.0
+HeightFogHeight = 3.0
+HeightFogInscattering = 1.6
+HeightFogRolloff = 1.3
+HeightFogSaturation = 1.7
+HeightFogSkyColor = 4.0
+HeightInfluence = 1.0
+HeightLayer = false
+Inscattering = 1.0
+LayerBase = -0.002
+LayerFollowsCamera = false
+LayerThickness = 2000.0
+LegacyAs441 = false
+LegacyFog = false
+MaxHeight = 3.0
+MinDensityFloor = 0.0
+MinimumBaseFog = 0.2
+MorningFogDip = 0.5
+NoiseScale = 1.0
+NoiseStrength = 0.7
+PhaseAsymmetry = 0.6
+RainyDisablesSkyFilter = true
+ShadowStrength = 1.0
+SimpleFogBlend = 0.5
+SimpleFogHeight = 0.2
+SimpleFogSkyColor = 20.0
+StartDistance = 2879.28
+SunGlow = 0.25
+SunPower = 0.2
+SunriseSunsetBoost = 0.3
+WeatherFogColor = 1.0
+WeatherImpact = 0.145
+WindAngle = 45.0
+WindSpeed = 0.3
+
+[_Shaders.VolumetricFog.NearFog]
+ClearWeatherScale = 0.523669
+Enabled = true
+FoggyWeatherScale = 0.967456
+HeightFalloff = 0.58284
+NightScale = 0.65
+NoiseStrength = 0.320414
+Opacity = 0.153402
+Range = 8739.04
+Saturation = 0.921006
+StartDistance = 2514.84
+SunScatter = 0.627515
+
+[_Shaders.VolumetricFog.Night]
+AmountScale = 1.0
+DensityScale = 1.0
+DisableSkyMask = false
+ExtinctionScale = 1.0
+GameFogFloorScale = 1.0
+HeightFalloffScale = 1.0
+InscatteringScale = 1.0
+MaxHeightOffset = 0.0
+NightAmbientStrength = 1.0
+NoiseStrengthScale = 1.0
+StartDistance = -1.0
+TintB = 1.0
+TintG = 1.0
+TintR = 1.0
+WindSpeedScale = 1.0
+
+[_Shaders.VolumetricFog.Status]
+Enabled = true
+
+
+[_Shaders.VolumetricLight]
+
+[_Shaders.VolumetricLight.Main]
+Anisotropy = 0.601
+BlurRadius = 4.0
+Darken = 0.4
+Density = 0.018
+Froxels = true
+MaxDistance = 5000.0
+RainStrength = 0.5
+Steps = 16
+Strength = 0.106
+Temporal = 0.9
+TemporalJitterFix = true
+
+[_Shaders.VolumetricLight.Night]
+Anisotropy = 0.5
+Darken = 0.12
+Density = 0.02
+MaxDistance = 5000.0
+Strength = 0.09
+
+[_Shaders.VolumetricLight.RT]
+DebugView = 0
+Enabled = false
+Expanded = true
+ExpandedClouds = true
+ExpandedDensity = 0.015
+ExpandedDistance = 8000.0
+ExpandedGlowSharpness = 0.85
+ExpandedHeight = 1500.0
+ExpandedSunGlow = 0.3
+FadeLength = 1000.0
+Range = 8000.0
+RayLength = 20000.0
+RaysPerCell = 2
+Temporal = 0.9
+TemporalMoving = 0.7
+
+[_Shaders.VolumetricLight.Status]
+Enabled = true
+
+
+[_Shaders.Water]
+
+[_Shaders.Water.Default]
+causticsStrength = 3.0
+causticsStrengthS = 0.2
+choppiness = 0.787975
+depthDarkness = 3.59494
+inExtCoeff_B = 0.338516
+inExtCoeff_G = 0.338516
+inExtCoeff_R = 0.678336
+inScattCoeff = 1.0
+reflectivity = 0.841937
+refractionPower = 1.05444
+shoreFactor = 6.0
+shoreMovement = 0.3
+turbidity = 5.85443
+waveSpeed = 0.7
+waveWidth = 0.8
+
+[_Shaders.Water.Interiors]
+choppiness = 0.5
+depthDarkness = 10.0
+reflectivity = 0.0
+refractionPower = 0.2
+shoreFactor = 6.0
+shoreMovement = 0.6
+turbidity = 1.0
+waveSpeed = 0.7
+waveWidth = 0.8
+
+[_Shaders.Water.Placed]
+choppiness = 0.5
+depthDarkness = 10.0
+reflectivity = 0.0
+refractionPower = 0.2
+shoreFactor = 6.0
+shoreMovement = 0.6
+turbidity = 1.0
+waveSpeed = 0.7
+waveWidth = 0.8
+
+[_Shaders.Water.Status]
+Enabled = true
+
+
+[_Shaders.WaterLens]
+
+[_Shaders.WaterLens.Main]
+Amount = 0.1
+Time = 180.0
+TimeMultA = 0.1
+TimeMultB = 0.2
+Viscosity = 0.05
+
+[_Shaders.WaterLens.Status]
+Enabled = true
+
+
+[_Shaders.WetnessEffects]
+
+[_Shaders.WetnessEffects.Debug]
+PuddleOverride = -1.0
+RainOverride = -1.0
+ShowCover = false
+WetnessOverride = -1.0
+
+[_Shaders.WetnessEffects.HudRaindrops]
+AllObjects = true
+AnimSpeed = 1.0
+Darkness = 0.3
+DebugView = 0
+Density = 0.6
+DropSize = 8.0
+Enabled = true
+Gloss = 0.8
+Reflection = 2.5
+Refraction = 1.0
+WetGloss = 0.3
+WetTime = 20.0
+
+[_Shaders.WetnessEffects.Main]
+CreviceFill = 0.5
+HeightAwareness = 1.0
+MaxPuddleWetness = 1.5
+MaxRainWetness = 0.407
+MinRainWetness = 0.488
+NormalAwareness = 0.5
+PuddleMaxAngle = 0.95
+PuddleMinWetness = 0.467
+PuddleRadius = 1.0
+WeatherTransitionSpeed = 3.0
+
+[_Shaders.WetnessEffects.Raindrops]
+EnableRaindropFx = true
+EnableRipples = true
+RaindropChance = 0.5
+RaindropFxRange = 2500.0
+RaindropGridSize = 3.0
+RaindropInterval = 1.0
+RippleBreadth = 0.5
+RippleLifetime = 0.5
+RippleRadius = 0.6
+RippleStrength = 3.0
+
+[_Shaders.WetnessEffects.Reflections]
+DebugView = false
+EdgeFade = 0.279
+Enabled = false
+MaxCameraDistance = 4000.0
+MaxDistance = 1500.0
+RoughnessCutoff = 0.434
+Steps = 24
+Strength = 1.0
+Thickness = 50.0
+
+[_Shaders.WetnessEffects.Status]
+Enabled = true
+
+
+[_Shaders.WorldSurface]
+
+[_Shaders.WorldSurface.Dust]
+Enabled = true
+Strength = 0.55
+
+[_Shaders.WorldSurface.Main]
+DebugView = 0
+Detail = 0.75
+Distance = 2400.0
+Interiors = false
+Strength = 1.0
+
+[_Shaders.WorldSurface.Moss]
+Enabled = true
+Strength = 0.3
+
+[_Shaders.WorldSurface.Rust]
+Enabled = true
+Strength = 0.65
+
+[_Shaders.WorldSurface.Status]
+Enabled = false
+
+[_Shaders.WorldSurface.Waterline]
+Enabled = true
+Strength = 0.75
+
+
+
+[_Unofficial]
+SettingsVersion = 119
+
+

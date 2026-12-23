@@ -1,0 +1,158 @@
+// AAA PBR DOF Pass 5 (Vulkan Compute): Post-Gather 3x3 Tent Flood-Fill + Temporal DoF Stabilization.
+// Eliminates ring undersampling on large bokeh radii AND temporally converges IGN-rotated gather taps
+// into cinema-grade smooth bokeh with:
+//   - Camera + ObjectMotion per-pixel world reprojection (exact FSRPrep/TAA math)
+//   - Depth consistency & CoC consistency disocclusion detection
+//   - Focus-velocity attenuation (prevents smear during rapid focus racks!)
+//   - 3x3 YCoCg neighborhood variance clamping (prevents ghosting on moving actors & rotating camera!)
+//   - Writes i_histMeta (curDepthM, curSignedCoC, blendWeight, disocclusion) for next frame + Debug 9 & 10.
+#version 450
+#extension GL_GOOGLE_include_directive : enable
+#include "DepthOfFieldPbr.glsl"
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 1, binding = 0) uniform texture2D t_farIn;         // Current frame gathered far
+layout(set = 1, binding = 1) uniform texture2D t_nearIn;        // Current frame gathered near
+layout(set = 1, binding = 2) uniform texture2D t_farHist;       // Previous frame stabilized far
+layout(set = 1, binding = 3) uniform texture2D t_nearHist;      // Previous frame stabilized near
+layout(set = 1, binding = 4) uniform texture2D t_prevMeta;      // Previous frame (depthM, signedCoC, weight, disocc)
+layout(set = 1, binding = 5) uniform texture2D t_combinedDepth; // Full-res CombineDepth R32F
+layout(set = 1, binding = 6) uniform texture2D t_vmDepth;       // Raw ViewModel INTZ depth
+layout(set = 1, binding = 7) uniform texture2D t_objMotion;     // TESR_ObjectMotionBuffer (or dummy when off)
+layout(set = 1, binding = 8, std430) readonly buffer FocusBuf {
+    PbrFocusData focusState;
+};
+layout(set = 1, binding = 9,  rgba16f) writeonly uniform image2D i_farOut;
+layout(set = 1, binding = 10, rgba16f) writeonly uniform image2D i_nearOut;
+layout(set = 1, binding = 11, rgba16f) writeonly uniform image2D i_histMeta;
+
+void main() {
+    ivec2 h = ivec2(gl_GlobalInvocationID.xy);
+    if (h.x >= int(pc.dimX) || h.y >= int(pc.dimY)) return;
+
+    vec2 uv = (vec2(h) + 0.5) * u.halfRes.zw;
+    vec2 px = u.halfRes.zw;
+
+    vec4 fCenter = texelFetch(sampler2D(t_farIn,  PBR_POINT), h, 0);
+    vec4 nCenter = texelFetch(sampler2D(t_nearIn, PBR_POINT), h, 0);
+
+    // 1. 3x3 CoC-aware tent flood-fill + gather YCoCg neighborhood moments for variance clamping.
+    vec3  fSum = vec3(0.0);
+    float fW   = 0.0;
+    vec3  nSum = vec3(0.0);
+    float nA   = 0.0;
+    float nW   = 0.0;
+
+    vec3 fM1 = vec3(0.0), fM2 = vec3(0.0);
+    vec3 nM1 = vec3(0.0), nM2 = vec3(0.0);
+    float nMinA = 1.0, nMaxA = 0.0;
+
+    for (int y = -1; y <= 1; y++) {
+        for (int x = -1; x <= 1; x++) {
+            float tw = (x == 0 && y == 0) ? 4.0 : ((x == 0 || y == 0) ? 2.0 : 1.0);
+            vec2 suv = clamp(uv + vec2(float(x), float(y)) * px, vec2(0.0), vec2(1.0));
+
+            vec4 f = textureLod(sampler2D(t_farIn, PBR_LINEAR), suv, 0.0);
+            float cocDiff = abs(f.a - fCenter.a);
+            float fw = tw * exp(-cocDiff / max(fCenter.a * 0.35 + 0.5, 0.5));
+            fSum += f.rgb * fw;
+            fW   += fw;
+
+            vec3 fYcc = PbrRgbToYCoCg(f.rgb);
+            fM1 += fYcc;
+            fM2 += fYcc * fYcc;
+
+            vec4 n = textureLod(sampler2D(t_nearIn, PBR_LINEAR), suv, 0.0);
+            nSum += n.rgb * n.a * tw;
+            nA   += n.a * tw;
+            nW   += tw;
+
+            vec3 nYcc = PbrRgbToYCoCg(n.rgb);
+            nM1 += nYcc;
+            nM2 += nYcc * nYcc;
+            nMinA = min(nMinA, n.a);
+            nMaxA = max(nMaxA, n.a);
+        }
+    }
+
+    vec3  curFar   = (fCenter.a > 0.35 && fW > 1.0e-5) ? (fSum / fW) : fCenter.rgb;
+    float curNearA = nA / max(nW, 1.0e-5);
+    vec3  curNear  = (nA > 1.0e-4) ? (nSum / nA) : nCenter.rgb;
+
+    // 2. Current depth & signed CoC for motion reprojection + history validation.
+    float dUnits, vmUnits;
+    bool isVm;
+    PbrSampleDepth(t_combinedDepth, t_vmDepth, uv, dUnits, isVm, vmUnits);
+    float curDepthM = (isVm ? vmUnits : dUnits) * MetersPerUnit;
+    float curSignedCoC = (curNearA > 0.05 && fCenter.a < 0.25) ? -max(curNearA * 4.0, 0.5) : fCenter.a;
+
+    float maxBlend = saturate(u.prevProjection.w);
+    float histWeight = 0.0;
+    float disocc = 0.0;
+
+    if (maxBlend > 0.01 && !FlagResetTemporal() && !isVm) {
+        vec3 objDelta = vec3(0.0);
+        if (u.prevProjection.z > 0.5) {
+            objDelta = textureLod(sampler2D(t_objMotion, PBR_POINT), uv, 0.0).xyz;
+        }
+        bool repValid = false;
+        vec2 prevUV = PbrReprojectUV(uv, dUnits, objDelta, repValid);
+
+        if (repValid) {
+            vec4 prevMeta = textureLod(sampler2D(t_prevMeta, PBR_LINEAR), prevUV, 0.0);
+            float prevDepthM = prevMeta.x;
+            float prevCoC    = prevMeta.y;
+
+            // Depth consistency check (detect disocclusions around moving edges / camera translation)
+            float relDepthDiff = abs(curDepthM - prevDepthM) / max(min(curDepthM, prevDepthM), 0.35);
+            float depthConf = 1.0 - smoothstep(0.06, 0.22, relDepthDiff);
+
+            // CoC consistency check (detect focus shifts or foreground/background transitions)
+            float cocDiff = abs(curSignedCoC - prevCoC) / max(max(abs(curSignedCoC), abs(prevCoC)), 1.5);
+            float cocConf = 1.0 - smoothstep(0.18, 0.55, cocDiff);
+
+            // Focus velocity attenuation: quickly converge new focus during rapid autofocus racks
+            float focusConf = exp(-focusState.focusVelocity * 18.0);
+
+            // Motion speed attenuation: tighten history slightly under rapid camera whip-pans
+            float screenVel = length((prevUV - uv) * u.halfRes.xy);
+            float velConf = 1.0 - smoothstep(4.0, 24.0, screenVel) * 0.45;
+
+            float conf = depthConf * cocConf * focusConf * velConf;
+            disocc = 1.0 - conf;
+            histWeight = maxBlend * conf;
+
+            if (histWeight > 0.01) {
+                // 3x3 YCoCg variance clamping (Salvi 2016) prevents ghosting while converging bokeh noise!
+                float gamma = mix(1.0, 1.45, saturate(u.quality.x * 0.5));
+
+                vec3 fMean = fM1 * (1.0 / 9.0);
+                vec3 fStd  = sqrt(max(fM2 * (1.0 / 9.0) - fMean * fMean, vec3(0.0)));
+                vec4 hFar  = textureLod(sampler2D(t_farHist, PBR_LINEAR), prevUV, 0.0);
+                vec3 hFarClamped = PbrYCoCgToRgb(clamp(PbrRgbToYCoCg(hFar.rgb), fMean - gamma * fStd, fMean + gamma * fStd));
+                curFar = mix(curFar, hFarClamped, histWeight);
+
+                vec3 nMean = nM1 * (1.0 / 9.0);
+                vec3 nStd  = sqrt(max(nM2 * (1.0 / 9.0) - nMean * nMean, vec3(0.0)));
+                vec4 hNear = textureLod(sampler2D(t_nearHist, PBR_LINEAR), prevUV, 0.0);
+                vec3 hNearClamped = PbrYCoCgToRgb(clamp(PbrRgbToYCoCg(hNear.rgb), nMean - gamma * nStd, nMean + gamma * nStd));
+                float hNearAClamped = clamp(hNear.a, nMinA, nMaxA);
+                curNear  = mix(curNear,  hNearClamped,  histWeight);
+                curNearA = mix(curNearA, hNearAClamped, histWeight);
+            }
+        } else {
+            disocc = 1.0;
+        }
+    } else if (FlagResetTemporal()) {
+        disocc = 1.0;
+    }
+
+    // NaN/Inf safety
+    if (any(isnan(curFar))  || any(isinf(curFar)))  curFar  = fCenter.rgb;
+    if (any(isnan(curNear)) || any(isinf(curNear))) curNear = nCenter.rgb;
+
+    imageStore(i_farOut,   h, vec4(curFar, fCenter.a));
+    imageStore(i_nearOut,  h, vec4(curNear, saturate(curNearA)));
+    imageStore(i_histMeta, h, vec4(curDepthM, curSignedCoC, histWeight, disocc));
+}

@@ -1,0 +1,92 @@
+#version 450
+#extension GL_GOOGLE_include_directive : enable
+#extension GL_EXT_samplerless_texture_functions : require
+#include "MaterialPayload.glsl"
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 1, binding = 0) uniform texture2D t_scene;
+layout(set = 1, binding = 1) uniform texture2D t_material;
+layout(set = 1, binding = 2) uniform texture2D t_normals;
+layout(set = 1, binding = 3) uniform texture2D t_albedo;
+layout(set = 1, binding = 4) uniform texture2D t_wetFilm;
+layout(set = 1, binding = 5, rgba8) uniform image2D i_payload;
+
+layout(push_constant) uniform Push {
+    uint width;
+    uint height;
+    uint flags; // bit 0 = syncWetnessOnly, bit 1 = gbufferV2, bit 2 = allowSceneAlphaAo, bit 3 = overwriteVmOnly (binding 4 = vmDepth), bit 4 = reversedZ
+    uint pad;
+} pc;
+
+void main() {
+    const ivec2 px = ivec2(gl_GlobalInvocationID.xy);
+    if (px.x >= int(pc.width) || px.y >= int(pc.height)) return;
+
+    const bool syncWetOnly = (pc.flags & 1u) != 0u;
+    const bool overwriteVm = (pc.flags & 8u) != 0u;
+
+    if (syncWetOnly) {
+        const vec4 cur = imageLoad(i_payload, px);
+        if (!HasMaterialPayload(cur)) return;
+        const vec4 film = texelFetch(t_wetFilm, px, 0);
+        if (film.g <= 0.001) return;
+        float metal, oldRough, rmaosAO, f0;
+        DecodeMaterialPayload(cur, metal, oldRough, rmaosAO, f0);
+        const vec4 mat4v = texelFetch(t_material, px, 0);
+        const float rough = (mat4v.b >= 0.0 && mat4v.b <= 1.0)
+            ? mat4v.b
+            : ((mat4v.b <= -1.99 && mat4v.b >= -3.01) ? (-2.0 - mat4v.b) : oldRough);
+        const float wetShare = smoothstep(0.0, 0.25, film.g);
+        const float newF0 = mix(f0, 0.02, wetShare);
+        imageStore(i_payload, px, EncodeMaterialPayload(metal, rough, rmaosAO, newF0));
+        return;
+    }
+
+    if (overwriteVm) {
+        const float vmD = texelFetch(t_wetFilm, px, 0).r;
+        const bool isVm = ((pc.flags & 16u) != 0u) ? (vmD > 0.0) : (vmD < 0.99999);
+        if (!isVm) return;
+        const vec4 mat4vCheck = texelFetch(t_material, px, 0);
+        if (mat4vCheck.r <= 0.5) {
+            imageStore(i_payload, px, vec4(0.0));
+            return;
+        }
+    } else {
+        const vec4 cur = imageLoad(i_payload, px);
+        if (HasMaterialPayload(cur)) return; // Already populated accurately by visible GpuDrivenWorld pixels
+    }
+
+    const vec4 mat4v = texelFetch(t_material, px, 0);
+    if (mat4v.r <= 0.5 && texelFetch(t_albedo, px, 0).a <= 0.5) return;
+    if (mat4v.r <= 0.5) return;
+
+    const vec4 norm4 = texelFetch(t_normals, px, 0);
+    float model = floor(mat4v.r + 0.01);
+    if ((pc.flags & 2u) != 0u && model >= 15.5) model -= 16.0;
+    const float metal = (abs(model - 4.0) < 0.5)
+        ? 0.0
+        : clamp((mat4v.r - floor(mat4v.r + 0.004)) / 0.484375, 0.0, 1.0);
+    const float rough = (mat4v.b >= 0.0 && mat4v.b <= 1.0)
+        ? mat4v.b
+        : ((mat4v.b <= -1.99 && mat4v.b >= -3.01) ? (-2.0 - mat4v.b) : 1.0);
+
+    float rmaosAO = 1.0;
+    if ((pc.flags & 4u) != 0u) {
+        const vec4 scene4 = texelFetch(t_scene, px, 0);
+        if (scene4.a >= 3.99 && scene4.a <= 5.01) {
+            rmaosAO = clamp(scene4.a - 4.0, 0.0, 1.0);
+        }
+    }
+
+    float f0 = 0.04;
+    if (abs(model - 6.0) < 0.5) {
+        f0 = 0.028;
+    } else if (norm4.a > 0.99 && norm4.a < 2.005) {
+        const float q = floor(abs(norm4.a - (norm4.a > 1.5 ? 2.0 : 1.0)) * 1024.0 + 0.5);
+        const float s = floor((q + 0.5) / 48.0);
+        if (s > 0.5) f0 = clamp((s - 1.0) * 0.01, 0.0, kMatPayloadMaxF0);
+    }
+
+    imageStore(i_payload, px, EncodeMaterialPayload(metal, rough, rmaosAO, f0));
+}

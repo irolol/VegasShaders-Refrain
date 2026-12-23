@@ -1,0 +1,136 @@
+From ebd2c82e8e7b48e6328aa491841f22aca9d69a84 Mon Sep 17 00:00:00 2001
+From: adeesababa <263047020+adeesababa@users.noreply.github.com>
+Date: Sun, 6 Dec 2026 12:34:50 -0500
+Subject: [PATCH] NVR extension 1.9-gpuworld: blend-min pipeline mode and narrowed bindless barriers
+
+---
+diff --git a/src/d3d9/d3d9_nvr_bindless.cpp b/src/d3d9/d3d9_nvr_bindless.cpp
+index 9038ed5..1c7f780 100755
+--- a/src/d3d9/d3d9_nvr_bindless.cpp
++++ b/src/d3d9/d3d9_nvr_bindless.cpp
+@@ -152,6 +152,13 @@ namespace dxvk {
+         att[i].srcAlphaBlendFactor = VK_BLEND_FACTOR_DST_ALPHA;
+         att[i].dstAlphaBlendFactor = VK_BLEND_FACTOR_ZERO;
+         att[i].alphaBlendOp        = VK_BLEND_OP_ADD;
++      } else if (m_blend == NVR_EXT_BLEND_MIN) {
++        att[i].srcColorBlendFactor = VK_BLEND_FACTOR_ONE;
++        att[i].dstColorBlendFactor = VK_BLEND_FACTOR_ONE;
++        att[i].colorBlendOp        = VK_BLEND_OP_MIN;
++        att[i].srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
++        att[i].dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
++        att[i].alphaBlendOp        = VK_BLEND_OP_MIN;
+       }
+     }
+ 
+@@ -642,6 +649,7 @@ namespace dxvk {
+       else if (mipExtent.width != extent.width || mipExtent.height != extent.height) return D3DERR_INVALIDCALL;
+ 
+       DxvkImageViewKey key = sampleView->info();
++      key.packedSwizzle = 0u;
+       key.viewType   = VK_IMAGE_VIEW_TYPE_2D;
+       key.usage      = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+       key.layout     = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+@@ -779,7 +787,7 @@ namespace dxvk {
+       }
+ 
+       DxvkContextState savedState = ctx->nvrGetState();
+-      VkCommandBuffer cmd = ctx->nvrBeginRawCommands();
++      VkCommandBuffer cmd = ctx->nvrBeginRawCommandsNoBarrier();
+ 
+       std::array<Rc<DxvkImageView>, NVR_EXT_MAX_TARGETS> colorViews = { };
+       std::array<VkFormat, NVR_EXT_MAX_TARGETS> colorFormats = { };
+@@ -969,8 +977,15 @@ namespace dxvk {
+           lt.image->trackLayout(lt.rng, lt.layout);
+         {
+           VkMemoryBarrier2 preMem = { VK_STRUCTURE_TYPE_MEMORY_BARRIER_2 };
+-          preMem.srcStageMask  = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+-          preMem.srcAccessMask = VK_ACCESS_2_MEMORY_WRITE_BIT;
++          preMem.srcStageMask  = VK_PIPELINE_STAGE_2_TRANSFER_BIT
++                               | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT
++                               | VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT
++                               | VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT
++                               | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT;
++          preMem.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT
++                               | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT
++                               | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT
++                               | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+           preMem.dstStageMask  = VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT
+                                | VK_PIPELINE_STAGE_2_INDEX_INPUT_BIT
+                                | VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT
+@@ -1123,17 +1138,24 @@ namespace dxvk {
+ 
+         {
+           VkMemoryBarrier2 postMem = { VK_STRUCTURE_TYPE_MEMORY_BARRIER_2 };
+-          postMem.srcStageMask  = VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT
+-                                | VK_PIPELINE_STAGE_2_INDEX_INPUT_BIT
+-                                | VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT
++          postMem.srcStageMask  = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT
++                                | VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT
++                                | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT;
++          postMem.srcAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT
++                                | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
++          postMem.dstStageMask  = VK_PIPELINE_STAGE_2_TRANSFER_BIT
+                                 | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT
++                                | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT
+                                 | VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT
+                                 | VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT
+                                 | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT;
+-          postMem.srcAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT
++          postMem.dstAccessMask = VK_ACCESS_2_TRANSFER_READ_BIT
++                                | VK_ACCESS_2_TRANSFER_WRITE_BIT
++                                | VK_ACCESS_2_SHADER_SAMPLED_READ_BIT
++                                | VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT
++                                | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT
++                                | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT
+                                 | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+-          postMem.dstStageMask  = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+-          postMem.dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT;
+           VkDependencyInfo dep = { VK_STRUCTURE_TYPE_DEPENDENCY_INFO };
+           dep.memoryBarrierCount      = 1u;
+           dep.pMemoryBarriers         = &postMem;
+@@ -1143,7 +1165,6 @@ namespace dxvk {
+         }
+       }
+ 
+-      ctx->nvrEndRawCommands(cmd);
+       ctx->nvrSetState(std::move(savedState));
+ 
+       ctx->nvrTrack(cPipeState);
+diff --git a/src/d3d9/d3d9_nvr_ext.cpp b/src/d3d9/d3d9_nvr_ext.cpp
+index d807a10..ce23b49 100644
+--- a/src/d3d9/d3d9_nvr_ext.cpp
++++ b/src/d3d9/d3d9_nvr_ext.cpp
+@@ -537,6 +537,10 @@ namespace dxvk {
+         blend.setColorOp(VK_BLEND_FACTOR_DST_COLOR, VK_BLEND_FACTOR_ZERO, VK_BLEND_OP_ADD);
+         blend.setAlphaOp(VK_BLEND_FACTOR_DST_ALPHA, VK_BLEND_FACTOR_ZERO, VK_BLEND_OP_ADD);
+         break;
++      case NVR_EXT_BLEND_MIN:
++        blend.setColorOp(VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_ONE, VK_BLEND_OP_MIN);
++        blend.setAlphaOp(VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_ONE, VK_BLEND_OP_MIN);
++        break;
+       default:
+         blend.setColorOp(VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_ZERO, VK_BLEND_OP_ADD);
+         blend.setAlphaOp(VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_ZERO, VK_BLEND_OP_ADD);
+diff --git a/src/d3d9/d3d9_nvr_ext_api.h b/src/d3d9/d3d9_nvr_ext_api.h
+index 70e8f57..1c91ccb 100644
+--- a/src/d3d9/d3d9_nvr_ext_api.h
++++ b/src/d3d9/d3d9_nvr_ext_api.h
+@@ -46,7 +46,7 @@
+ #include <unknwn.h>
+ 
+ #define NVR_EXT_VERSION_MAJOR 1
+-#define NVR_EXT_VERSION_MINOR 6
++#define NVR_EXT_VERSION_MINOR 7
+ 
+ // 1.5-sm6 (NVR SM6 builds of its own passes, 2026-10-26): 64 resource slots per type and 96 bindings per pipeline (were 32 / 32),
+ // so a pass compiled without ps_3_0 limits is not held to 16-ish textures by the extension. NVR reads MaxSlots from GetInfo.
+@@ -97,6 +97,7 @@ enum NVR_EXT_BLEND {
+   NVR_EXT_BLEND_ALPHA    = 1,  // src.a * src + (1 - src.a) * dst
+   NVR_EXT_BLEND_ADD      = 2,  // src + dst
+   NVR_EXT_BLEND_MULTIPLY = 3,  // src * dst
++  NVR_EXT_BLEND_MIN      = 4,  // min(src, dst)
+ };
+ 
+ #define NVR_EXT_MAX_TARGETS 4
+-- 
+2.43.0

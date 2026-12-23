@@ -1,0 +1,83 @@
+From e10b7206aa82e511fa7ee41d5a6f41aa6a6126df Mon Sep 17 00:00:00 2001
+From: adeesababa <263047020+adeesababa@users.noreply.github.com>
+Date: Mon, 7 Dec 2026 02:33:30 -0500
+Subject: [PATCH] NVR extension 1.10-assetbank: lock allocation pool during
+ external import and extend retired bindless slot epoch to 64
+
+---
+ src/d3d9/d3d9_nvr_bindless.cpp |  2 +-
+ src/dxvk/dxvk_memory.cpp       | 24 ++++++++++++++++++++----
+ 2 files changed, 21 insertions(+), 5 deletions(-)
+
+diff --git a/src/d3d9/d3d9_nvr_bindless.cpp b/src/d3d9/d3d9_nvr_bindless.cpp
+index 7efbb43..b0ef063 100755
+--- a/src/d3d9/d3d9_nvr_bindless.cpp
++++ b/src/d3d9/d3d9_nvr_bindless.cpp
+@@ -841,7 +841,7 @@ namespace dxvk {
+       std::lock_guard<std::mutex> texLock(m_texMutex);
+       m_drawEpoch++;
+       for (size_t i = 0u; i < m_retiredSlots.size(); ) {
+-        if (m_drawEpoch - m_retiredSlots[i].epoch >= 8u) {
++        if (m_drawEpoch - m_retiredSlots[i].epoch >= 64u) {
+           m_freeSlots.push_back(m_retiredSlots[i].slot);
+           m_retiredSlots[i] = std::move(m_retiredSlots.back());
+           m_retiredSlots.pop_back();
+diff --git a/src/dxvk/dxvk_memory.cpp b/src/dxvk/dxvk_memory.cpp
+index 0a166bc..e88bb7d 100644
+--- a/src/dxvk/dxvk_memory.cpp
++++ b/src/dxvk/dxvk_memory.cpp
+@@ -1309,7 +1309,11 @@ namespace dxvk {
+     const VkBufferCreateInfo&         createInfo,
+     const DxvkAllocationInfo&         allocationInfo,
+     const DxvkBufferImportInfo&       importInfo) {
+-    Rc<DxvkResourceAllocation> allocation = m_allocationPool.create(this, nullptr);
++    Rc<DxvkResourceAllocation> allocation;
++    {
++      std::unique_lock lock(m_mutex);
++      allocation = m_allocationPool.create(this, nullptr);
++    }
+     allocation->m_flags.set(DxvkAllocationFlag::Imported);
+     allocation->m_resourceCookie = allocationInfo.resourceCookie;
+     allocation->m_size = createInfo.size;
+@@ -1328,7 +1332,11 @@ namespace dxvk {
+     const VkImageCreateInfo&          createInfo,
+     const DxvkAllocationInfo&         allocationInfo,
+           VkImage                     imageHandle) {
+-    Rc<DxvkResourceAllocation> allocation = m_allocationPool.create(this, nullptr);
++    Rc<DxvkResourceAllocation> allocation;
++    {
++      std::unique_lock lock(m_mutex);
++      allocation = m_allocationPool.create(this, nullptr);
++    }
+     allocation->m_flags.set(DxvkAllocationFlag::Imported);
+     allocation->m_resourceCookie = allocationInfo.resourceCookie;
+     allocation->m_image = imageHandle;
+@@ -1383,7 +1391,11 @@ namespace dxvk {
+       return nullptr;
+     }
+ 
+-    Rc<DxvkResourceAllocation> allocation = m_allocationPool.create(this, nullptr);
++    Rc<DxvkResourceAllocation> allocation;
++    {
++      std::unique_lock lock(m_mutex);
++      allocation = m_allocationPool.create(this, nullptr);
++    }
+     allocation->m_flags.set(DxvkAllocationFlag::OwnsImage, DxvkAllocationFlag::OwnsMemory);
+     allocation->m_resourceCookie = allocationInfo.resourceCookie;
+     allocation->m_memory         = memory;
+@@ -1447,7 +1459,11 @@ namespace dxvk {
+       return nullptr;
+     }
+ 
+-    Rc<DxvkResourceAllocation> allocation = m_allocationPool.create(this, nullptr);
++    Rc<DxvkResourceAllocation> allocation;
++    {
++      std::unique_lock lock(m_mutex);
++      allocation = m_allocationPool.create(this, nullptr);
++    }
+     allocation->m_flags.set(DxvkAllocationFlag::OwnsBuffer, DxvkAllocationFlag::OwnsMemory);
+     allocation->m_resourceCookie = allocationInfo.resourceCookie;
+     allocation->m_memory         = memory;
+-- 
+2.43.0
+

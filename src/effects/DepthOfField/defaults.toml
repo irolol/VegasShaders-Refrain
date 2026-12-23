@@ -1,0 +1,94 @@
+[_Shaders.DepthOfField.Bokeh]
+Bokeh = false                          # UNOFFICIAL (2026-10-26), needs the DXVK fork (the fork's d3d9.dll); does nothing on native D3D9 or stock DXVK. With the autofocus depth of field on (Enabled in a view), bright out-of-focus lights become real bokeh: each highlight is scattered by a compute pass as a disc or polygon of light with a hard edge, as a camera lens draws it, instead of the soft smudge the blur gives. Near and far fields follow the same focus and autofocus; a far light is hidden by an in-focus object in front of it. Off = exactly the old depth of field.
+BokehShape = 6                         # UNOFFICIAL, with Bokeh: the aperture's shape: 0 = disc, 5 to 8 = a polygon with that many sides (6 = hexagon).
+BokehThreshold = 0.75 # [0.0-1.0] UNOFFICIAL, with Bokeh: brightness (0-1, of the displayed colour) above which a highlight that stands out of its surroundings becomes a bokeh sprite.
+BokehIntensity = 1.0 # [0.0-10.0] UNOFFICIAL, with Bokeh: brightness of the bokeh sprites.
+BokehSize = 12.0 # [1.0-64.0] UNOFFICIAL, with Bokeh: radius in pixels (at 1080p, scaled with the screen height) of a fully out-of-focus light's bokeh.
+BokehRotation = 0.0                    # UNOFFICIAL, with Bokeh: rotation of the polygon shape, in degrees.
+BokehMaxSprites = 4096 # [256-16384] UNOFFICIAL, with Bokeh: most highlights scattered per frame; the cost grows with the number of lights in view and their size.
+
+[_Shaders.DepthOfField.Modern]
+AdsApertureScale = 0.75                # [0.35-2.0] Aperture f-stop multiplier while aiming down sights (<1 = shallower cinematic focus on your target; 1 = unchanged).
+AdsClearRadius = 0.14                  # [0.05-0.35] Screen-height radius around screen center kept razor-sharp while aiming down sights so iron sights and reticles never blur.
+AdsWeaponBlur = 0.55                   # [0.0-1.0] Near-field optical blur on the close rear receiver and peripheral weapon housing while aiming down sights (0 = sharp weapon in ADS).
+AnamorphicSqueeze = 1.0                # [1.0-2.0] Anamorphic lens squeeze ratio (1.0 = spherical circular bokeh, 1.33-2.0 = cinematic vertical elliptical ovals).
+Aperture = 2.8                         # [1.0-16.0] Physical lens aperture f-stop (f/1.4-2.0 cinematic shallow bokeh, f/2.8 balanced, f/5.6-8.0 subtle).
+ApertureRotation = 0.0                 # [-180.0-180.0] Rotation of the polygonal aperture diaphragm and diffraction starburst spikes in degrees.
+BladeCurvature = 0.25                  # [0.0-1.0] Aperture blade curvature: 0 = sharp straight polygon blades, 1 = fully rounded circular diaphragm.
+BokehBlades = 6                        # [0-9] Aperture diaphragm shape: 0 = circular, 5-9 = custom polygonal blades (6 = hexagonal, 8 = octagonal).
+BokehDistortion = 0.0                  # [-0.5-0.5] Radial optical pincushion/barrel bokeh distortion toward screen edges and corners.
+BokehHighlight = 0.85                  # [0.0-2.0] Reversible HDR highlight energy expansion so bright lamps and neon render as luminous bokeh discs without shifting flat areas.
+CatEye = 0.35                          # [0.0-1.0] Optical cat's-eye radial compression on off-axis bokeh discs near screen edges and corners.
+ChromaticAberration = 0.25             # [0.0-1.0] Longitudinal (axial) chromatic aberration (LoCA): physical R/G/B focus shift tinting far vs near bokeh rims.
+CropFactor = 1.0                       # [0.5-3.0] Camera sensor crop factor (1.0 = Full Frame, 1.5 = APS-C, 2.0 = Micro Four Thirds).
+DebugView = 0                          # [0-12] Diagnostic overlay: 0=Off, 1=Signed CoC, 2=Near CoC, 3=Far CoC, 4=Focus Plane, 5=Depth, 6=Tile Class, 7=Blur Radius, 8=Aperture Shape, 9=Temporal History, 10=Disocclusion, 11=HDR Highlights, 12=4-Way Composite Split.
+DialogueAperture = 2.0                 # [1.0-16.0] Lens aperture f-stop used during NPC dialogue for cinematic shallow depth of field.
+Diffraction = 0.20                     # [0.0-1.0] Fraunhofer aperture-blade diffraction starburst spikes on bright HDR highlights (scales with f-stop and blade count).
+DynamicScaling = true                  # Smoothly scales gather sample rings and scatter sprite budget when frame time exceeds DynamicTargetFps.
+DynamicTargetFps = 60.0                # [30.0-144.0] Frame-rate floor used by DynamicScaling to keep DoF responsive under heavy GPU load.
+Enabled = true                         # AAA physically based Vulkan Depth of Field (thin-lens CoC, hybrid compute gather + GPU-driven indirect HDR scatter, temporal stability, Pip-Boy DOF, and Weapon/ADS DOF). Off = legacy DoF.
+FarBlur = 1.0                          # [0.0-2.0] Far-field (background) blur multiplier.
+FocalLength = 50.0                     # [18.0-200.0] Virtual lens focal length in mm (35mm wide, 50mm standard prime, 85mm portrait bokeh).
+FocusDeadband = 0.015                  # [0.0-0.15] Diopter autofocus hysteresis deadband preventing micro-hunting on thin foliage or distant twigs.
+FocusSpeed = 0.35                      # [0.02-2.0] Smooth diopter autofocus rack time in seconds (lower = snappier, higher = cinematic pull).
+LensBreathing = 0.15                   # [0.0-1.0] Internal-focusing lens breathing (effective focal length shift at close focus distances).
+ManualFocus = 0.0                      # [0.0-500.0] 0 = automatic world-depth autofocus; >0 locks focus plane at this exact distance in metres.
+MaxBlur = 16.0                         # [4.0-40.0] Maximum bokeh disc radius in pixels at 1080p (scaled automatically with resolution).
+NearBlur = 0.65                        # [0.0-2.0] Near-field (foreground) blur multiplier.
+OnionRing = 0.20                       # [0.0-1.0] Subtle concentric aspheric lens element onion-ring modulation inside large bokeh discs.
+OpticalVignetting = 0.15               # [0.0-1.0] Physical aperture-coupled cos^4 optical vignetting (stronger wide open, fades stopped down).
+PipBoyBlur = 1.0                       # [0.0-2.0] World background bokeh strength while the Pip-Boy is open (the 3D Pip-Boy and arm stay razor-sharp; 0 = off).
+PipBoyFocus = 0.55                     # [0.25-2.0] Virtual arm's-length focus distance in metres when the Pip-Boy is open.
+PupilClipping = 0.35                   # [0.0-1.0] Two-circle mechanical lens barrel exit-pupil clipping on off-axis corner bokeh discs.
+Quality = 1                            # [0-2] Quality preset: 0 = Performance (19 taps, gather-only), 1 = High (37 taps + GPU indirect HDR scatter + temporal), 2 = Cinematic (61-91 taps + full HDR scatter + full aberrations).
+ScatterEnabled = true                  # Hybrid GPU-driven indirect HDR highlight scattering (automatically disabled on Performance preset).
+ScatterIntensity = 1.0                 # [0.0-3.0] Brightness multiplier for scattered HDR bokeh discs (1.0 = exact energy conservation with gather subtraction).
+ScatterMaxSprites = 8192               # [256-16384] Maximum HDR highlight bokeh sprites scattered per frame (Cinematic preset raises floor to 12288).
+ScatterThreshold = 0.95                # [0.4-4.0] Linear HDR luminance threshold above which isolated out-of-focus highlights are extracted into bokeh sprites.
+SensorSize = 36.0                      # [8.0-70.0] Camera sensor width in mm (23.5 = APS-C, 36.0 = 35mm Full Frame, 44.0 = Medium Format).
+SphericalAberration = 0.20             # [-1.0-1.0] Energy-normalized bokeh disc profile: -1 = creamy Gaussian core, 0 = uniform flat disc, +1 = bright crisp rim.
+TemporalStability = 0.82               # [0.0-0.95] Motion-reprojected temporal DoF accumulation weight with depth/CoC disocclusion and YCoCg variance clamping (0 = off).
+WeaponBlur = 0.0                       # [0.0-1.0] Hip-fire first-person weapon near-field blur (0 = weapon always razor-sharp while hip-firing; >0 softens close receiver when looking far).
+
+[_Shaders.DepthOfField.FirstPersonView]
+BaseBlurRadius = 1.0 # [0.0-10.0] Tap blur radius for bokeh passes and distant blur in first person.
+BlurFallOff = 1.5                      # Hyperfocal distance (x1000). Before this distance, near and far field are blurred. After, only the near field is.
+DiameterRange = 0.8                    # Bokeh treshold. Areas with brightness above this value will bloom in a bokeh like effect.
+DistantBlur = true                     # Activate a constant blurriness in the far distance to hide LOD.
+DistantBlurStrength = 1.0              # [0.0-4.0] UNOFFICIAL, applies immediately: strength multiplier for DistantBlur (0 = off, 1 = default; lower values let you set DistantBlurStartRange closer to soften mountain edges without excessive blur).
+DistantBlurEndRange = 150000           # Far end of the area blurred in the distance (fully blurry).
+DistantBlurStartRange = 30000          # Start of the area blurred in the distance (not yet blurry).
+Enabled = false                        # Wether to activate the DOF effect in first person.
+Mode = 0                               # Chose when the DOF is activated: 0: always, 1: not during dialog, 2: only in dialog.
+NearBlurCutOff = 100                   # Close up range that doesn't get blurred to avoid blurry gun/player character.
+Radius = 1.5 # [0.0-10.0] Tap blur radius for the plain blur pass in first person.
+
+[_Shaders.DepthOfField.Status]
+Enabled = true                         # Depth of Field blurriness with animated autofocus. Simulates a real camera autofocus with a focus on playability.
+JitterFix = true                       # UNOFFICIAL (2026-11-01), BUG FIX, applies immediately: with TAA, FSR or DLSS at native size the blur read the depth a fraction of a pixel off the picture (the depth keeps the frame's jitter), so blocks flickered along roofs and the skyline. On: the depth is read where the picture is. Off: as before.
+
+[_Shaders.DepthOfField.ThirdPersonView]
+BaseBlurRadius = 2.0 # [0.0-10.0] Tap blur radius for bokeh passes and distant blur in third person.
+BlurFallOff = 1.5                      # Hyperfocal distance (x1000). Before this distance, near and far field are blurred. After, only the near field is.
+DiameterRange = 0.8                    # Bokeh treshold. Areas with brightness above this value will bloom in a bokeh like effect.
+DistantBlur = true                     # Activate a constant blurriness in the far distance to hide LOD.
+DistantBlurStrength = 1.0              # [0.0-4.0] UNOFFICIAL, applies immediately: strength multiplier for DistantBlur (0 = off, 1 = default; lower values let you set DistantBlurStartRange closer to soften mountain edges without excessive blur).
+DistantBlurEndRange = 150000           # Far end of the area blurred in the distance (fully blurry).
+DistantBlurStartRange = 30000          # Start of the area blurred in the distance (not yet blurry).
+Enabled = false                        # Wether to activate the DOF effect in third person.
+Mode = 0                               # Chose when the DOF is activated: 0: always, 1: not during dialog, 2: only in dialog.
+NearBlurCutOff = 200                   # Close up range that doesn't get blurred to avoid blurry gun/player character.
+Radius = 1.5 # [0.0-10.0] Tap blur radius for the plain blur pass in third person.
+
+[_Shaders.DepthOfField.VanityView]
+BaseBlurRadius = 2.0 # [0.0-10.0] Tap blur radius for bokeh passes and distant blur in vanity camera.
+BlurFallOff = 1.5                      # Hyperfocal distance (x1000). Before this distance, near and far field are blurred. After, only the near field is.
+DiameterRange = 0.8                    # Bokeh treshold. Areas with brightness above this value will bloom in a bokeh like effect.
+DistantBlur = true                     # Activate a constant blurriness in the far distance to hide LOD.
+DistantBlurStrength = 1.0              # [0.0-4.0] UNOFFICIAL, applies immediately: strength multiplier for DistantBlur (0 = off, 1 = default; lower values let you set DistantBlurStartRange closer to soften mountain edges without excessive blur).
+DistantBlurEndRange = 150000           # Far end of the area blurred in the distance (fully blurry).
+DistantBlurStartRange = 30000          # Start of the area blurred in the distance (not yet blurry).
+Enabled = false                        # Wether to activate the DOF effect in vanity camera (free rotation camera).
+Mode = 0                               # Chose when the DOF is activated: 0: always, 1: not during dialog, 2: only in dialog.
+NearBlurCutOff = 0                     # Close up range that doesn't get blurred to avoid blurry gun/player character.
+Radius = 1.5 # [0.0-10.0] Tap blur radius for the plain blur pass in vanity camera.

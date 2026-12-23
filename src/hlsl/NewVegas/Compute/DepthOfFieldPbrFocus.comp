@@ -1,0 +1,135 @@
+// AAA PBR DOF Pass 0 (Vulkan Compute): Smooth Diopter World Autofocus + Focus Stabilization + Indirect Reset.
+// Uses a single 8x8 workgroup with shared memory + Vulkan 1.1 subgroup reductions to evaluate a 64-tap
+// center-weighted Gaussian pattern on raw WORLD depth (ignoring 1st-person weapon & Pip-Boy), applies
+// diopter deadband hysteresis so thin foliage doesn't hunt, computes lens-breathing effective focal length
+// and optical magnification, writes FocusState SSBO, and resets the GPU-driven scatter VkDrawIndirectCommand.
+#version 450
+#extension GL_GOOGLE_include_directive : enable
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+#include "DepthOfFieldPbr.glsl"
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 1, binding = 0) uniform texture2D t_worldDepth; // Raw world INTZ depth (excludes weapon/Pip-Boy)
+
+layout(set = 1, binding = 1, std430) buffer FocusBuf {
+    PbrFocusData state;
+};
+
+layout(set = 1, binding = 2, std430) writeonly buffer IndirectBuf {
+    uint vertexCount;
+    uint instanceCount;
+    uint firstVertex;
+    uint firstInstance;
+} indirect;
+
+shared float s_diopter[64];
+shared float s_weight[64];
+
+void main() {
+    uint idx = gl_LocalInvocationIndex; // 0..63
+
+    // Reset GPU-driven indirect scatter draw arguments on lane 0 (6 verts per quad, 0 instances initially).
+    if (idx == 0u) {
+        indirect.vertexCount   = 6u;
+        indirect.instanceCount = 0u;
+        indirect.firstVertex   = 0u;
+        indirect.firstInstance = 0u;
+    }
+
+    float minF = max(u.focus.y, 0.15);
+    float maxF = max(u.focus.z, minF + 1.0);
+
+    // Manual focus override (> 0 m)
+    if (u.focus.w > 0.001) {
+        if (idx == 0u) {
+            float mf = clamp(u.focus.w, minF, maxF);
+            float prevM = (state.focusMeters > 0.05 && !FlagResetFocus()) ? state.focusMeters : mf;
+            float fEff = PbrEffectiveFocal(u.lens.x, mf);
+            state.prevFocusMeters = prevM;
+            state.focusMeters     = mf;
+            state.focusDiopter    = 1.0 / mf;
+            state.focusVelocity   = abs(1.0 / mf - 1.0 / max(prevM, 0.1));
+            state.targetMeters    = mf;
+            state.effectiveFocal  = fEff;
+            state.magnification   = fEff / max(mf - fEff, 0.05);
+            state.pad0            = 0.0;
+        }
+        return;
+    }
+
+    // 64-tap Vogel disk Gaussian-weighted grid around screen center (tightened during ADS).
+    float ads = saturate(u.weapon.y);
+    float radius = mix(0.038, 0.011, ads);
+    vec2 aspectScale = vec2(u.res.y * u.res.z, 1.0); // (H/W, 1)
+    vec2 centerUV = vec2(0.5) - u.jitter.xy;
+
+    float rNorm = sqrt((float(idx) + 0.5) / 64.0);
+    float theta = float(idx) * 2.39996323; // golden angle
+    vec2 off = vec2(cos(theta), sin(theta)) * (rNorm * radius) * aspectScale;
+    vec2 wuv = clamp((centerUV + off) * u.worldRect.xy, vec2(0.0), max(u.worldRect.xy, vec2(1.0e-4)));
+
+    float raw = textureLod(sampler2D(t_worldDepth, PBR_POINT), wuv, 0.0).x;
+    float vz = PbrViewZFromRaw(raw, u.depthCfg.x, u.depthCfg.y);
+    float m = clamp(vz * MetersPerUnit, minF, maxF);
+    float diopter = 1.0 / m;
+
+    // Strong center Gaussian weight (sigma ~ 0.42 of footprint) so crosshair target dominates
+    float w = exp(-rNorm * rNorm * 5.2);
+    if (idx == 0u) w *= 2.5; // extra anchor on exact crosshair pixel
+
+    // Subgroup reduction first, then shared memory reduction across subgroups
+    float sgD = subgroupAdd(diopter * w);
+    float sgW = subgroupAdd(w);
+
+    s_diopter[idx] = 0.0;
+    s_weight[idx]  = 0.0;
+    barrier();
+
+    if (subgroupElect()) {
+        s_diopter[gl_SubgroupID] = sgD;
+        s_weight[gl_SubgroupID]  = sgW;
+    }
+    barrier();
+
+    if (idx == 0u) {
+        float totalD = 0.0;
+        float totalW = 0.0;
+        uint numSubgroups = min(gl_NumSubgroups, 64u);
+        for (uint s = 0u; s < numSubgroups; s++) {
+            totalD += s_diopter[s];
+            totalW += s_weight[s];
+        }
+
+        float targetDiopter = clamp(totalD / max(totalW, 1.0e-5), 1.0 / maxF, 1.0 / minF);
+        float prevDiopter = state.focusDiopter;
+        float prevMeters  = state.focusMeters;
+
+        bool invalidPrev = FlagResetFocus() || prevDiopter <= 1.0e-5 || isnan(prevDiopter) || isinf(prevDiopter);
+        float smoothDiopter = targetDiopter;
+        if (!invalidPrev) {
+            float diff = abs(targetDiopter - prevDiopter);
+            // Scale diopter deadband relative to target distance so thin foliage never hunts
+            // without freezing autofocus at medium or long distances.
+            float deadband = max(u.quality.z, 0.0);
+            float effDeadband = min(deadband, 0.05 * max(targetDiopter, prevDiopter));
+            float moveGain = smoothstep(effDeadband * 0.35, effDeadband * 1.5 + 0.001, diff);
+            float alpha = saturate(u.focus.x) * moveGain;
+            smoothDiopter = mix(prevDiopter, targetDiopter, alpha);
+        }
+
+        float focusMeters = clamp(1.0 / max(smoothDiopter, 1.0e-5), minF, maxF);
+        float effFocus = mix(focusMeters, u.pipboy.z, saturate(u.pipboy.x));
+        float fEff = PbrEffectiveFocal(u.lens.x, effFocus);
+
+        state.prevFocusMeters = invalidPrev ? focusMeters : clamp(prevMeters, minF, maxF);
+        state.focusMeters     = focusMeters;
+        state.focusDiopter    = smoothDiopter;
+        state.focusVelocity   = invalidPrev ? 0.0 : abs(smoothDiopter - prevDiopter);
+        state.targetMeters    = clamp(1.0 / targetDiopter, minF, maxF);
+        state.effectiveFocal  = fEff;
+        state.magnification   = fEff / max(effFocus - fEff, 0.05);
+        state.pad0            = 0.0;
+    }
+}

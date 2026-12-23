@@ -1,0 +1,17 @@
+*/Debug
+*/Release
+packages
+.vs/*
+*.aps
+*.fx
+/build/*
+Configurator/target
+*.pso
+*.vso
+# no-limits replacements are generated per build/settings (tools/nvr-dxvk/replace/nolimits.py); not committed
+src/hlsl/NewVegas/Compute/Replace/
+# the RT helper's own build output (msbuild of tools/nvr-rt-helper/NvrRtHelper.vcxproj)
+tools/nvr-rt-helper/bin/
+tools/nvr-rt-helper/obj/
+tools/nvr-rt-host/fork-path.txt
+__pycache__/

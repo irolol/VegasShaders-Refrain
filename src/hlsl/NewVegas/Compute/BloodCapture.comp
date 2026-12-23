@@ -1,0 +1,290 @@
+// UNOFFICIAL 2026-11-28 BloodFluid (core/BloodFluid.h): Stage 1 — Initialize newly allocated
+// patch slots and capture static/terrain G-buffer floor heights (classes 1 & 4 only, strictly
+// ignoring actors, limbs, clothing, weapons, and foliage) via 2-step epipolar reprojection.
+// Compile: glslangValidator -V --target-env vulkan1.1 -o BloodCapture.spv BloodCapture.comp
+#version 450
+#extension GL_GOOGLE_include_directive : enable
+#extension GL_EXT_samplerless_texture_functions : require
+#include "Common.glsl"
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 1, binding = 0) uniform texture2D t_normals;   // TESR_CapturedNormalsBuffer
+layout(set = 1, binding = 1) uniform texture2D t_depth;     // TESR_DeferredDepthLinear or TESR_DeferredDepth
+layout(set = 1, binding = 2) uniform texture2D t_material;  // TESR_MaterialBuffer
+layout(set = 1, binding = 3) uniform texture2D t_albedo;    // TESR_AlbedoBuffer
+layout(set = 1, binding = 4, rgba32f) uniform image2D i_groundIn;  // Atlas GroundTex[read]
+layout(set = 1, binding = 5, rgba32f) uniform image2D i_groundOut; // Atlas GroundTex[write]
+layout(set = 1, binding = 6, rgba32f) uniform image2D i_fluidOut;  // Atlas FluidTex[read] (cleared only when flag bit 0 set)
+
+layout(push_constant) uniform Push {
+    uint pointSampler;
+    uint pad0;
+    uint pad1;
+    uint pad2;
+} pc;
+
+struct PatchInfo {
+    vec4 origin; // xy = min world corner, z = anchor Z, w = texelSize
+    vec4 meta;   // xy = seed slope (dz/dx, dz/dy), z = flags (bit0: clear), w = atlas slot (0..63)
+};
+
+struct GeyserInfo {
+    vec4 originAge; // xyz = stump world pos, w = age (s)
+    vec4 velPress;  // xyz = initial ballistic velocity, w = pressure scale
+    vec4 meta;      // x = gravity (-386), y = stream radius, z = heartbeat phase, w = duration (s)
+};
+
+layout(set = 2, binding = 0, std140) uniform CaptureUBO {
+    ivec4 viewport;      // box.left, box.top, box.w, box.h
+    ivec4 counts;        // x = activeCount, y = geyserCount, z = bMovieMode, w = 0
+    vec4  cam[6];        // DeferredDepth::Frame[0..5]
+    vec4  world;         // xyz = camPos, w = depthMode (0=none, 1=linear, 2=raw INTZ)
+    vec4  simDt;         // x = dt, y = poolVol, z = 0, w = 0
+    PatchInfo  patches[64];
+    GeyserInfo geysers[16];
+    vec4       patchColor[64];
+    vec4       geyserColor[16];
+} cb;
+
+shared vec4 s_hitPos[16]; // xyz = world collision pos, w = pooled deposit volume (dt * rate)
+shared vec4 s_hitVel[16]; // xy = impact flow vel, z = pool emitter radius, w = 0
+
+vec3 WSDecode(vec2 e) {
+    vec3 n = vec3(e, 1.0 - abs(e.x) - abs(e.y));
+    const float t = clamp(-n.z, 0.0, 1.0);
+    n.xy += vec2(n.x >= 0.0 ? -t : t, n.y >= 0.0 ? -t : t);
+    return normalize(n);
+}
+
+float DDViewZ(float device, float dd2w, float dd4w) {
+    float den = device - dd2w;
+    den = abs(den) < 1.0e-12 ? (dd4w < 0.0 ? -1.0e-12 : 1.0e-12) : den;
+    return dd4w / den;
+}
+
+vec3 DDRay(vec2 vpos) {
+    const vec2 local = (vpos - cb.cam[3].zw) * cb.cam[3].xy;
+    const vec2 ndc = vec2(local.x * 2.0 - 1.0, 1.0 - local.y * 2.0) - cb.cam[5].xy;
+    return cb.cam[2].xyz + cb.cam[0].xyz * (ndc.x * cb.cam[0].w) + cb.cam[1].xyz * (ndc.y * cb.cam[1].w);
+}
+
+bool ProjectWorld(vec3 W, out ivec2 outPx, out float outViewZ) {
+    const vec3 P = W - cb.world.xyz;
+    outViewZ = dot(P, cb.cam[2].xyz);
+    if (outViewZ <= 2.0) {
+        outPx = ivec2(-1);
+        return false;
+    }
+    const float ndcX = dot(P, cb.cam[0].xyz) / (outViewZ * cb.cam[0].w);
+    const float ndcY = dot(P, cb.cam[1].xyz) / (outViewZ * cb.cam[1].w);
+    const vec2 n = vec2(ndcX, ndcY) + cb.cam[5].xy;
+    const vec2 local = vec2(n.x * 0.5 + 0.5, 0.5 - n.y * 0.5);
+    const vec2 vpos = local / cb.cam[3].xy + cb.cam[3].zw;
+    outPx = ivec2(floor(vpos + 0.5));
+    return outPx.x >= cb.viewport.x && outPx.y >= cb.viewport.y &&
+           outPx.x < (cb.viewport.x + cb.viewport.z) && outPx.y < (cb.viewport.y + cb.viewport.w);
+}
+
+vec3 ReconstructWorld(ivec2 px) {
+    const vec2 vpos = vec2(px);
+    const vec3 ray = DDRay(vpos);
+    const float rayInvLen = inversesqrt(max(dot(ray, ray), 1.0e-8));
+    const float storedZ = texelFetch(t_normals, px, 0).b * rayInvLen;
+    float viewZ = storedZ;
+    if (cb.world.w > 0.5) {
+        const float rawDepth = textureLod(sampler2D(t_depth, NVR_SAMPLER(pc.pointSampler)), (vpos + 0.5) * cb.cam[5].zw, 0.0).x;
+        const float candZ = cb.world.w > 1.5 ? DDViewZ(rawDepth, cb.cam[2].w, cb.cam[4].w) : rawDepth;
+        if (abs(candZ - storedZ) <= storedZ * (1.0 / 256.0) + 1.0) viewZ = candZ;
+    }
+    return cb.world.xyz + ray * viewZ;
+}
+
+float SampleSceneViewZ(ivec2 px) {
+    float viewZ = 1.0e6;
+    const vec2 vpos = vec2(px);
+    const vec3 ray = DDRay(vpos);
+    const float rayInvLen = inversesqrt(max(dot(ray, ray), 1.0e-8));
+    if (cb.world.w > 0.5) {
+        const float rawDepth = textureLod(sampler2D(t_depth, NVR_SAMPLER(pc.pointSampler)), (vpos + 0.5) * cb.cam[5].zw, 0.0).x;
+        const float candZ = cb.world.w > 1.5 ? DDViewZ(rawDepth, cb.cam[2].w, cb.cam[4].w) : rawDepth;
+        if (candZ > 0.5 && candZ < 50000.0) viewZ = candZ;
+    } else {
+        const float nb = texelFetch(t_normals, px, 0).b;
+        if (nb > 0.5) viewZ = nb * rayInvLen;
+    }
+    return viewZ;
+}
+
+bool IsStaticOrLand(ivec2 px) {
+    const vec4 alb = texelFetch(t_albedo, px, 0);
+    if (alb.a <= 1.0001) return false;
+    const vec4 mat = texelFetch(t_material, px, 0);
+    if (mat.r <= 0.5) return false;
+    float model = floor(mat.r + 0.01);
+    if (model > 15.5) model -= 16.0;
+    return abs(model - 1.0) < 0.5 || abs(model - 4.0) < 0.5;
+}
+
+void main() {
+    const int activeIdx = int(gl_GlobalInvocationID.z);
+    if (activeIdx >= cb.counts.x) return;
+
+    // Uniform fast-copy early-out for sleeping/settled pools before geyser barrier()
+    const PatchInfo p0 = cb.patches[activeIdx];
+    const int flags0 = int(p0.meta.z + 0.5);
+    if ((flags0 & 2) != 0) {
+        const int tx0 = int(gl_GlobalInvocationID.x);
+        const int ty0 = int(gl_GlobalInvocationID.y);
+        if (tx0 < 128 && ty0 < 128) {
+            const int slot0 = int(p0.meta.w + 0.5);
+            const ivec2 ac0 = ivec2((slot0 & 7) * 128 + tx0, (slot0 >> 3) * 128 + ty0);
+            imageStore(i_groundOut, ac0, imageLoad(i_groundIn, ac0));
+        }
+        return;
+    }
+
+    // 3D depth-buffer collision test for active arterial geysers (uniform control flow for barrier)
+    if (cb.counts.y > 0 && cb.simDt.x > 1.0e-5) {
+        if (gl_LocalInvocationIndex < uint(cb.counts.y)) {
+            const uint idx = gl_LocalInvocationIndex;
+            s_hitPos[idx] = vec4(0.0);
+            s_hitVel[idx] = vec4(0.0);
+            const GeyserInfo gInf = cb.geysers[idx];
+            const vec3 O_jet = gInf.originAge.xyz;
+            const vec3 V_jet = gInf.velPress.xyz;
+            const float grav = gInf.meta.x;
+
+            const float gAge = gInf.originAge.w;
+            const float gDur = max(gInf.meta.w, 2.0);
+            const float maxS = min(0.92, gAge * 1.15);
+            const float minS = max(0.0, gAge - (gDur - 0.85)) * 1.15;
+
+            if (maxS > minS + 0.02) {
+                ivec2 cPx0;
+                float prevViewZ = 0.0;
+                bool prevBehind = false;
+                const vec3 pInit = O_jet + V_jet * minS + vec3(0.0, 0.0, 0.5 * grav * minS * minS);
+                if (ProjectWorld(pInit, cPx0, prevViewZ)) {
+                    prevBehind = (prevViewZ > SampleSceneViewZ(cPx0) + 2.0);
+                }
+
+                for (int k = 1; k <= 16; k++) {
+                    const float s = mix(minS, maxS, float(k) / 16.0);
+                    const vec3 pCur = O_jet + V_jet * s + vec3(0.0, 0.0, 0.5 * grav * s * s);
+                    ivec2 cPx;
+                    float curViewZ;
+                    if (ProjectWorld(pCur, cPx, curViewZ)) {
+                        const float surfZ = SampleSceneViewZ(cPx);
+                        if (curViewZ > surfZ + 2.0) {
+                            if ((k >= 3 || minS > 0.05) && !prevBehind && (curViewZ - surfZ) < 28.0) {
+                                vec3 hitW = ReconstructWorld(cPx);
+                                const vec3 hitN = WSDecode(texelFetch(t_normals, cPx, 0).rg);
+                                if (hitN.z < 0.48) hitW.xy += hitN.xy * 4.5;
+                                const float beat = max(0.0, sin(gInf.originAge.w * 11.8 + gInf.meta.z));
+                                const float rate = 0.72 * cb.simDt.y * gInf.velPress.w * (0.28 + 0.85 * beat * beat) * cb.simDt.x;
+                                s_hitPos[idx] = vec4(hitW, rate);
+                                s_hitVel[idx] = vec4(clamp(V_jet.xy * 0.12, -14.0, 14.0), cb.counts.z > 0 ? 9.5 : 7.0, 0.0);
+                                break;
+                            }
+                            prevBehind = true;
+                        } else {
+                            prevBehind = false;
+                        }
+                        prevViewZ = curViewZ;
+                    } else {
+                        prevBehind = false;
+                    }
+                }
+            }
+        }
+        barrier();
+    }
+
+    const int tx = int(gl_GlobalInvocationID.x);
+    const int ty = int(gl_GlobalInvocationID.y);
+    if (tx >= 128 || ty >= 128) return;
+
+    const PatchInfo p = cb.patches[activeIdx];
+    const int slot = int(p.meta.w + 0.5);
+    const ivec2 ac = ivec2((slot & 7) * 128 + tx, (slot >> 3) * 128 + ty);
+
+    const float ts = p.origin.w;
+    const float wx = p.origin.x + (float(tx) + 0.5) * ts;
+    const float wy = p.origin.y + (float(ty) + 0.5) * ts;
+
+    const int flags = int(p.meta.z + 0.5);
+    vec4 g;
+    if ((flags & 1) != 0) {
+        imageStore(i_fluidOut, ac, vec4(0.0));
+        const float dx = wx - (p.origin.x + 64.0 * ts);
+        const float dy = wy - (p.origin.y + 64.0 * ts);
+        const float gz = clamp(p.meta.x * dx + p.meta.y * dy, -48.0, 48.0);
+        const float nz = inversesqrt(1.0 + p.meta.x * p.meta.x + p.meta.y * p.meta.y);
+        // r: relative floor Z, g: confidence (0.15=bone seed), b: floor normal.z, a: recency
+        g = vec4(gz, 0.15, nz, 0.0);
+    } else {
+        g = imageLoad(i_groundIn, ac);
+        g.a = max(g.a - 0.1, 0.0);
+    }
+
+    // 2-step epipolar static/terrain floor height capture
+    float candZ = p.origin.z + g.r;
+    ivec2 px0;
+    float vz0;
+    if (ProjectWorld(vec3(wx, wy, candZ), px0, vz0)) {
+        if (IsStaticOrLand(px0)) {
+            const vec3 W0 = ReconstructWorld(px0);
+            if (abs(W0.z - p.origin.z) < 96.0) candZ = W0.z;
+        }
+    }
+
+    ivec2 px1;
+    float vz1;
+    if (ProjectWorld(vec3(wx, wy, candZ), px1, vz1)) {
+        if (IsStaticOrLand(px1)) {
+            const vec3 W1 = ReconstructWorld(px1);
+            const float hErr = length(W1.xy - vec2(wx, wy));
+            const float relZ = W1.z - p.origin.z;
+            if (hErr < ts * 1.45 && abs(relZ) < 96.0) {
+                const vec3 Ns = WSDecode(texelFetch(t_normals, px1, 0).rg);
+                // Ignore near-vertical wall hits on edge grazes when we already have an established floor
+                const float blend = (g.g < 0.90) ? 0.85 : 0.25;
+                g.r = mix(g.r, relZ, blend);
+                g.g = 1.0;
+                g.b = mix(g.b, saturate(Ns.z), blend);
+                g.a = 1.0;
+            }
+        }
+    }
+
+    imageStore(i_groundOut, ac, g);
+
+    // Deposit collided 3D geyser blood directly onto the thin-film fluid atlas where streams strike geometry
+    if ((flags & 1) == 0 && cb.counts.y > 0 && cb.simDt.x > 1.0e-5 && g.b > 0.45) {
+        float addH = 0.0;
+        vec2 addV = vec2(0.0);
+        for (int i = 0; i < cb.counts.y; i++) {
+            const vec4 hp = s_hitPos[i];
+            if (hp.w <= 1.0e-5) continue;
+            const vec3 colDiff = abs(cb.patchColor[activeIdx].rgb - cb.geyserColor[i].rgb);
+            if ((colDiff.r + colDiff.g + colDiff.b) >= 0.25) continue;
+            const vec4 hv = s_hitVel[i];
+            const float d = length(vec2(wx, wy) - hp.xy);
+            const float rad = max(hv.z, 1.0);
+            if (d < rad && abs((hp.z - p.origin.z) - g.r) < 38.0) {
+                const float u = 1.0 - (d * d) / (rad * rad);
+                const float kW = u * u;
+                addH += hp.w * kW;
+                addV += hv.xy * kW;
+            }
+        }
+        if (addH > 1.0e-5) {
+            vec4 f = imageLoad(i_fluidOut, ac);
+            f.g = (f.g * f.r) / max(f.r + addH, 1.0e-5);
+            f.r += addH;
+            f.ba += addV * 0.25;
+            imageStore(i_fluidOut, ac, f);
+        }
+    }
+}

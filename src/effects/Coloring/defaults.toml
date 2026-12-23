@@ -1,0 +1,21 @@
+[_Shaders.Coloring.Default]
+BaseGamma = 1.6
+Bleach = 0.1 # [0.0-1.0] Bleach-bypass luminance blend strength.
+BleachLuma = 0.2
+ColorCurve = 1.2
+ColorCurveB = 1.0
+ColorCurveG = 1.0
+ColorCurveR = 0.9
+Contrast = 0.8 # [0.0-2.0] Linear contrast multiplier from black.
+EffectGamma = 0.9
+EffectGammaB = 1.0
+EffectGammaG = 1.0
+EffectGammaR = 1.0
+Fade = 0.0 # [0.0-1.0] Green/blue channel cross-fade amount.
+Linearization = 1.1
+Saturation = -0.1 # [-1.0-1.0] Saturation adjustment (negative boosts saturation, positive desaturates).
+Strength = 0.5 # [0.0-1.0] Overall effect blend weight.
+
+[_Shaders.Coloring.Status]
+Enabled = false                        #
+

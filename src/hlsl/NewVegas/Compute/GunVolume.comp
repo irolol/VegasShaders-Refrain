@@ -1,0 +1,297 @@
+// UNOFFICIAL 2026-11-28 GunFX (core/GunFX.h): Full-res Bilateral Gunsmoke Composite, Tiled Ballistic Powder Sparks,
+// and Depth-Aware Barrel Heat Haze & Muzzle Blast Shockwave (reads half-res GunSmokeHalf.comp output on binding 6).
+// Compile: glslangValidator -V --target-env vulkan1.1 -o GunVolume.spv GunVolume.comp
+#version 450
+#extension GL_GOOGLE_include_directive : enable
+#extension GL_EXT_samplerless_texture_functions : require
+#include "Common.glsl"
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 1, binding = 0) uniform texture2D t_depth;      // TESR_DepthBuffer (CombinedDepthTexture: .x = viewZ / farZ)
+layout(set = 1, binding = 1) uniform texture2D t_vmDepth;    // DepthTextureViewModel (raw INTZ, > 0 on 1st-person gun/arms)
+layout(set = 1, binding = 2) uniform texture2D t_weaponMask; // TESR_WeaponMask
+layout(set = 1, binding = 3) uniform texture3D t_noise;      // NoiseVolume.dds (kept in layout parity with GunSmokeHalf)
+layout(set = 1, binding = 4) uniform texture2D t_sceneCopy;  // Copy of HDR scene when heat haze or blast distortion runs
+layout(set = 1, binding = 5, rgba16f) uniform image2D i_scene;
+layout(set = 1, binding = 6) uniform texture2D t_smokeHalf;  // Half-res HDR gunsmoke (rgb = accum, a = trans)
+
+layout(push_constant) uniform Push {
+    uint pointSampler;
+    uint linearSampler;
+    uint noiseSampler;
+    uint pad0;
+} pc;
+
+struct SmokeSeg {
+    vec4 pA_rA;
+    vec4 pB_rB;
+    vec4 dA_dB_age_sty;
+};
+
+struct HazeBlob {
+    vec4 posRad;
+    vec4 densAgeSeed;
+};
+
+struct SparkInfo {
+    vec4 pA_rad;
+    vec4 pB_life;
+};
+
+layout(set = 2, binding = 0, std140) uniform VolumeUBO {
+    ivec4 viewport;   // left, top, width, height
+    ivec4 counts;     // smokeCount, hazeCount, reserved, sparkCount
+    ivec4 flags;      // hasVmDepth, hasWeaponMask, hasDistortCopy, debugView
+    vec4  cam[6];     // DeferredDepth::Frame[0..5]
+    vec4  eyeDepth;   // eye.xyz, farZ
+    vec4  params;     // smokeBrightness, smokeOpacity, timeSec, unused
+    vec4  sunDir;     // toSun.xyz, isExterior (0/1)
+    vec4  sunColor;   // linear sunCol.rgb, playerMoveFactor (0..1)
+    vec4  gamma;      // gamma, 1/gamma, isLinear, noiseAmount
+    vec4  ambient;    // flat ambient.rgb, w = skyScale
+    vec4  skySH[9];
+    vec4  flashPosInt;// flashWorld.xyz, flashIntensity
+    vec4  flashColRad;// rgb, flashRadius
+    vec4  hazeLine;   // muzzleUV.xy, rearUV.xy (local viewport UV 0..1)
+    vec4  hazeParams; // heatHazePx, barrelViewDepth, blastPx, blastRadiusPx
+    SmokeSeg   smoke[96];
+    HazeBlob   haze[24];
+    SparkInfo  sparks[32];
+} cb;
+
+shared uint s_tileSparkCount;
+shared uint s_tileSparkIdx[32];
+
+vec3 DDRay(vec2 vpos) {
+    const vec2 local = (vpos - cb.cam[3].zw) * cb.cam[3].xy;
+    const vec2 ndc = vec2(local.x * 2.0 - 1.0, 1.0 - local.y * 2.0) - cb.cam[5].xy;
+    return cb.cam[2].xyz + cb.cam[0].xyz * (ndc.x * cb.cam[0].w) + cb.cam[1].xyz * (ndc.y * cb.cam[1].w);
+}
+
+bool ProjectPointWithRad(vec3 W, float rad, out vec2 outPx, out float outRx, out float outRy, out float outVz) {
+    const vec3 P = W - cb.eyeDepth.xyz;
+    outVz = dot(P, cb.cam[2].xyz);
+    if (outVz <= 1.0 + rad) {
+        outPx = vec2(0.0);
+        outRx = 0.0;
+        outRy = 0.0;
+        return false;
+    }
+    const float ndcX = dot(P, cb.cam[0].xyz) / (outVz * cb.cam[0].w);
+    const float ndcY = dot(P, cb.cam[1].xyz) / (outVz * cb.cam[1].w);
+    const vec2 n = vec2(ndcX, ndcY) + cb.cam[5].xy;
+    const vec2 local = vec2(n.x * 0.5 + 0.5, 0.5 - n.y * 0.5);
+    outPx = local / cb.cam[3].xy + cb.cam[3].zw;
+    outRx = (rad / max((outVz - rad) * cb.cam[0].w, 1.0e-3)) * (0.5 / cb.cam[3].x) + 3.0;
+    outRy = (rad / max((outVz - rad) * cb.cam[1].w, 1.0e-3)) * (0.5 / cb.cam[3].y) + 3.0;
+    return true;
+}
+
+bool SegmentOverlapsTile(vec3 A, vec3 B, float rad, vec2 tileMin, vec2 tileMax) {
+    const vec3 M = 0.5 * (A + B);
+    const float hl = 0.5 * length(B - A) + rad;
+    const vec3 P = M - cb.eyeDepth.xyz;
+    const float vz = dot(P, cb.cam[2].xyz);
+    if (vz + hl <= 0.25) return false;
+    if (vz - hl <= 1.5) return true;
+    vec2 cx;
+    float rx, ry, ovz;
+    if (!ProjectPointWithRad(M, hl, cx, rx, ry, ovz)) return true;
+    return (cx.x + rx >= tileMin.x && cx.x - rx <= tileMax.x &&
+            cx.y + ry >= tileMin.y && cx.y - ry <= tileMax.y);
+}
+
+void RaySegmentClosest(vec3 O, vec3 D, vec3 A, vec3 B, out float outU, out float outTRay, out vec3 outPoint, out float outDistSq) {
+    const vec3 AB = B - A;
+    const vec3 AO = O - A;
+    const float ab2 = max(dot(AB, AB), 1.0e-6);
+    const float dab = dot(D, AB);
+    const float dao = dot(D, AO);
+    const float abao = dot(AB, AO);
+    const float denom = max(ab2 - dab * dab, 1.0e-5);
+
+    outU = clamp((abao - dab * dao) / denom, 0.0, 1.0);
+    const vec3 segP = A + AB * outU;
+    outTRay = max(dot(segP - O, D), 0.0);
+    const vec3 rayP = O + D * outTRay;
+    const vec3 diff = rayP - segP;
+    outPoint = mix(segP, rayP, 0.5);
+    outDistSq = dot(diff, diff);
+}
+
+void main() {
+    const ivec2 localPx = ivec2(gl_GlobalInvocationID.xy);
+    const uint tid = gl_LocalInvocationIndex;
+    const int sparkCount = min(cb.counts.w, 32);
+    const vec2 tileMin = vec2(cb.viewport.xy + ivec2(gl_WorkGroupID.xy * 8u)) - vec2(1.0);
+    const vec2 tileMax = tileMin + vec2(9.0);
+
+    if (tid == 0u) s_tileSparkCount = 0u;
+    barrier();
+
+    if (int(tid) < sparkCount) {
+        const SparkInfo sp = cb.sparks[tid];
+        if (sp.pB_life.w > 0.01 && SegmentOverlapsTile(sp.pA_rad.xyz, sp.pB_life.xyz, sp.pA_rad.w + 0.5, tileMin, tileMax)) {
+            const uint slot = atomicAdd(s_tileSparkCount, 1u);
+            if (slot < 32u) s_tileSparkIdx[slot] = tid;
+        }
+    }
+    barrier();
+
+    if (localPx.x >= cb.viewport.z || localPx.y >= cb.viewport.w) return;
+    const ivec2 px = cb.viewport.xy + localPx;
+
+    const vec2 vpos = vec2(px);
+    const vec2 localUv = (vpos - cb.cam[3].zw) * cb.cam[3].xy;
+    const vec2 texUv = (vpos + 0.5) * cb.cam[5].zw;
+    const vec2 vpSize = vec2(cb.viewport.zw);
+
+    // Quick per-pixel checks before loading heavy textures
+    const bool hasDistortPass = (cb.flags.z > 0);
+    const bool hasHalfSmoke = (cb.counts.x > 0 || cb.counts.y > 0);
+    const uint tileSparkN = min(s_tileSparkCount, 32u);
+    if (!hasDistortPass && !hasHalfSmoke && tileSparkN == 0u && cb.flags.w != 2) return;
+
+    // 1. Sample half-res smoke early so empty sky/world pixels without distortion or sparks skip immediately
+    float smokeTrans = 1.0;
+    vec3 smokeAccum = vec3(0.0);
+    bool mayHaveSmoke = false;
+    vec2 halfCoord = vec2(0.0);
+    ivec2 halfSize = ivec2(1);
+    if (hasHalfSmoke) {
+        halfSize = (cb.viewport.zw + ivec2(1)) >> 1;
+        halfCoord = (vec2(localPx) + 0.5) * 0.5;
+        const vec2 halfUv = halfCoord / vec2(halfSize);
+        const vec4 fastSmoke = textureLod(sampler2D(t_smokeHalf, NVR_SAMPLER(pc.linearSampler)), halfUv, 0.0);
+        if (fastSmoke.a < 0.998 || dot(fastSmoke.rgb, fastSmoke.rgb) > 1.0e-7) {
+            mayHaveSmoke = true;
+            smokeAccum = fastSmoke.rgb;
+            smokeTrans = fastSmoke.a;
+        }
+    }
+
+    if (!mayHaveSmoke && !hasDistortPass && tileSparkN == 0u && cb.flags.w != 2) return;
+
+    const float farZ = max(cb.eyeDepth.w, 1000.0);
+    const float dLin = textureLod(sampler2D(t_depth, NVR_SAMPLER(pc.pointSampler)), texUv, 0.0).x;
+    const float viewZ = (dLin > 1.0e-6 && dLin < 0.99999) ? (dLin * farZ) : 1.0e6;
+    const float vmRaw = (cb.flags.x > 0) ? textureLod(sampler2D(t_vmDepth, NVR_SAMPLER(pc.pointSampler)), texUv, 0.0).x : 0.0;
+    const bool isVmPixel = vmRaw > 1.0e-6;
+    const float weaponMask = (cb.flags.y > 0) ? textureLod(sampler2D(t_weaponMask, NVR_SAMPLER(pc.pointSampler)), texUv, 0.0).r : 0.0;
+
+    // 2. Heat Haze & Muzzle Blast Shockwave Distortion (never distorts foreground viewmodel pixels)
+    vec2 distortOffsetUv = vec2(0.0);
+    float dbgDistort = 0.0;
+    if (hasDistortPass && !isVmPixel) {
+        const float depthOk = step(cb.hazeParams.y * 0.78, viewZ) * (1.0 - step(0.5, weaponMask));
+        if (depthOk > 0.5) {
+            const vec2 pix = (localUv - cb.hazeLine.xy) * vpSize;
+            const vec2 barrel = (cb.hazeLine.zw - cb.hazeLine.xy) * vpSize;
+            const float tSec = cb.params.z;
+
+            if (cb.hazeParams.x > 0.02) {
+                const float along = clamp(dot(pix, barrel) / max(dot(barrel, barrel), 1.0), 0.0, 1.0);
+                const vec2 rel = pix - barrel * along;
+                const float plumeH = 95.0;
+                const float plumeW = 28.0;
+                const float rise = -rel.y / plumeH;
+                const float sleeve = exp(-dot(rel, rel) / (plumeW * plumeW));
+                const float plume = smoothstep(0.0, 0.14, rise) * (1.0 - smoothstep(0.62, 1.0, rise)) * exp(-rel.x * rel.x / (plumeW * plumeW));
+                const float mask = max(sleeve, plume);
+                if (mask > 0.01) {
+                    const vec2 wave = vec2(
+                        sin(rel.x * 0.10 + rise * 14.0 - tSec * 16.0),
+                        sin(rel.x * 0.16 - rise * 19.0 + tSec * 12.0));
+                    distortOffsetUv += wave * vec2(1.0, 0.42) * (cb.hazeParams.x * mask) * cb.cam[5].zw;
+                    dbgDistort = max(dbgDistort, mask * 0.75);
+                }
+            }
+
+            if (cb.hazeParams.z > 0.02 && cb.hazeParams.w > 2.0) {
+                const float dPx = length(pix);
+                const float rad = cb.hazeParams.w;
+                const float ring = exp(-(dPx - rad * 0.35) * (dPx - rad * 0.35) / max(rad * rad * 0.32, 4.0));
+                if (ring > 0.01) {
+                    const float rip = sin(dPx / rad * 12.0 - tSec * 44.0) + 0.45 * sin(dPx / rad * 21.0 + tSec * 28.0);
+                    distortOffsetUv += (pix / max(dPx, 1.0)) * (rip * cb.hazeParams.z * ring) * cb.cam[5].zw;
+                    dbgDistort = max(dbgDistort, ring);
+                }
+            }
+        }
+    }
+
+    // 3. Depth-aware 4-tap bilateral upsample of half-res gunsmoke (preserves sharp gun/wall silhouettes)
+    if (mayHaveSmoke) {
+        const vec2 fCoord = halfCoord - 0.5;
+        const ivec2 base = ivec2(floor(fCoord));
+        const vec2 frac = fCoord - vec2(base);
+        const float wx[2] = { 1.0 - frac.x, frac.x };
+        const float wy[2] = { 1.0 - frac.y, frac.y };
+        const float zTolerance = max(viewZ * 0.22, 6.0);
+
+        vec4 sumS = vec4(0.0);
+        float wSum = 0.0;
+        for (int oy = 0; oy < 2; oy++) {
+            for (int ox = 0; ox < 2; ox++) {
+                const ivec2 tapPx = clamp(base + ivec2(ox, oy), ivec2(0), halfSize - ivec2(1));
+                const vec4 sVal = texelFetch(t_smokeHalf, tapPx, 0);
+                const vec2 tapUv = (vec2(cb.viewport.xy) + (vec2(tapPx) + 0.5) * 2.0) * cb.cam[5].zw;
+                const float dTap = textureLod(sampler2D(t_depth, NVR_SAMPLER(pc.pointSampler)), tapUv, 0.0).x;
+                const float tapZ = (dTap > 1.0e-6 && dTap < 0.99999) ? (dTap * farZ) : 1.0e6;
+                const float wZ = exp(-abs(tapZ - viewZ) / zTolerance);
+                const float w = wx[ox] * wy[oy] * wZ;
+                sumS += sVal * w;
+                wSum += w;
+            }
+        }
+        if (wSum > 1.0e-4) {
+            const vec4 bil = sumS / wSum;
+            smokeAccum = bil.rgb;
+            smokeTrans = saturate(bil.a);
+        }
+    }
+
+    // 4. Tiled Hot Ballistic Powder Sparks
+    vec3 sparkAccum = vec3(0.0);
+    if (tileSparkN > 0u) {
+        const vec3 ray = DDRay(vpos);
+        const float rayInvLen = inversesqrt(max(dot(ray, ray), 1.0e-8));
+        const vec3 rayDir = ray * rayInvLen;
+        const float sceneDist = viewZ / rayInvLen;
+        for (uint si = 0u; si < tileSparkN; si++) {
+            const SparkInfo sp = cb.sparks[s_tileSparkIdx[si]];
+            float u, tRay, d2;
+            vec3 midP;
+            RaySegmentClosest(cb.eyeDepth.xyz, rayDir, sp.pA_rad.xyz, sp.pB_life.xyz, u, tRay, midP, d2);
+            const float rad = sp.pA_rad.w;
+            if (tRay <= 1.5 || tRay >= sceneDist || d2 >= rad * rad) continue;
+            const float cov = (1.0 - smoothstep(rad * 0.25, rad, sqrt(d2))) * saturate(sp.pB_life.w);
+            const vec3 sparkCol = mix(vec3(2.8, 0.45, 0.05), vec3(7.5, 3.1, 0.55), saturate(sp.pB_life.w));
+            sparkAccum += sparkCol * (cov * 0.85);
+        }
+    }
+
+    const bool hasDistort = dot(distortOffsetUv, distortOffsetUv) > 1.0e-10;
+    const bool hasSmokeOrSpark = (smokeTrans < 0.998) || dot(sparkAccum, sparkAccum) > 1.0e-7;
+    if (cb.flags.w == 2) {
+        vec4 sc = imageLoad(i_scene, px);
+        vec3 dbg = mix(sc.rgb, vec3(0.15, 0.85, 0.35), 1.0 - smokeTrans);
+        dbg = mix(dbg, vec3(0.0, 0.55, 1.0), dbgDistort * 0.65);
+        imageStore(i_scene, px, vec4(dbg, sc.a));
+        return;
+    }
+    if (!hasDistort && !hasSmokeOrSpark) return;
+
+    const vec2 uvMin = (cb.cam[3].zw + 1.0) * cb.cam[5].zw;
+    const vec2 uvMax = (cb.cam[3].zw + vpSize - 1.0) * cb.cam[5].zw;
+    vec4 scene = (hasDistort && cb.flags.z > 0)
+        ? textureLod(sampler2D(t_sceneCopy, NVR_SAMPLER(pc.linearSampler)), clamp(texUv + distortOffsetUv, uvMin, uvMax), 0.0)
+        : imageLoad(i_scene, px);
+
+    vec3 sLin = cb.gamma.z > 0.5 ? max(scene.rgb, vec3(0.0)) : pow(max(scene.rgb, vec3(0.0)), vec3(cb.gamma.x));
+    sLin = sLin * smokeTrans + smokeAccum + sparkAccum * smokeTrans;
+
+    const vec3 outRgb = cb.gamma.z > 0.5 ? sLin : pow(max(sLin, vec3(0.0)), vec3(cb.gamma.y));
+    imageStore(i_scene, px, vec4(safeHdr3(outRgb), scene.a));
+}

@@ -1,0 +1,35 @@
+// UNOFFICIAL 2026-12-02 Occlusion ([Main.Main.Performance] Occlusion, core/Occlusion.h):
+// 2x2 conservative Hi-Z downsample between levels of HizBuf (x = max farthest, y = min nearest).
+#version 450
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(push_constant) uniform Push {
+    uvec4 src; // x srcOffset, y srcW, z srcH, w 0
+    uvec4 dst; // x dstOffset, y dstW, z dstH, w 0
+} pc;
+
+layout(set = 2, binding = 0, std430) buffer HizBuf { vec2 hiz[]; };
+
+void main() {
+    const uint x = gl_GlobalInvocationID.x;
+    const uint y = gl_GlobalInvocationID.y;
+    if (x >= pc.dst.y || y >= pc.dst.z) return;
+
+    const uint sx0 = x * 2u;
+    const uint sy0 = y * 2u;
+    const uint sx1 = min(sx0 + 1u, pc.src.y - 1u);
+    const uint sy1 = min(sy0 + 1u, pc.src.z - 1u);
+    const uint sw = pc.src.y;
+    const uint so = pc.src.x;
+
+    const vec2 a = hiz[so + sy0 * sw + sx0];
+    const vec2 b = hiz[so + sy0 * sw + sx1];
+    const vec2 c = hiz[so + sy1 * sw + sx0];
+    const vec2 d = hiz[so + sy1 * sw + sx1];
+
+    hiz[pc.dst.x + y * pc.dst.y + x] = vec2(
+        max(max(a.x, b.x), max(c.x, d.x)),
+        min(min(a.y, b.y), min(c.y, d.y))
+    );
+}

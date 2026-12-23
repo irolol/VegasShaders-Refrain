@@ -1,0 +1,13 @@
+[_Shaders.Cinema.Main]
+AspectRatio = 2.35 # [1.0-4.0] Letterbox/black bars effect. Use the value of Width/Height of the visible window (1 to disable).
+ChromaticAberration = 1.0 # [0.0-10.0] Lens distortion effect that separates the red/green and blue channels slightly as a real lens would.
+FilmGrainAmount = 0.3 # [0.0-5.0] Animated cinema grain at 24fps like film.
+Mode = 3 # Chose when the letterbox effect is activated 0: always, 1: not during dialog, 2: only during dialog, 3: persuasion only, 4: dialog or persuasion.
+OverlayStrength = 0.1 # [0.0-1.0] Overlays the screen image onto itself to increase color intensity and contrast.
+VignetteDarkness = 1.2 # [0.0-3.0] Darkening of the edges of the screen.
+VignetteRadius = 0.6 # Distance from the outer edge for the start of the Vignette effect (start radius = 1 - value; raising moves it nearer the center).
+LetterBoxDepth = 0.0                    # Depth of the letter box bars
+
+[_Shaders.Cinema.Status]
+Enabled = true                           # A collection of tweaks to give a more cinematic post processing feel.
+

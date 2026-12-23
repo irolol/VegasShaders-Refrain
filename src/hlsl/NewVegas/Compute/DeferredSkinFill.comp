@@ -1,0 +1,54 @@
+// UNOFFICIAL: Vulkan compute replacement for DeferredSkin::FillBlurTargets.
+// Fills both SkinScattering scatter/distance and albedo/luma targets in a single bounded AABB dispatch without a scene copy.
+#version 450
+#extension GL_EXT_samplerless_texture_functions : require
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 1, binding = 0) uniform texture2D t_normals;                // CapturedNormals::Texture (b = dist, a >= 3.5 for skin)
+layout(set = 1, binding = 1) uniform texture2D t_albedo;                 // CapturedNormals::AlbedoTexture (rgb = linear albedo, a = keep)
+layout(set = 1, binding = 2) uniform texture2D t_spec;                   // DeferredLamps::SkinSpecTex (or dummy)
+layout(set = 1, binding = 3, rgba16f) uniform readonly  image2D i_scene;   // Scene RT0
+layout(set = 1, binding = 4, rgba16f) uniform writeonly image2D i_scatter; // SkinScattering scatter/distance target
+layout(set = 1, binding = 5, rgba16f) uniform writeonly image2D i_albedo;  // SkinScattering albedo/luma target
+
+layout(push_constant) uniform Push {
+    ivec4 rect;   // xy = minX, minY, zw = width, height
+    vec4  params; // x = gamma, y = frameLinear (0/1), z = hasSpec (0/1), w = invGamma
+} pc;
+
+void main() {
+    const ivec2 localPx = ivec2(gl_GlobalInvocationID.xy);
+    if (localPx.x >= pc.rect.z || localPx.y >= pc.rect.w) return;
+    const ivec2 px = pc.rect.xy + localPx;
+
+    const vec4 n = texelFetch(t_normals, px, 0);
+    const vec4 a4 = texelFetch(t_albedo, px, 0);
+    if (min(n.a - 3.5, a4.a - 0.5) < 0.0) return;
+
+    const vec3 f = max(imageLoad(i_scene, px).rgb, vec3(0.0));
+    const float gamma = pc.params.x;
+    const float invGamma = pc.params.w;
+
+    vec4 scatterOut;
+    if (pc.params.z > 0.5) {
+        const float a = a4.a;
+        const float keep = clamp(a > 4.5 ? a - 5.0 : a > 2.5 ? a - 3.0 : a > 1.0001 ? a - 1.0 : a, 0.0, 1.0);
+        const vec3 s = max(texelFetch(t_spec, px, 0).rgb, vec3(0.0)) * keep;
+        const vec3 fLin = (pc.params.y > 0.5) ? f : ((gamma > 1.0) ? pow(f, vec3(gamma)) : f);
+        const vec3 dLin = max(fLin - s, vec3(0.0));
+        const vec3 share = (pc.params.y > 0.5 || gamma > 1.0)
+            ? (((pc.params.y > 0.5) ? pow(fLin, vec3(invGamma)) : f) - pow(dLin, vec3(invGamma)))
+            : s;
+        scatterOut = vec4(max(share, vec3(0.0)), n.b);
+    } else {
+        scatterOut = vec4(0.0, 0.0, 0.0, n.b);
+    }
+
+    vec3 aCol = max(a4.rgb, vec3(0.0));
+    if (gamma > 1.0) aCol = pow(aCol, vec3(invGamma));
+    const vec3 fStored = (pc.params.y > 0.5 && gamma > 1.0) ? pow(f, vec3(invGamma)) : f;
+
+    imageStore(i_scatter, px, scatterOut);
+    imageStore(i_albedo, px, vec4(clamp(aCol, 0.0, 1.0), dot(fStored, vec3(0.2126, 0.7152, 0.0722))));
+}

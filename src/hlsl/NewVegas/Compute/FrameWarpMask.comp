@@ -1,0 +1,53 @@
+#version 450
+// UNOFFICIAL 2026-12-16 Reflex 2 Frame Warp: builds the display-resolution NoWarpMask (r16f: 1 = 1st-person arms/hands/weapon/Pip-Boy,
+// 0 = world) from TESR_DepthBufferViewModel with a 1-pixel morphological dilation so background reprojection never halos weapon edges.
+#extension GL_GOOGLE_include_directive : require
+#include "Common.glsl"
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 1, binding = 0) uniform texture2D t_viewmodel; // TESR_DepthBufferViewModel (render or display size in top-left)
+layout(set = 1, binding = 1, r16f) writeonly uniform image2D o_mask;
+
+layout(push_constant) uniform Push {
+    uint pointIndex;       // 0: POINT, CLAMP
+    uint dstWidth;         // display width
+    uint dstHeight;        // display height
+    uint srcWidth;         // active viewmodel depth width (top-left of t_viewmodel)
+    uint srcHeight;        // active viewmodel depth height
+    uint reversedDepth;    // 1 = reversed depth (vm > 0.0), 0 = standard (vm < 0.99999)
+    uint dilatePx;         // 0 or 1: 3x3 dilation radius in source texels
+    uint pad;
+} pc;
+
+#define POINT_S NVR_SAMPLER(pc.pointIndex)
+
+bool isVmTexel(ivec2 p, ivec2 maxCoord) {
+    ivec2 c = clamp(p, ivec2(0), maxCoord);
+    float d = texelFetch(sampler2D(t_viewmodel, POINT_S), c, 0).x;
+    return (pc.reversedDepth != 0u) ? (d > 0.0) : (d < 0.99999);
+}
+
+void main() {
+    ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
+    if (pixel.x >= int(pc.dstWidth) || pixel.y >= int(pc.dstHeight)) return;
+
+    vec2 uv = (vec2(pixel) + 0.5) / vec2(float(pc.dstWidth), float(pc.dstHeight));
+    ivec2 srcMax = ivec2(int(pc.srcWidth) - 1, int(pc.srcHeight) - 1);
+    ivec2 center = clamp(ivec2(floor(uv * vec2(float(pc.srcWidth), float(pc.srcHeight)))), ivec2(0), srcMax);
+
+    bool masked = isVmTexel(center, srcMax);
+    if (!masked && pc.dilatePx > 0u) {
+        int r = int(min(pc.dilatePx, 2u));
+        for (int dy = -r; dy <= r && !masked; ++dy) {
+            for (int dx = -r; dx <= r; ++dx) {
+                if (dx == 0 && dy == 0) continue;
+                if (isVmTexel(center + ivec2(dx, dy), srcMax)) {
+                    masked = true;
+                    break;
+                }
+            }
+        }
+    }
+    imageStore(o_mask, pixel, vec4(masked ? 1.0 : 0.0, 0.0, 0.0, 0.0));
+}

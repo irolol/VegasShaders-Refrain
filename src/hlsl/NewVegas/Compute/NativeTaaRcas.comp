@@ -1,0 +1,84 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_samplerless_texture_functions : require
+#include "Common.glsl"
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 1, binding = 0) uniform texture2D t_resolved;
+layout(set = 1, binding = 1) uniform texture2D t_source;
+layout(set = 1, binding = 2) uniform texture2D t_viewmodel;
+layout(set = 1, binding = 3, rgba16f) writeonly uniform image2D o_output;
+
+layout(push_constant) uniform Push {
+    float rcasScale;    // exp2(-(-2 * sharpness + 2))
+    uint  flags;        // bit 0: vmJittered, bit 1: reversedDepth
+    uint  width;
+    uint  height;
+} pc;
+
+float Luma(vec3 c) {
+    return dot(c, vec3(0.2126, 0.7152, 0.0722));
+}
+
+vec3 HdrTonemap(vec3 c) {
+    c = max(c, vec3(0.0));
+    return c / (1.0 + Luma(c));
+}
+
+vec3 HdrInverseTonemap(vec3 c) {
+    return c / max(1.0 - Luma(c), 1e-4);
+}
+
+void main() {
+    ivec2 sizeI = ivec2(int(pc.width), int(pc.height));
+    ivec2 px = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(px, sizeI))) return;
+
+    if ((pc.flags & 1u) == 0u) {
+        float vmRaw = texelFetch(t_viewmodel, px, 0).x;
+        bool reversedDepth = (pc.flags & 2u) != 0u;
+        bool isWeapon = reversedDepth ? (vmRaw > 0.0) : (vmRaw < 0.99999);
+        if (isWeapon) {
+            vec4 src = texelFetch(t_source, px, 0);
+            vec3 safeSrc = clamp(max(src.rgb, vec3(0.0)), vec3(0.0), vec3(65000.0));
+            if (any(isnan(safeSrc))) safeSrc = vec3(0.0);
+            imageStore(o_output, px, vec4(safeSrc, src.a));
+            return;
+        }
+    }
+
+    vec4 e4 = texelFetch(t_resolved, px, 0);
+    vec3 e = HdrTonemap(e4.rgb);
+    vec3 b = HdrTonemap(texelFetch(t_resolved, ivec2(px.x, max(px.y - 1, 0)), 0).rgb);
+    vec3 d = HdrTonemap(texelFetch(t_resolved, ivec2(max(px.x - 1, 0), px.y), 0).rgb);
+    vec3 f = HdrTonemap(texelFetch(t_resolved, ivec2(min(px.x + 1, sizeI.x - 1), px.y), 0).rgb);
+    vec3 h = HdrTonemap(texelFetch(t_resolved, ivec2(px.x, min(px.y + 1, sizeI.y - 1)), 0).rgb);
+
+    float bL = b.b * 0.5 + (b.r * 0.5 + b.g);
+    float dL = d.b * 0.5 + (d.r * 0.5 + d.g);
+    float eL = e.b * 0.5 + (e.r * 0.5 + e.g);
+    float fL = f.b * 0.5 + (f.r * 0.5 + f.g);
+    float hL = h.b * 0.5 + (h.r * 0.5 + h.g);
+
+    float lMax = max(max(max(bL, dL), eL), max(fL, hL));
+    float lMin = min(min(min(bL, dL), eL), min(fL, hL));
+    float nz = 0.25 * (bL + dL + fL + hL) - eL;
+    nz = clamp(abs(nz) / max(lMax - lMin, 1e-5), 0.0, 1.0);
+    nz = -0.5 * nz + 1.0;
+
+    vec3 mn4 = min(min(b, d), min(f, h));
+    vec3 mx4 = max(max(b, d), max(f, h));
+    vec3 hitMin = mn4 / max(4.0 * mx4, vec3(1e-6));
+    vec3 hitMax = (1.0 - mx4) / min(4.0 * mn4 - 4.0, vec3(-1e-6));
+    vec3 lobeRGB = max(-hitMin, hitMax);
+    float lobe = max(-0.1875, min(max(lobeRGB.r, max(lobeRGB.g, lobeRGB.b)), 0.0)) * pc.rcasScale * nz;
+
+    float rcpL = 1.0 / (4.0 * lobe + 1.0);
+    vec3 sharpened = (lobe * (b + d + f + h) + e) * rcpL;
+    vec3 outRgb = HdrInverseTonemap(max(sharpened, vec3(0.0)));
+    outRgb = clamp(outRgb, vec3(0.0), vec3(65000.0));
+    if (any(isnan(outRgb))) outRgb = HdrInverseTonemap(e);
+
+    imageStore(o_output, px, vec4(outRgb, 1.0));
+}

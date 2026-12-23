@@ -1,0 +1,256 @@
+// UNOFFICIAL 2026-12-08 HudRainWorld (core/HudRainWorld.h): Vulkan compute port of world-object HudRaindrops
+// (previously Shaders/Includes/HudRain.hlsl under HUD_RAIN_ON = 1). Runs pre-lighting after WorldSurface / BloodFluid
+// and before DeferredSun / DeferredLamps / FlashlightDeferred, reading a single AlbedoSurface copy for screen-space
+// drop refraction and RMWing i_scene, i_albedo, and i_material in-place across all deferred world objects (including
+// GpuDrivenWorld and NPCs).
+// Compile: glslangValidator -V --target-env vulkan1.1 -o HudRainWorld.spv HudRainWorld.comp
+#version 450
+#extension GL_GOOGLE_include_directive : enable
+#extension GL_EXT_samplerless_texture_functions : require
+#include "Common.glsl"
+#include "MaterialPayload.glsl"
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 1, binding = 0) uniform texture2D t_albedoCopy; // pre-pass AlbedoSurface copy (for refraction neighbors)
+layout(set = 1, binding = 1) uniform texture2D t_normals;    // TESR_CapturedNormalsBuffer: rg smooth normal, b camera distance
+layout(set = 1, binding = 2) uniform texture2D t_depth;      // TESR_DeferredDepthLinear or TESR_DeferredDepth
+layout(set = 1, binding = 3) uniform texture2D t_dropTex;    // Data\Textures\Effects\hud_raindrops.dds
+layout(set = 1, binding = 4) uniform texture2D t_ortho;      // TESR_OrthoMapBuffer (or dummy 2D texture when unavailable)
+layout(set = 1, binding = 5, rgba16f) uniform image2D i_scene;    // Scene HDR RT0 (unbound from RT0 during dispatch)
+layout(set = 1, binding = 6, rgba16f) uniform image2D i_albedo;   // TESR_AlbedoBuffer
+layout(set = 1, binding = 7, rgba16f) uniform image2D i_material; // TESR_MaterialBuffer (GBufferV2)
+layout(set = 1, binding = 8, rgba8) uniform image2D i_payload; // Tier 3 MaterialPayload sidecar
+
+layout(push_constant) uniform Push {
+    uint pointSampler; // POINT, CLAMP (depth & ortho)
+    uint linearClamp;  // reserved
+    uint mipWrap;      // LINEAR, MIPMAP_LINEAR, WRAP (hud_raindrops.dds)
+    uint pad;
+} pc;
+
+layout(set = 2, binding = 0, std140) uniform Constants {
+    ivec4 viewport;    // 0: box.left, box.top, box.w, box.h
+    ivec4 texSize;     // 1: t.Width, t.Height, 0, 0
+    vec4  cam[6];      // 2..7: DeferredDepth::Frame[0..5]
+    mat4  shadowOrtho; // 8..11: TESR_ShadowCameraToLightTransformOrtho
+    vec4  world;       // 12: xyz = camPos, w = isExterior
+    vec4  draw;        // 13: x = 1, y = threshold (Density), z = clock, w = refraction * 0.01
+    vec4  look;        // 14: x = reflection, y = dropGloss, z = wetGloss, w = dropSize (units)
+    vec4  worldParams; // 15: x = worldWet, y = darkness, z = orthoTexel, w = debugView
+    vec4  gamma;       // 16: x = gamma, y = 1/gamma, z = isLinear, w = depthMode
+    vec4  ambient;     // 17: xyz = flat outdoor ambient, w = skyScale
+    vec4  skySH[9];    // 18..26: TESR_SkyIrradianceObjects[0..8]
+} cb;
+
+vec3 HRDecode(vec2 e) {
+    vec3 n = vec3(e, 1.0 - abs(e.x) - abs(e.y));
+    const float t = clamp(-n.z, 0.0, 1.0);
+    n.xy += vec2(n.x >= 0.0 ? -t : t, n.y >= 0.0 ? -t : t);
+    return normalize(n);
+}
+
+vec2 HREncode(vec3 n) {
+    n /= max(abs(n.x) + abs(n.y) + abs(n.z), 1.0e-6);
+    vec2 e = n.xy;
+    if (n.z < 0.0) e = (1.0 - abs(n.yx)) * vec2(n.x >= 0.0 ? 1.0 : -1.0, n.y >= 0.0 ? 1.0 : -1.0);
+    return e;
+}
+
+float DDViewZ(float device, float dd2w, float dd4w) {
+    float den = device - dd2w;
+    den = abs(den) < 1.0e-12 ? (dd4w < 0.0 ? -1.0e-12 : 1.0e-12) : den;
+    return dd4w / den;
+}
+
+vec3 DDRay(vec2 vpos) {
+    const vec2 local = (vpos - cb.cam[3].zw) * cb.cam[3].xy;
+    const vec2 ndc = vec2(local.x * 2.0 - 1.0, 1.0 - local.y * 2.0) - cb.cam[5].xy;
+    return cb.cam[2].xyz + cb.cam[0].xyz * (ndc.x * cb.cam[0].w) + cb.cam[1].xyz * (ndc.y * cb.cam[1].w);
+}
+
+float HudRainOpenSky(vec3 P) {
+    const float texel = cb.worldParams.z;
+    if (texel <= 0.0) return 1.0;
+    vec4 o = cb.shadowOrtho * vec4(P + vec3(0.0, 0.0, 4.0), 1.0);
+    o.xyz /= o.w;
+    if (any(greaterThan(abs(o.xy), vec2(1.0))) || o.z < 0.0 || o.z > 1.0) return 1.0;
+    const vec2 ouv = vec2(o.x * 0.5 + 0.5, o.y * -0.5 + 0.5);
+    const float depth = o.z - 0.0005;
+    float open = 0.0;
+    open += textureLod(sampler2D(t_ortho, NVR_SAMPLER(pc.pointSampler)), ouv + vec2(-0.5, -0.5) * texel, 0.0).r > depth ? 0.25 : 0.0;
+    open += textureLod(sampler2D(t_ortho, NVR_SAMPLER(pc.pointSampler)), ouv + vec2( 0.5, -0.5) * texel, 0.0).r > depth ? 0.25 : 0.0;
+    open += textureLod(sampler2D(t_ortho, NVR_SAMPLER(pc.pointSampler)), ouv + vec2(-0.5,  0.5) * texel, 0.0).r > depth ? 0.25 : 0.0;
+    open += textureLod(sampler2D(t_ortho, NVR_SAMPLER(pc.pointSampler)), ouv + vec2( 0.5,  0.5) * texel, 0.0).r > depth ? 0.25 : 0.0;
+    return open;
+}
+
+vec3 HudRainLayer(vec4 texel, float speed, float threshold) {
+    const vec2 slope = texel.gb * 2.0 - 1.0;
+    const float life = 1.0 - fract(texel.a + cb.draw.z * speed);
+    const float strength = saturate(life * texel.r - threshold);
+    return vec3(slope * strength, strength);
+}
+
+vec3 SampleDropPlane(vec2 p, float lod, float threshold) {
+    const vec4 s0 = textureLod(sampler2D(t_dropTex, NVR_SAMPLER(pc.mipWrap)), p, lod);
+    const vec4 s1 = textureLod(sampler2D(t_dropTex, NVR_SAMPLER(pc.mipWrap)), (p + vec2(0.23, 0.46)) * 1.87, lod + 0.903);
+    return HudRainLayer(s0, 0.2, threshold) + HudRainLayer(s1, 0.1, threshold);
+}
+
+void main() {
+    const ivec2 localPx = ivec2(gl_GlobalInvocationID.xy);
+    if (localPx.x >= cb.viewport.z || localPx.y >= cb.viewport.w) return;
+    const ivec2 px = cb.viewport.xy + localPx;
+
+    const vec4 albedo = texelFetch(t_albedoCopy, px, 0);
+    if (albedo.a <= 1.0001) return; // deferred pixels only
+
+    const vec4 m = imageLoad(i_material, px);
+    if (m.r <= 0.5) return;
+
+    float model = floor(m.r + 0.01);
+    const float specular = model > 15.5 ? 16.0 : 0.0;
+    model -= specular;
+    const bool isSkin = abs(model - 6.0) < 0.5;
+    const bool isObj = (model > 0.5 && model < 3.5) || abs(model - 5.0) < 0.5 || isSkin || (model > 10.5 && model < 15.5);
+    if (!isObj) return; // skip terrain (4), grass (7), hair (8), eyes (9), unlit (10)
+
+    const vec4 normals = texelFetch(t_normals, px, 0);
+    const vec2 vpos = vec2(px);
+    const vec3 ray = DDRay(vpos);
+    const float rayInvLen = inversesqrt(max(dot(ray, ray), 1.0e-8));
+    const float storedZ = normals.b * rayInvLen;
+    float viewZ = storedZ;
+    if (cb.gamma.w > 0.5) {
+        const float rawDepth = textureLod(sampler2D(t_depth, NVR_SAMPLER(pc.pointSampler)), (vpos + 0.5) * cb.cam[5].zw, 0.0).x;
+        const float candZ = cb.gamma.w > 1.5 ? DDViewZ(rawDepth, cb.cam[2].w, cb.cam[4].w) : rawDepth;
+        if (abs(candZ - storedZ) <= storedZ * (1.0 / 256.0) + 1.0) viewZ = candZ;
+    }
+
+    const vec3 P = ray * viewZ;
+    const float dist = length(P);
+    if (dist >= 850.0) return;
+    const float distFade = 1.0 - smoothstep(450.0, 850.0, dist);
+    if (distFade <= 1.0e-4) return;
+
+    const vec3 Ns = HRDecode(normals.rg);
+    const float upMask = saturate(Ns.z + 0.2);
+    if (upMask <= 1.0e-4) return;
+
+    const float open = HudRainOpenSky(P);
+    const float wet = cb.worldParams.x * open * distFade;
+    if (wet <= 1.0e-4) return;
+
+    const float origMetal = saturate((m.r - floor(m.r + 0.004)) / 0.484375);
+    const float origRough = m.b < -1.5 ? -2.0 - m.b : (m.b < 0.0 ? 1.0 : m.b);
+    const bool hasN = abs(m.g) <= 1.001;
+    vec3 N = hasN ? HRDecode(m.ga) : Ns;
+
+    const vec3 W = cb.world.xyz + P;
+    const float tileSize = max(cb.look.w, 0.5);
+    const float invTile = 1.0 / tileSize;
+    const float threshold = mix(1.0, cb.draw.y, saturate(wet * 1.5));
+
+    // World-space triplanar sampling (+Y/-Z orientation on walls so vertical drips fall downward)
+    vec3 wTri = pow(abs(Ns), vec3(4.0));
+    wTri /= max(wTri.x + wTri.y + wTri.z, 1.0e-4);
+
+    const float pxWorld = dist * (2.0 * cb.cam[0].w * cb.cam[3].x);
+    const float dropTexDim = float(max(textureSize(sampler2D(t_dropTex, NVR_SAMPLER(pc.mipWrap)), 0).x, 64));
+    const float dropLod = clamp(log2(max(pxWorld * invTile * dropTexDim, 1.0)), 0.0, 6.0);
+
+    vec3 worldSlope = vec3(0.0);
+    float dropZ = 0.0;
+    if (wTri.z > 0.03) {
+        const vec3 sp = SampleDropPlane(W.xy * invTile, dropLod, threshold);
+        worldSlope += wTri.z * vec3(sp.x, sp.y, 0.0);
+        dropZ += wTri.z * sp.z;
+    }
+    if (wTri.y > 0.03) {
+        const vec3 sp = SampleDropPlane(vec2(W.x, -W.z) * invTile, dropLod, threshold);
+        worldSlope += wTri.y * vec3(sp.x, 0.0, -sp.y);
+        dropZ += wTri.y * sp.z;
+    }
+    if (wTri.x > 0.03) {
+        const vec3 sp = SampleDropPlane(vec2(W.y, -W.z) * invTile, dropLod, threshold);
+        worldSlope += wTri.x * vec3(0.0, sp.x, -sp.y);
+        dropZ += wTri.x * sp.z;
+    }
+
+    const float rainMask = upMask * saturate(wet * 2.0);
+    worldSlope *= rainMask;
+    dropZ *= rainMask;
+
+    worldSlope -= N * dot(worldSlope, N);
+    const float slopeLen = length(worldSlope);
+    if (slopeLen > 1.0) worldSlope /= slopeLen;
+
+    const float dropStrength = saturate(dropZ * 2.0);
+    const float rainGloss = saturate(wet * cb.look.z + dropZ * cb.look.y);
+
+    // Depth-guarded screen-space albedo refraction inside drops
+    vec3 a = albedo.rgb;
+    if (cb.draw.w > 1.0e-5 && dropStrength > 0.01) {
+        const vec2 screenSlope = vec2(dot(worldSlope, cb.cam[0].xyz), -dot(worldSlope, cb.cam[1].xyz));
+        const float worldDisp = cb.draw.w * tileSize;
+        const vec2 uvShift = screenSlope * (worldDisp / max(2.0 * viewZ * vec2(cb.cam[0].w, cb.cam[1].w), vec2(0.1)));
+        const ivec2 pxShift = clamp(ivec2(round(uvShift * vec2(cb.viewport.zw))), ivec2(-6), ivec2(6));
+        if (pxShift.x != 0 || pxShift.y != 0) {
+            const ivec2 boxMin = cb.viewport.xy;
+            const ivec2 boxMax = cb.viewport.xy + cb.viewport.zw - ivec2(1);
+            const ivec2 nbrPx = clamp(px + pxShift, boxMin, boxMax);
+            const vec4 nbrA = texelFetch(t_albedoCopy, nbrPx, 0);
+            const vec4 nbrN = texelFetch(t_normals, nbrPx, 0);
+            if (nbrA.a > 1.0001 && abs(nbrN.b - normals.b) <= dist * 0.025 + 2.0) {
+                a = mix(a, nbrA.rgb, saturate(dropStrength * 1.25));
+            }
+        }
+    }
+
+    // Darken under drops (matching LinColor(HudRainAlbedo)), tilt normal, and wetten roughness
+    a *= pow(saturate(1.0 - cb.worldParams.y * dropStrength), cb.gamma.x);
+    N = normalize(N + worldSlope * cb.look.x);
+    const float rough = mix(origRough, 0.06, rainGloss);
+
+    // Update baked ambient & sky sheen in i_scene
+    const float chg = dot(abs(a - albedo.rgb), vec3(1.0)) + abs(rough - origRough);
+    if (chg > 1.0e-4) {
+        const vec4 scene = imageLoad(i_scene, px);
+        const vec3 sLin = cb.gamma.z > 0.5 ? max(scene.rgb, vec3(0.0)) : pow(max(scene.rgb, vec3(0.0)), vec3(cb.gamma.x));
+        const vec3 shE = cb.skySH[0].rgb + cb.skySH[1].rgb * Ns.y + cb.skySH[2].rgb * Ns.z + cb.skySH[3].rgb * Ns.x
+            + cb.skySH[4].rgb * (Ns.x * Ns.y) + cb.skySH[5].rgb * (Ns.y * Ns.z) + cb.skySH[6].rgb * (3.0 * Ns.z * Ns.z - 1.0)
+            + cb.skySH[7].rgb * (Ns.x * Ns.z) + cb.skySH[8].rgb * (Ns.x * Ns.x - Ns.y * Ns.y);
+        const vec3 skyTerm = pow(max(shE, vec3(0.0)), vec3(cb.gamma.x * 0.5)) * cb.ambient.w;
+        vec3 ambE = cb.ambient.rgb + skyTerm;
+        const vec3 oDiff = albedo.rgb * (1.0 - origMetal);
+        const vec3 nDiff = a * (1.0 - origMetal);
+        if (max(ambE.r, max(ambE.g, ambE.b)) < 1.0e-4) {
+            const vec3 est = sLin / max(oDiff, vec3(0.06));
+            ambE = clamp(est, vec3(0.015), vec3(0.35));
+        }
+        const float glossGain = saturate(origRough - rough) * (1.0 - rough);
+        const vec3 skySheen = skyTerm * (0.14 * glossGain * (0.4 + 0.6 * saturate(Ns.z)));
+        const vec3 newLin = max(sLin + ambE * (nDiff - oDiff), vec3(0.0)) + skySheen;
+        const vec3 outScene = cb.gamma.z > 0.5 ? newLin : pow(max(newLin, vec3(0.0)), vec3(cb.gamma.y));
+        imageStore(i_scene, px, vec4(outScene, scene.a));
+    }
+
+    const float outSpec = (rainGloss > 0.08 && !isSkin) ? 16.0 : specular;
+    const vec2 e = (hasN || dropStrength > 1.0e-4) ? HREncode(N) : m.ga;
+    imageStore(i_albedo, px, vec4(a, albedo.a));
+    if (isSkin) {
+        imageStore(i_material, px, vec4(6.0, e.x, saturate(rough), e.y));
+    } else {
+        imageStore(i_material, px, vec4(model + outSpec + 0.49 * saturate(origMetal), e.x, saturate(rough), e.y));
+    }
+    if (pc.pad != 0u) {
+        const vec4 curP = imageLoad(i_payload, px);
+        if (HasMaterialPayload(curP)) {
+            float pm, pr, pao, pf0;
+            DecodeMaterialPayload(curP, pm, pr, pao, pf0);
+            const float newF0 = mix(pf0, 0.02, saturate(rainGloss));
+            imageStore(i_payload, px, EncodeMaterialPayload(pm, rough, pao, newF0));
+        }
+    }
+}

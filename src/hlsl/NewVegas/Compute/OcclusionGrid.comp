@@ -1,0 +1,100 @@
+// UNOFFICIAL 2026-12-02 Occlusion ([Main.Main.Performance] Occlusion, core/Occlusion.h):
+// Compute level-0 Hi-Z occluder grid from linear depth and G-buffer COLOR3.
+// One 8x8 workgroup per 8x8 cell; loads the 10x10 footprint (cell + 1-px TAA/DLSS jitter ring) into shared memory
+// with exact per-pixel actor masking (kind > 1.5 in COLOR3.a), then reduces:
+//   hiz[cell].x = farthest static occluder depth (1e30 if any sky or actor pixel in the 10x10 window)
+//   hiz[cell].y = nearest depth across all pixels in the 10x10 window
+//   allFar[cell] = farthest depth including actors (optional, written when flags & 2 for F10 false-cull verification)
+#version 450
+#extension GL_EXT_samplerless_texture_functions : require
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(push_constant) uniform Push {
+    uvec4 size;   // x rectW, y rectH, z gridW, w gridH
+    uvec4 params; // x flags (bit 0: normalsBound, bit 1: writeAll, bit 2: materialBound), y/z/w unused
+} pc;
+
+layout(set = 1, binding = 0) uniform texture2D t_depth;
+layout(set = 1, binding = 1) uniform texture2D t_normals;
+layout(set = 1, binding = 2) uniform texture2D t_material;
+
+layout(set = 2, binding = 0, std430) writeonly buffer HizBuf { vec2 hiz[]; };
+layout(set = 2, binding = 1, std430) writeonly buffer AllBuf { float allFar[]; };
+
+const float kNothing = 1.0e30;
+
+shared float sFar[64];
+shared float sNear[64];
+shared float sAll[64];
+
+void SamplePixel(ivec2 px, ivec2 maxPx, bool hasNormals, bool writeAll, bool hasMaterial, inout float locFar, inout float locNear, inout float locAll) {
+    const ivec2 clamped = clamp(px, ivec2(0), maxPx);
+    float z = texelFetch(t_depth, clamped, 0).x;
+    z = (z > 0.0 && z < 1.0e7) ? z : kNothing;
+    float f = z;
+    if (hasNormals) {
+        const float kind = texelFetch(t_normals, clamped, 0).a;
+        if (kind > 1.5) f = kNothing;
+    }
+    if (hasMaterial && f < kNothing) {
+        const vec4 mat = texelFetch(t_material, clamped, 0);
+        const float cls = floor(mat.r + 0.01) - (mat.r >= 15.99 ? 16.0 : 0.0);
+        if (abs(cls - 7.0) < 0.5 || (abs(cls - 5.0) < 0.5 && mat.g >= 31.5)) f = kNothing;
+    }
+    locNear = min(locNear, z);
+    locFar = max(locFar, f);
+    if (writeAll) locAll = max(locAll, z);
+}
+
+void main() {
+    const uvec2 cell = gl_WorkGroupID.xy;
+    if (cell.x >= pc.size.z || cell.y >= pc.size.w) return;
+
+    const ivec2 base = ivec2(cell) * 8;
+    const ivec2 maxPx = ivec2(pc.size.xy) - ivec2(1);
+    const bool hasNormals = (pc.params.x & 1u) != 0u;
+    const bool writeAll = (pc.params.x & 2u) != 0u;
+    const bool hasMaterial = (pc.params.x & 4u) != 0u;
+
+    const int lx = int(gl_LocalInvocationID.x);
+    const int ly = int(gl_LocalInvocationID.y);
+    const int lid = ly * 8 + lx;
+
+    float locFar = 0.0;
+    float locNear = kNothing;
+    float locAll = 0.0;
+
+    // 8x8 interior pixels (64 threads)
+    SamplePixel(base + ivec2(lx, ly), maxPx, hasNormals, writeAll, hasMaterial, locFar, locNear, locAll);
+
+    // 1-pixel halo around the 8x8 block (36 border samples across edge/corner threads -> 10x10 window total)
+    if (lx == 0) SamplePixel(base + ivec2(-1, ly), maxPx, hasNormals, writeAll, hasMaterial, locFar, locNear, locAll);
+    if (lx == 7) SamplePixel(base + ivec2(8, ly), maxPx, hasNormals, writeAll, hasMaterial, locFar, locNear, locAll);
+    if (ly == 0) SamplePixel(base + ivec2(lx, -1), maxPx, hasNormals, writeAll, hasMaterial, locFar, locNear, locAll);
+    if (ly == 7) SamplePixel(base + ivec2(lx, 8), maxPx, hasNormals, writeAll, hasMaterial, locFar, locNear, locAll);
+    if (lx == 0 && ly == 0) SamplePixel(base + ivec2(-1, -1), maxPx, hasNormals, writeAll, hasMaterial, locFar, locNear, locAll);
+    if (lx == 7 && ly == 0) SamplePixel(base + ivec2(8, -1), maxPx, hasNormals, writeAll, hasMaterial, locFar, locNear, locAll);
+    if (lx == 0 && ly == 7) SamplePixel(base + ivec2(-1, 8), maxPx, hasNormals, writeAll, hasMaterial, locFar, locNear, locAll);
+    if (lx == 7 && ly == 7) SamplePixel(base + ivec2(8, 8), maxPx, hasNormals, writeAll, hasMaterial, locFar, locNear, locAll);
+
+    sFar[lid] = locFar;
+    sNear[lid] = locNear;
+    if (writeAll) sAll[lid] = locAll;
+    barrier();
+
+    for (int stride = 32; stride > 0; stride >>= 1) {
+        if (lid < stride) {
+            sFar[lid] = max(sFar[lid], sFar[lid + stride]);
+            sNear[lid] = min(sNear[lid], sNear[lid + stride]);
+            if (writeAll) sAll[lid] = max(sAll[lid], sAll[lid + stride]);
+        }
+        barrier();
+    }
+
+    if (lid == 0) {
+        const uint outIdx = cell.y * pc.size.z + cell.x;
+        hiz[outIdx] = vec2(sFar[0], sNear[0]);
+        if (writeAll) allFar[outIdx] = sAll[0];
+    }
+}

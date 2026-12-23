@@ -1,0 +1,517 @@
+// UNOFFICIAL: Reflections Composite (technique 0, full resolution, in-place) as Vulkan compute.
+// Skips sky/far/water/zero-reflectivity pixels with zero i_scene read or write bandwidth.
+#version 450
+#extension GL_GOOGLE_include_directive : enable
+#extension GL_EXT_samplerless_texture_functions : require
+#define REFL_COMPUTE
+#include "Reflections.glsl"
+#include "ReflLampHighlight.glsl"
+#include "ReflMetalF0.glsl"
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+#define t_albedo t_gbAlbedo
+#define t_capNormals t_gbNormals
+layout(set = 1, binding = 33) uniform texture2D t_vmCoat;
+layout(set = 1, binding = 34) uniform texture2D t_vmFlake;
+layout(set = 1, binding = 36, std430) readonly buffer PbrDfgBuf { vec4 data[1024]; } b_pbrDfg;
+layout(set = 1, binding = 37) uniform texture2D t_matPayload;
+#define PBR_DFG(i) b_pbrDfg.data[i].xyz
+#include "PbrCore.glsl"
+#include "MaterialPayload.glsl"
+
+float pow5(float x) { float x2 = x * x; return x2 * x2 * x; }
+
+vec3 HueShift(vec3 c, float angle) {
+    const vec3 k = vec3(0.57735027);
+    return c * cos(angle) + cross(k, c) * sin(angle) + k * dot(k, c) * (1.0 - cos(angle));
+}
+
+vec3 ApplyPearlescence(vec3 col, float NdotV, float pearl, float metal) {
+    if (pearl <= 0.001 || metal <= 0.05) return col;
+    vec3 c = clamp(col, vec3(0.0), vec3(1.0));
+    float fMax = max(c.r, max(c.g, c.b));
+    float fMin = min(c.r, min(c.g, c.b));
+    float sat = (fMax - fMin) / max(fMax, 1.0e-4);
+    float satMask = smoothstep(0.10, 0.40, sat);
+    float omv = clamp(1.0 - NdotV, 0.0, 1.0);
+    float graze = pow(omv, 1.15);
+    vec3 hueShifted = HueShift(c, -0.95 * pearl * (0.20 + 0.80 * graze));
+    vec3 filmWave = 0.50 + 0.50 * cos(omv * 5.2 + vec3(0.0, 2.094395, 4.18879));
+    float lum = max(dot(c, vec3(0.2126, 0.7152, 0.0722)), 0.14);
+    vec3 thinFilm = mix(c, lum * (0.35 + 1.15 * filmWave), clamp(0.22 + 0.78 * graze, 0.0, 1.0));
+    vec3 pearlCol = mix(thinFilm, hueShifted, satMask);
+    return mix(col, clamp(pearlCol, vec3(0.0), vec3(1.0)), pearl * smoothstep(0.05, 0.40, metal));
+}
+
+vec3 PearlF90Tint(vec3 metalCol, float pearl, float metal) {
+    if (pearl <= 0.001 || metal <= 0.05) return vec3(1.0);
+    float pTop = max(metalCol.r, max(metalCol.g, metalCol.b));
+    return mix(vec3(1.0), clamp(metalCol / max(pTop, 0.25), vec3(0.0), vec3(1.0)), pearl * smoothstep(0.05, 0.40, metal) * 0.75);
+}
+
+vec3 EvalChameleonColor(vec3 baseCol, float angleCos, float chameleonAmt, float metal) {
+    if (chameleonAmt <= 0.001) return baseCol;
+    float shift = clamp(1.0 - clamp(angleCos, 0.0, 1.0), 0.0, 1.0);
+    float baseMax = max(baseCol.r, max(baseCol.g, baseCol.b));
+    float invMax = 1.0 / max(baseMax, 1.0e-4);
+    float redW = smoothstep(0.0, 0.25, (baseCol.r - max(baseCol.g, baseCol.b)) * invMax);
+    float grnW = smoothstep(0.0, 0.25, (baseCol.g - baseCol.r) * invMax) * smoothstep(-0.15, 0.15, (baseCol.g - baseCol.b * 0.75) * invMax);
+    float bluW = smoothstep(0.0, 0.25, (baseCol.b - max(baseCol.r, baseCol.g * 0.90)) * invMax);
+    float wSum = redW + grnW + bluW;
+    float fbW = max(1.0 - wSum, 0.0);
+    float normS = 1.0 / max(wSum + fbW, 1.0e-4);
+
+    vec3 fbMid  = HueShift(baseCol, -1.10);
+    vec3 fbFlop = HueShift(baseCol, -2.15);
+    float midScale  = clamp(baseMax * 1.45 + 0.25, 0.22, 1.25);
+    float flopScale = clamp(baseMax * 1.35 + 0.22, 0.18, 1.15);
+
+    vec3 sectorMid = (vec3(0.62, 0.045, 0.48) * redW + vec3(0.03, 0.54, 0.72) * grnW + vec3(0.46, 0.07, 0.62) * bluW) * midScale + fbMid * (fbW * 1.15);
+    vec3 sectorFlop = (vec3(0.06, 0.09, 0.56) * redW + vec3(0.28, 0.07, 0.68) * grnW + vec3(0.68, 0.42, 0.07) * bluW) * flopScale + fbFlop * (fbW * 1.08);
+    vec3 midCol  = sectorMid * normS;
+    vec3 flopCol = sectorFlop * normS;
+
+    vec3 redBoost = vec3(0.10, 0.005, 0.015) * (baseMax * redW);
+    vec3 otherBoost = baseCol * (0.10 * (1.0 - redW));
+    vec3 faceCol = clamp(baseCol * 1.18 + redBoost + otherBoost, vec3(0.0), vec3(1.0));
+    vec3 t1 = mix(faceCol, midCol, smoothstep(0.12, 0.54, shift));
+    vec3 chamCol = mix(t1, flopCol, smoothstep(0.48, 0.90, shift));
+    float w = clamp(chameleonAmt, 0.0, 1.0) * smoothstep(0.05, 0.30, max(metal, chameleonAmt * 0.6));
+    return clamp(mix(baseCol, chamCol, w), vec3(0.0), vec3(1.0));
+}
+
+vec3 CandyCoatAbsorption(vec3 metalCol, float NdotV, float coatAmt, float metal) {
+    if (coatAmt <= 0.001 || metal <= 0.05) return vec3(1.0);
+    vec3 c = clamp(metalCol, vec3(0.0), vec3(1.0));
+    float fMax = max(c.r, max(c.g, c.b));
+    float fMin = min(c.r, min(c.g, c.b));
+    float sat = (fMax - fMin) / max(fMax, 1.0e-4);
+    float satMask = smoothstep(0.14, 0.45, sat);
+    vec3 tCol = mix(vec3(1.0), c / max(fMax, 1.0e-4), satMask);
+    float pathLen = (1.0 / max(NdotV, 0.28) - 1.0) * 0.55;
+    float metalMask = smoothstep(0.05, 0.40, metal);
+    return exp(-(vec3(1.0) - tCol) * (1.85 * clamp(coatAmt, 0.0, 1.0) * satMask * metalMask * pathLen));
+}
+
+vec3 EnvironmentFresnelF0Tinted(float roughness, float NdotV, vec3 F0, vec3 f90Scale) {
+    const vec4 c0 = vec4(-1.0, -0.0275, -0.572, 0.022);
+    const vec4 c1 = vec4(1.0, 0.0425, 1.04, -0.04);
+    vec4 r = roughness * c0 + c1;
+    float a004 = min(r.x * r.x, exp2(-9.28 * NdotV)) * r.x + r.y;
+    vec2 ab = vec2(-1.04, 1.04) * a004 + r.zw;
+    float f90 = clamp(50.0 * dot(F0, vec3(0.3333)), 0.0, 1.0) * clamp(1.0 - roughness, 0.0, 1.0);
+    vec3 F90 = max(vec3(f90) * f90Scale, F0);
+    return F0 * ab.x + F90 * ab.y;
+}
+
+float DecodeGBufferF0(vec2 ruv) {
+    float f0 = 0.04;
+    if (cb.wetFx2.w > 0.5) {
+        float a = textureLod(sampler2D(t_capNormals, POINT_S), ruv, 0.0).a;
+        float q = (a > 0.99 && a < 2.005) ? floor(abs(a - (a > 1.5 ? 2.0 : 1.0)) * 1024.0 + 0.5) : 0.0;
+        float s = floor((q + 0.5) / 48.0);
+        if (s > 0.5) f0 = max((s - 1.0) * 0.01, 0.02);
+    }
+    if (mod(cb.material2.x, 2.0) > 0.5) {
+        float b = textureLod(sampler2D(t_matbuf, POINT_S), ruv, 0.0).b;
+        if (b < -1.99 && b > -3.01) f0 = 0.02;
+    }
+    return f0;
+}
+
+vec3 WetSkyReflectionLinear(vec3 r) {
+    vec3 encoded;
+    if (cb.wetFx.x > 1.5) {
+        float height = pow(clamp(r.z * 0.5 + 0.5, 0.0, 1.0), 3.0);
+        float sunUp = max(cb.sunPosition.z, 0.0);
+        float haze = (1.0 - height) * (1.0 - height) * cb.skyData.x;
+        float towardSun = pow(clamp(dot(r, cb.sunPosition.xyz) * 0.5 + 0.5, 0.0, 1.0), 1.0 / max(cb.skyData.y, 1.0e-4));
+        vec3 sunLin = linearize(cb.sunDiskColor.rgb);
+        vec3 sunsetLin = linearize(cb.sunsetColor.rgb);
+        float lowSun = clamp(pow(1.0 - sunUp, 8.0), 0.0, 1.0) * cb.sunAmount.x;
+        vec3 disc = (1.0 + sunUp) * sunLin + sunsetLin * lowSun * haze;
+        float byDay = smoothstep(0.0, 0.5, cb.sunAmount.x);
+        vec3 skyRad = mix(linearize(cb.skyLowColor.rgb), linearize(cb.skyColor.rgb), height);
+        skyRad = mix(skyRad, linearize(cb.horizonColor.rgb), clamp(haze * (0.5 + towardSun * 0.5), 0.0, 1.0));
+        skyRad += mix(vec3(0.0), disc * towardSun * (1.0 - sunUp) * haze * cb.skyData.z, byDay);
+        float seen = 0.5 * r.z + 0.5;
+        encoded = sqrt(max(skyRad, vec3(0.0))) * seen;
+    } else {
+        vec3 E = cb.skySh[0].rgb
+               + cb.skySh[1].rgb * r.y
+               + cb.skySh[2].rgb * r.z
+               + cb.skySh[3].rgb * r.x
+               + cb.skySh[4].rgb * (r.x * r.y)
+               + cb.skySh[5].rgb * (r.y * r.z)
+               + cb.skySh[6].rgb * (3.0 * r.z * r.z - 1.0)
+               + cb.skySh[7].rgb * (r.x * r.z)
+               + cb.skySh[8].rgb * (r.x * r.x - r.y * r.y);
+        encoded = sqrt(max(E, vec3(0.0)));
+    }
+    return linearize(encoded);
+}
+
+float WetFilmReflectance(float NdotV, float rough, float gloss) {
+    const vec4 c0 = vec4(-1.0, -0.0275, -0.572, 0.022);
+    const vec4 c1 = vec4(1.0, 0.0425, 1.04, -0.04);
+    vec4 r = rough * c0 + c1;
+    float a004 = min(r.x * r.x, exp2(-9.28 * NdotV)) * r.x + r.y;
+    vec2 ab = vec2(-1.04, 1.04) * a004 + r.zw;
+    return clamp((0.02 * ab.x + ab.y) * gloss, 0.0, 1.0);
+}
+
+vec3 FlashlightHighlight(vec3 P, vec3 N, float roughness, vec3 F0) {
+    if (!(cb.flashPos.w > 0.0) || cb.flashLook.z < 0.5) return vec3(0.0);
+    const vec3 toLight = WorldToViewDir(cb.flashPos.xyz) - P;
+    const float d = length(toLight);
+    if (!(d < cb.flashPos.w) || d < 1.0e-3) return vec3(0.0);
+    const vec3 L = toLight / d, V = -normalize(P);
+    const float coneCos = dot(-L, WorldToViewDir(cb.flashDir.xyz));
+    if (coneCos <= cb.flashDir.w) return vec3(0.0);
+    const float cone = smoothstep(cb.flashDir.w, cb.flashColor.w, coneCos);
+    const float q = d * d / (cb.flashPos.w * cb.flashPos.w), window = saturate(1.0 - q);
+    const float falloff = cb.flashLook.x > 0.0 ? window * window / (1.0 + cb.flashLook.x * q) : window;
+    const float NdotL = dot(N, L), NdotV = dot(N, V);
+    if (NdotL <= 0.0 || NdotV <= 0.0) return vec3(0.0);
+    const vec3 H = safeNormalize(L + V, N);
+    const float NdotH = saturate(dot(N, H)), VdotH = saturate(dot(V, H));
+    const float a = max(roughness * roughness, 0.002), a2 = a * a;
+    const float dd = NdotH * NdotH * (a2 - 1.0) + 1.0;
+    const float D = a2 / (3.14159265 * dd * dd);
+    const float k = a * 0.5;
+    const float G = (NdotL / (NdotL * (1.0 - k) + k)) * (NdotV / (NdotV * (1.0 - k) + k));
+    const float f90 = clamp(50.0 * dot(F0, vec3(0.3333)), 0.0, 1.0) * clamp(1.0 - roughness, 0.0, 1.0);
+    const vec3 F = F0 + (max(vec3(f90), F0) - F0) * pow5(1.0 - VdotH);
+    const vec3 spec = D * G * F / (4.0 * NdotV) * cb.flashColor.rgb * (falloff * cone * cone);
+    return min(spec, vec3(cb.flashLook.y));
+}
+
+void main() {
+    const ivec2 px = ivec2(gl_GlobalInvocationID.xy);
+    const int activeW = int(pc.cube.x + 0.5);
+    const int activeH = int(pc.cube.y + 0.5);
+    if (px.x >= activeW || px.y >= activeH) return;
+    g_compPx = px;
+
+    const vec2 ruv = (vec2(px) + 0.5) * cb.reciprocalResolution.xy;
+    const float depth = readDepthLod(ruv);
+    if (depth >= DrawDistance || depth >= farZ * 0.98) return;
+
+    // Bit-exact dry-frame material pre-reject before ViewNormal() / SmoothViewNormal() / BumpKeep():
+    if (GBufferOn && !FilmOn && cb.wetFx.x < 0.5 && Wetness <= 0.001 && !PuddlesOn &&
+        DryReflect <= 0.001 && (cb.material.w <= 0.0 || textureLod(sampler2D(t_glass, POINT_S), ruv, 0.0).r <= 0.5) && !IsWeapon(ruv)) {
+        const vec4 rawM = texelFetch(t_matbuf, px, 0);
+        bool canReflect = false;
+        if (rawM.r > 0.5) {
+            const float c = floor(rawM.r + 0.01);
+            const float spec = c >= 15.5 ? 1.0 : 0.0;
+            const float model = c - 16.0 * spec;
+            if (!(model > 3.5 && model < 10.5)) {
+                const float b = (rawM.b < -1.99 && rawM.b > -3.01) ? (-2.0 - rawM.b) : rawM.b;
+                if (b >= 0.0) {
+                    const float metal = abs(model - 4.0) < 0.5 ? 0.0 : saturate((rawM.r - floor(rawM.r + 0.004)) / 0.484375);
+                    if (spec > 0.5 || metal > 0.02) {
+                        const float rEff = clamp(saturate(b) * MaterialRoughnessScale, 0.02, 1.0);
+                        const float maxRough = max(cb.material.y, 0.05);
+                        if (metal > 0.001 || rEff < max(0.85, maxRough)) {
+                            canReflect = true;
+                        }
+                    }
+                }
+            }
+        }
+        if (!canReflect) return;
+    }
+
+    const vec3 N = ViewNormal(ruv);
+    float roughness;
+    const float amount = Reflectivity(ruv, depth, N, roughness);
+    if (SurfaceWater || amount <= 0.0) return;
+
+    const bool pixelWeapon = WeaponAt(ruv);
+    vec4 color = vec4(0.0);
+    bool colorLoaded = false;
+
+    float normalVar = 0.0;
+    vec3 centerNs = SmoothViewNormal(ruv);
+    if (pixelWeapon) {
+        const vec2 dxUv = vec2(cb.reciprocalResolution.x, 0.0);
+        const vec2 dyUv = vec2(0.0, cb.reciprocalResolution.y);
+        const vec3 dNdx = SmoothViewNormal(ruv + dxUv) - centerNs;
+        const vec3 dNdy = SmoothViewNormal(ruv + dyUv) - centerNs;
+        const float dZ = abs(readDepthLod(ruv + dxUv) - depth) + abs(readDepthLod(ruv + dyUv) - depth);
+        normalVar = min(dot(dNdx, dNdx) + dot(dNdy, dNdy), 0.25) * step(dZ, depth * 0.05 + 2.0);
+    }
+
+    vec4 vmCoat = vec4(0.0);
+    vec4 vmFlake = vec4(0.0);
+    if ((pc.pass & 4u) != 0u) {
+        if (pixelWeapon) {
+            if ((pc.pass & 16u) != 0u) {
+                vmCoat = textureLod(sampler2D(t_vmCoat, POINT_S), ruv, 0.0);
+                vmFlake = textureLod(sampler2D(t_vmFlake, POINT_S), ruv, 0.0);
+            }
+        } else if (!IsWeapon(ruv)) {
+            vec4 c = textureLod(sampler2D(t_vmCoat, POINT_S), ruv, 0.0);
+            if (dot(c, vec4(1.0)) > 0.001) {
+                vec4 f = textureLod(sampler2D(t_vmFlake, POINT_S), ruv, 0.0);
+                float gbDist = textureLod(sampler2D(t_capNormals, POINT_S), ruv, 0.0).b;
+                if (f.b > 0.001 && abs(f.b - gbDist) <= max(gbDist * 0.01, 2.0)) {
+                    vmCoat = c;
+                    vmFlake = f;
+                }
+            }
+        }
+    }
+    const bool hasCoat = dot(vmCoat, vec4(1.0)) > 0.001;
+    const float effRough = pixelWeapon ? sqrt(clamp(roughness * roughness + min(normalVar * 0.12, 0.03), 0.0004, 1.0)) : roughness;
+    const vec3 surfPos = SurfacePosition(ruv, depth);
+    const vec3 V = normalize(surfPos);
+
+    vec4 reflection = vec4(0.0);
+    if ((pixelWeapon || hasCoat) && (pc.pass & 2u) != 0u) {
+        vec3 worldR = SpecularDominantDir(ViewToWorldDir(N), ViewToWorldDir(reflect(V, N)), effRough);
+        vec4 grid = vec4(0.0), env = vec4(0.0);
+        if (CubeOn > 0.0) env = EnvAlong(worldR, effRough);
+        float gridFirst = smoothstep(0.15, 0.35, effRough);
+        bool gridUseful = (gridFirst > 0.0 || env.a < 1.0) && !(SkyFallback > 0.0 && RoofMaskOn < 0.5 && worldR.z >= 0.15);
+        if (GridOn > 0.0 && gridUseful) grid = GridAlong(ViewToWorldDir(surfPos), worldR);
+        vec3 sum = vec3(0.0);
+        float confidence = 0.0;
+        if (CubeOn > 0.0 || GridOn > 0.0) {
+            float cubeA = env.a, gridA = (1.0 - cubeA) * grid.a;
+            float gridB = grid.a, cubeB = (1.0 - gridB) * env.a;
+            float cubeShare = mix(cubeA, cubeB, gridFirst);
+            float gridShare = mix(gridA, gridB, gridFirst);
+            sum += env.rgb * cubeShare + grid.rgb * gridShare;
+            confidence += cubeShare + gridShare;
+        }
+        if (confidence < 1.0 && SkyFallback > 0.0) {
+            float skyShare = (1.0 - confidence) * smoothstep(0.0, 0.15, worldR.z);
+            skyShare *= mix(1.0, mix(cb.sky.y, 1.0, textureLod(sampler2D(t_skyVis, LINEAR_S), ruv, 0.0).b), cb.sky.x);
+            sum += SkyAlong(worldR) * skyShare;
+            confidence += skyShare;
+        }
+        vec3 colour = sum / max(confidence, 1.0e-4);
+        float brightest = max(colour.r, max(colour.g, colour.b));
+        colour *= min(1.0, mix(4.0, 1.5, saturate(effRough * 2.0)) / max(brightest, 1.0e-4));
+        reflection = vec4(Tame(colour) * confidence, confidence);
+    } else if (SurfaceProbeOnly) {
+        vec2 rectMaxTap = max(cb.renderScale.xy - 0.5 * LowTexel, 0.5 * LowTexel);
+        reflection = textureLod(sampler2D(t_buffer, LINEAR_S), clamp(ruv, 0.5 * LowTexel, rectMaxTap), 0.0);
+    } else {
+        vec2 position = ruv / LowTexel - 0.5;
+        vec2 base = floor(position);
+        vec2 fraction = position - base;
+        float tolerance = depth * 0.03 + 4.0;
+        float weights = 1.0e-5;
+        vec2 rectMaxTap = max(cb.renderScale.xy - 0.5 * LowTexel, 0.5 * LowTexel);
+        for (int y = 0; y < 2; y++) {
+            for (int x = 0; x < 2; x++) {
+                vec2 at = clamp((base + vec2(x, y) + 0.5) * LowTexel, 0.5 * LowTexel, rectMaxTap);
+                vec2 tapPixelUV = at - 0.5 * (LowTexel - cb.reciprocalResolution.xy);
+                float tapDepth = readDepthLod(tapPixelUV);
+                float weight = (x != 0 ? fraction.x : 1.0 - fraction.x) * (y != 0 ? fraction.y : 1.0 - fraction.y);
+                float zDiff = abs(tapDepth - depth);
+                weight *= exp(-zDiff / tolerance);
+                float nd = max(dot(centerNs, SmoothViewNormal(tapPixelUV)), 0.0);
+                float nd2 = nd * nd;
+                float nd4 = nd2 * nd2;
+                weight *= max(nd4 * nd4 * nd4, 1.0e-3);
+                if (zDiff > tolerance * 4.0) weight *= 1.0e-4;
+                if (WeaponAt(tapPixelUV) != pixelWeapon) weight *= 1.0e-4;
+                vec4 tap = textureLod(sampler2D(t_buffer, POINT_S), at, 0.0);
+                if (tap.a < 0.0) continue;
+                reflection += tap * weight;
+                weights += weight;
+            }
+        }
+        reflection /= weights;
+    }
+
+    const float NdotV = saturate(dot(-V, N));
+    const float fresnelRough = mix(effRough, min(effRough, max(DampMaxRoughness, WetRoughness)), SurfaceDamp);
+    const vec4 albedoSample = cb.wetFx2.z > 0.5 ? textureLod(sampler2D(t_albedo, POINT_S), ruv, 0.0) : vec4(0.0);
+    const bool albedoKnown = albedoSample.a > 0.5;
+    float baseDielectricF0 = SurfaceGlass ? 0.04 : DecodeGBufferF0(ruv);
+    float payloadRmaosAo = 1.0;
+    if ((pc.pass & 8u) != 0u && !SurfaceGlass && !pixelWeapon) {
+        const vec4 mp = texelFetch(t_matPayload, px, 0);
+        if (HasMaterialPayload(mp)) {
+            float mpMetal, mpRough, mpF0;
+            DecodeMaterialPayload(mp, mpMetal, mpRough, payloadRmaosAo, mpF0);
+            if (!SurfaceWater && SurfaceStanding <= 0.0) {
+                SurfaceMetal = mpMetal;
+                baseDielectricF0 = mpF0;
+            }
+        }
+    }
+    const float waterMask = saturate(max(SurfaceWetShare, SurfaceStanding));
+    if (waterMask > 0.0) baseDielectricF0 = mix(baseDielectricF0, 0.02, waterMask);
+    else if (SurfaceWetGloss > 0.0 || Wetness > 0.0) baseDielectricF0 = mix(baseDielectricF0, 0.02, max(SurfaceWetGloss, saturate(Wetness)));
+    const float dielectricF0 = mix(baseDielectricF0, 1.0, SurfaceMirror);
+    vec3 f0 = vec3(dielectricF0);
+    vec3 vmCoatShare = vec3(0.0);
+    vec3 share;
+    if (MaterialOn || GBufferOn || (pixelWeapon && SurfaceMetal > 0.0) || vmCoat.r > 0.001 || vmCoat.b > 0.001) {
+        vec3 metalF0;
+        if (pixelWeapon && !SurfaceRmaos) {
+            vec3 weaponTint;
+            if (albedoKnown) {
+                vec3 pCol = sqrt(clamp(albedoSample.rgb, vec3(0.0), vec3(1.0)));
+                float pMax = max(pCol.r, max(pCol.g, pCol.b));
+                float pMin = min(pCol.r, min(pCol.g, pCol.b));
+                float sat = (pMax - pMin) / max(pMax, 1.0e-4);
+                vec3 rawHue = pMax > 1.0e-4 ? pCol / pMax : vec3(1.0);
+                vec3 hue = mix(vec3(1.0), rawHue, smoothstep(0.08, 0.35, pMax));
+                float brightMetal = max(smoothstep(0.22, 0.72, pMax), smoothstep(0.20, 0.50, sat) * smoothstep(0.12, 0.38, pMax));
+                weaponTint = hue * (pMax * mix(0.18, 0.90, brightMetal));
+            } else {
+                color = imageLoad(i_scene, px); colorLoaded = true;
+                vec3 litColour = linearize(color.rgb);
+                float top = max(litColour.r, max(litColour.g, litColour.b));
+                float bot = min(litColour.r, min(litColour.g, litColour.b));
+                vec3 rawHue = top > 1.0e-4 ? saturate(litColour / top) : vec3(1.0);
+                vec3 hue = mix(vec3(1.0), rawHue, smoothstep(0.03, 0.20, top));
+                float pMax = sqrt(saturate(top));
+                float sat = (top - bot) / max(top, 1.0e-4);
+                float brightMetal = max(smoothstep(0.22, 0.72, pMax), smoothstep(0.20, 0.50, sat) * smoothstep(0.12, 0.38, pMax));
+                weaponTint = hue * (pMax * mix(0.18, 0.90, brightMetal));
+            }
+            metalF0 = ReflMetalF0(weaponTint, effRough);
+        } else if (albedoKnown || SurfaceGBuffer) {
+            vec3 baseRgb = albedoKnown ? albedoSample.rgb : textureLod(sampler2D(t_gbAlbedo, POINT_S), ruv, 0.0).rgb;
+            metalF0 = mix(ReflMetalF0(max(baseRgb, vec3(0.02)), effRough), vec3(1.0), SurfaceMirror);
+        } else {
+            color = imageLoad(i_scene, px); colorLoaded = true;
+            vec3 litColour = linearize(color.rgb);
+            vec3 tint = saturate(litColour / max(max(litColour.r, max(litColour.g, litColour.b)), 1.0e-4));
+            metalF0 = ReflMetalF0(tint, effRough);
+        }
+        float pearlAmt = clamp(cb.sunDirection.w, 0.0, 1.0);
+        metalF0 = ApplyPearlescence(metalF0, NdotV, pearlAmt, SurfaceMetal);
+        if (hasCoat && vmCoat.b > 0.001) {
+            metalF0 = EvalChameleonColor(metalF0, NdotV, vmCoat.b, SurfaceMetal);
+            pearlAmt = max(pearlAmt, vmCoat.b);
+        }
+        f0 = mix(vec3(dielectricF0), metalF0, SurfaceMetal);
+        const vec3 dfgRefl = PbrDfg(NdotV, clamp(effRough, 0.02, 1.0));
+        const float essRefl = clamp(dfgRefl.x + dfgRefl.y, 0.12, 1.0);
+        const vec3 msBoost = mix(vec3(1.0), min(1.0 + metalF0 * (1.0 / essRefl - 1.0), vec3(2.2)), SurfaceMetal);
+        vec3 baseFres = EnvironmentFresnelF0Tinted(fresnelRough, NdotV, f0, PearlF90Tint(metalF0, pearlAmt, SurfaceMetal)) * msBoost;
+        float clearcoatAmt = max(clamp(cb.mirrorLamp.w, 0.0, 1.0) * smoothstep(0.05, 0.45, SurfaceMetal), vmCoat.r);
+        if (clearcoatAmt > 0.001) baseFres *= CandyCoatAbsorption(metalF0, NdotV, clearcoatAmt, SurfaceMetal);
+        vec3 coatShare = clearcoatAmt > 0.001
+            ? (vmCoat.r > 0.001
+                ? vec3(saturate(amount * PbrCoatFresnel(0.055, NdotV) * clamp(clearcoatAmt * 1.45, 0.0, 1.45)) * saturate(reflection.a))
+                : vec3(saturate(amount * PbrCoatFresnel(0.04, NdotV) * clearcoatAmt) * saturate(reflection.a)))
+            : vec3(0.0);
+        if (vmCoat.r > 0.001) vmCoatShare = coatShare;
+        float weaponRoughFade = pixelWeapon ? mix(1.0 - smoothstep(0.60, 0.92, effRough), 1.0, SurfaceMetal) : 1.0;
+        vec3 baseShare = saturate(amount * baseFres) * weaponRoughFade * saturate(reflection.a);
+        share = saturate(baseShare * (1.0 - coatShare) + coatShare);
+    } else {
+        float weaponRoughFade = pixelWeapon ? (1.0 - smoothstep(0.60, 0.92, effRough)) : 1.0;
+        share = saturate(amount * EnvironmentFresnelF0(fresnelRough, NdotV, f0)) * weaponRoughFade * saturate(reflection.a);
+    }
+
+    if (!pixelWeapon && cb.film.z > 0.5) {
+        vec3 Rview = reflect(V, N);
+        float horizon = saturate(1.0 + 1.2 * dot(Rview, centerNs));
+        horizon *= horizon;
+        share *= mix(horizon, 1.0, max(SurfaceMirror, SurfaceStanding));
+    }
+    if (PuddleMirror > 0.0 && SurfaceStanding > 0.0) {
+        float grazingBoost = pow(saturate(1.0 - NdotV), 1.5);
+        float mirrorFloor = MirrorPuddleShare * saturate(PuddleMirror) * mix(0.04, 1.0, grazingBoost);
+        share = max(share, vec3(mirrorFloor * SurfaceStanding * saturate(amount) * saturate(reflection.a)));
+    }
+    if (SurfaceMirror <= 0.0 && SurfaceWetShare <= 0.0) {
+        share *= mix(1.0, payloadRmaosAo, 0.35);
+    }
+    vec3 reflected = Untame(reflection.rgb / max(reflection.a, 1.0e-4));
+    if (any(isnan(reflected)) || any(isinf(reflected)) || isnan(reflection.a)) return;
+    if (max(share.r, max(share.g, share.b)) <= 0.0 && !(hasCoat && (pc.pass & 4u) != 0u && vmCoat.g > 0.002 && CubeOn > 0.0)) return;
+    if (!colorLoaded) { color = imageLoad(i_scene, px); colorLoaded = true; }
+
+    vec3 reflectedOut = reflected;
+    if (hasCoat && vmCoat.r > 0.001 && CubeOn > 0.0) {
+        vec4 coatEnv = EnvAlong(ViewToWorldDir(reflect(V, centerNs)), 0.015);
+        if (coatEnv.a > 0.001) {
+            float coatFrac = clamp(dot(vmCoatShare, vec3(0.3333)) / max(dot(share, vec3(0.3333)), 1.0e-4), 0.0, 1.0);
+            reflectedOut = mix(reflected, coatEnv.rgb / max(coatEnv.a, 1.0e-4), coatFrac * coatEnv.a);
+        }
+    }
+
+    float worldMetalOcc = mix(1.0, 0.55 * smoothstep(0.10, 0.55, effRough), SurfaceMetal);
+    float worldDielectricOcc = smoothstep(0.06, 0.42, effRough);
+    float specOcc = pixelWeapon
+        ? cb.data4.w * 0.75 * smoothstep(0.08, 0.45, effRough)
+        : cb.data4.w * (1.0 - SurfaceMirror) * (1.0 - SurfaceWetShare) * (SurfaceGlass ? 0.0 : 1.0) * worldMetalOcc * mix(worldDielectricOcc, 1.0, step(0.01, SurfaceMetal));
+    if (SpecOccOn && specOcc > 0.0) {
+        float albedoDiv = albedoKnown ? mix(clamp(luma(albedoSample.rgb) / 0.35, 0.12, 1.0), 1.0, smoothstep(0.25, 0.75, SurfaceMetal)) : 1.0;
+        float surfaceLight = luma(linearize(color.rgb)) / albedoDiv;
+        float reflectedLight = max(luma(reflected) * cb.layoutData.z, 1.0e-6);
+        float occlusion = mix(1.0, saturate(surfaceLight / reflectedLight), specOcc);
+        share *= occlusion;
+    }
+
+    vec3 lin = linearize(color.rgb);
+    vec3 forwardEnvSpec = vec3(0.0);
+    if (!FilmOn && cb.wetFx.x > 0.5 && SurfaceWetGloss > 0.0 && !IsWeapon(ruv)) {
+        vec3 worldN = ViewToWorldDir(N);
+        vec3 worldV = -normalize(toWorld(ruv));
+        vec3 worldR = reflect(-worldV, worldN);
+        float horizon = saturate(1.0 + 1.2 * dot(worldR, worldN));
+        float wetRefl = WetFilmReflectance(saturate(dot(worldN, worldV)), SurfaceWetRough, SurfaceWetGloss) * horizon * horizon;
+        forwardEnvSpec = WetSkyReflectionLinear(worldR) * wetRefl * saturate(reflection.a);
+    }
+    lin = max(lin - forwardEnvSpec, vec3(0.0));
+
+    float reflectAdd = AddOn ? clamp(cb.data4.z, 0.0, 1.0) : 0.0;
+    float nonMetal = clamp(1.0 - SurfaceMetal, 0.0, 1.0);
+    vec3 diffuseCeiling = albedoKnown ? max(albedoSample.rgb * (SurfaceRmaos ? 1.5 : 2.0), vec3(SurfaceRmaos ? 0.15 : 0.25)) : vec3(1.0);
+    vec3 bodyToDim = mix(min(lin, diffuseCeiling), lin, SurfaceMirror);
+    float rmaosMetalReplace = (pixelWeapon ? (1.0 - smoothstep(0.40, 0.85, effRough)) * 0.60 : 0.0) * SurfaceMetal;
+    float bodyFactor = SurfaceRmaos
+        ? max(nonMetal, rmaosMetalReplace)
+        : (pixelWeapon ? max(nonMetal, SurfaceMetal * 0.85) : mix(nonMetal, 1.0, SurfaceMirror));
+    vec3 attenShare = share * bodyFactor * (1.0 - reflectAdd);
+    lin = (lin - bodyToDim * attenShare) + reflectedOut * share;
+
+    if (hasCoat && (pc.pass & 4u) != 0u && vmCoat.g > 0.002 && CubeOn > 0.0) {
+        const vec2 dxUv = vec2(cb.reciprocalResolution.x, 0.0);
+        const vec2 dyUv = vec2(0.0, cb.reciprocalResolution.y);
+        const float dxZ = readDepthLod(ruv + dxUv);
+        const float dyZ = readDepthLod(ruv + dyUv);
+        if (abs(dxZ - depth) + abs(dyZ - depth) < depth * 0.05 + 2.0) {
+            vec2 fVec = vmFlake.rg;
+            float fMag = length(fVec);
+            if (fMag > 0.002) {
+                vec2 fDir = fVec / fMag;
+                vec3 dPosDx = SurfacePosition(ruv + dxUv, dxZ) - surfPos;
+                vec3 dPosDy = SurfacePosition(ruv + dyUv, dyZ) - surfPos;
+                vec3 perturb = dPosDx * fDir.x + dPosDy * fDir.y;
+                perturb -= N * dot(perturb, N);
+                float pLen2 = dot(perturb, perturb);
+                vec3 N_flake = pLen2 > 1.0e-12 ? normalize(N + perturb * (inversesqrt(pLen2) * fMag)) : N;
+                vec4 fEnv = EnvAlong(ViewToWorldDir(reflect(V, N_flake)), 0.03);
+                if (fEnv.a > 0.001) {
+                    vec3 fLin = fEnv.rgb / max(fEnv.a, 1.0e-4);
+                    float fLum = dot(fLin, vec3(0.2126, 0.7152, 0.0722));
+                    float gate = smoothstep(0.08, 0.65, fLum) * (0.45 + 0.55 * vmFlake.a);
+                    float fCos = clamp(dot(-V, N_flake), 0.0, 1.0);
+                    vec3 baseAl = albedoKnown ? albedoSample.rgb : vec3(0.55, 0.05, 0.07);
+                    vec3 phaseCol = EvalChameleonColor(baseAl, clamp(fCos + (vmFlake.a - 0.5) * 0.45, 0.0, 1.0), vmCoat.b, 1.0);
+                    vec3 whiteGlint = mix(vec3(0.94, 0.98, 1.0), vec3(1.0, 0.95, 0.86), smoothstep(0.0, 0.35, baseAl.r - baseAl.b));
+                    vec3 fTint = mix(clamp(phaseCol * 1.45 + (phaseCol * 0.25 + vec3(0.06)) * vmCoat.a, vec3(0.14), vec3(1.0)),
+                                     whiteGlint, smoothstep(0.62, 0.95, vmFlake.a) * mix(0.55, 0.88, vmCoat.a));
+                    lin += fLin * fTint * (gate * vmCoat.g * fEnv.a * 1.8);
+                }
+            }
+        }
+    }
+    if (SurfaceMirror > 0.0) lin += FlashlightHighlight(surfPos, N, effRough, f0) * attenShare;
+    imageStore(i_scene, px, vec4(delinearize(lin), color.a));
+}

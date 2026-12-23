@@ -1,0 +1,38 @@
+// UNOFFICIAL: Exposure technique 0 as Vulkan compute (in-place when GameTarget is current, or src->GameTarget + commit).
+// Mirrors Exposure.frag / Exposure.fx.hlsl ExposurePS line for line; guarantees HDR FrameChain ends on GameTarget (0 ms end copy).
+#version 450
+#extension GL_GOOGLE_include_directive : enable
+#extension GL_EXT_samplerless_texture_functions : require
+#include "Common.glsl"
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 1, binding = 0) uniform texture2D t_src;             // TESR_RenderedBuffer (or dummy t_avgLuma when inPlace == 1)
+layout(set = 1, binding = 1) uniform texture2D t_avgLuma;         // TESR_AvgLumaBuffer (1x1)
+layout(set = 1, binding = 2, rgba16f) uniform image2D i_dst;      // GameTarget (in-place or chain.Output())
+
+layout(push_constant) uniform Push {
+    vec4 exposureData; // 0: TESR_ExposureData (x pivot, y strength)
+    ivec2 activeSize;  // 16: active width, height
+    uint inPlace;      // 24: 1 = read/write i_dst in-place, 0 = read t_src and write i_dst
+    uint pad;          // 28
+} pc;
+
+void main() {
+    const ivec2 px = ivec2(gl_GlobalInvocationID.xy);
+    if (px.x >= pc.activeSize.x || px.y >= pc.activeSize.y) return;
+
+    const float floorValue = 1.0e-6;
+    const float average = max(texelFetch(t_avgLuma, ivec2(0, 0), 0).g, floorValue);
+    const float pivot = max(pc.exposureData.x, floorValue);
+    const float strength = pc.exposureData.y;
+
+    const float up = max(log(average / pivot), 0.0) + 1.0;
+    const float down = max(log(pivot / average), 0.0) + 1.0;
+    const float factor = up / down;
+
+    const vec3 srcRgb = (pc.inPlace != 0u) ? imageLoad(i_dst, px).rgb : texelFetch(t_src, px, 0).rgb;
+    const vec3 linearColour = linearize(srcRgb);
+    const vec3 corrected = mix(linearColour, linearColour / factor, strength);
+    imageStore(i_dst, px, vec4(delinearize(corrected), 1.0));
+}

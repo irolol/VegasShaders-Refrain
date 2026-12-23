@@ -1,0 +1,17 @@
+[_Shaders.MotionBlur.FirstPersonView]
+BlurCutOff = 15.0
+BlurOffsetMax = 24.0
+BlurScale = 4.0 # [0.0-10.0] Camera-turn blur scale in first person.
+Enabled = true
+GaussianWeight = 6.0
+
+[_Shaders.MotionBlur.ThirdPersonView]
+BlurCutOff = 15.0
+BlurOffsetMax = 24.0
+BlurScale = 4.0 # [0.0-10.0] Camera-turn blur scale in third person.
+Enabled = false
+GaussianWeight = 6.0
+
+[_Shaders.MotionBlur.Status]
+Enabled = false                      # Blur in direction of the camera when turning. 
+

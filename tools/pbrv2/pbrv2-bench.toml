@@ -1,0 +1,14 @@
+# PBR v2 bench (docs/next/PBR-V2.md): the partial run toml for tools/pbrv2/pbrv2-int.shots.txt and pbrv2-out.shots.txt.
+# Release defaults + no bodycam, no grain, RenderScale 1. PbrV2 itself is switched live by the shot list.
+
+[_Unofficial]
+SettingsVersion = 105    # this build's: no UpdateOldDefaults migration moves RenderScale back
+
+[_Shaders.Bodycam.Status]
+Enabled = false
+
+[_Shaders.Cinema.Main]
+FilmGrainAmount = 0
+
+[_Shaders.TAA.FSR]
+RenderScale = 1.0

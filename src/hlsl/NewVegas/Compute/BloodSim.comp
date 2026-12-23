@@ -1,0 +1,275 @@
+// UNOFFICIAL 2026-11-28 BloodFluid (core/BloodFluid.h): Stage 2 — Conservative FP32 viscous
+// thin-film fluid simulation + confidence-weighted harmonic ground inpainting + footstep pool wakes.
+// Compile: glslangValidator -V --target-env vulkan1.1 -o BloodSim.spv BloodSim.comp
+#version 450
+#extension GL_GOOGLE_include_directive : enable
+#include "Common.glsl"
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 1, binding = 0, rgba32f) uniform image2D i_fluidIn;   // (thickness, age, vx, vy)
+layout(set = 1, binding = 1, rgba32f) uniform image2D i_fluidOut;
+layout(set = 1, binding = 2, rgba32f) uniform image2D i_groundIn;  // (relZ, confidence, nz, recency)
+layout(set = 1, binding = 3, rgba32f) uniform image2D i_groundOut;
+
+struct PatchInfo {
+    vec4 origin; // xy = min world corner, z = anchor Z, w = texelSize
+    vec4 meta;   // xy = seed slope, z = flags, w = atlas slot (0..63)
+};
+
+struct Emitter {
+    vec4 posRad;  // xyz = world pos, w = radius
+    vec4 velRate; // xy = horizontal drag vel, z = deposit rate, w = target atlas slot
+};
+
+struct Wake {
+    vec4 posRad;  // xyz = foot world pos, w = radius
+    vec4 velStr;  // xy = walker velocity, z = splash strength, w = target atlas slot
+};
+
+layout(set = 2, binding = 0, std140) uniform SimUBO {
+    vec4 simParams;   // x = dtSub, spreadSpeed, z = viscosity, w = dryTime
+    vec4 simParams2;  // x = pinStrength, y = heightScale, z = activeCount, w = emitterCount
+    vec4 simParams3;  // x = wakeCount, y = bMovieMode, z = 0, w = 0
+    PatchInfo patches[64];
+    Emitter emitters[48];
+    Wake wakes[8];
+} cb;
+
+float Hash21(ivec2 p) {
+    uvec2 q = uvec2(p) * uvec2(1597334673u, 3812015801u);
+    uint n = (q.x ^ q.y) * 1597334673u;
+    return float(n >> 8) * (1.0 / 16777216.0);
+}
+
+float ValueNoise2(vec2 p) {
+    ivec2 i = ivec2(floor(p));
+    vec2 f = fract(p);
+    vec2 u = f * f * (3.0 - 2.0 * f);
+    float a = Hash21(i);
+    float b = Hash21(i + ivec2(1, 0));
+    float c = Hash21(i + ivec2(0, 1));
+    float d = Hash21(i + ivec2(1, 1));
+    return mix(mix(a, b, u.x), mix(c, d, u.x), u.y);
+}
+
+// Deterministic floor micro-roughness in world space so wetting fronts break into organic lobes/fingers
+float MicroRough(vec2 worldXY) {
+    float n0 = ValueNoise2(worldXY * 0.11);
+    float n1 = ValueNoise2(worldXY * 0.31 + vec2(17.3, 41.7));
+    return n0 * 0.65 + n1 * 0.35;
+}
+
+// Strictly antisymmetric flux F(p -> q): ComputeEdge(p, q, dir) == -ComputeEdge(q, p, -dir)
+void ComputeEdge(
+    vec4 fp, vec4 gp, vec2 wp,
+    vec4 fq, vec4 gq, vec2 wq,
+    vec2 dir,
+    out float outFlux, out float outAgeDonor
+) {
+    const float hScale = cb.simParams2.y;
+    const float Hp = gp.r + fp.r * hScale;
+    const float Hq = gq.r + fq.r * hScale;
+    // Small viscous inertia term from average flow velocity projected along edge (amplified for wakes & smears)
+    const float velAdv = dot(0.5 * (fp.ba + fq.ba), dir) * 0.085;
+    const float dH = (Hp - Hq) + velAdv;
+
+    const bool pDonor = dH >= 0.0;
+    const vec4 fD = pDonor ? fp : fq;
+    const vec4 fR = pDonor ? fq : fp;
+    const vec4 gD = pDonor ? gp : gq;
+    const vec4 gR = pDonor ? gq : gp;
+    const vec2 wR = pDonor ? wq : wp;
+
+    outAgeDonor = fD.g;
+
+    if (fD.r <= 1.0e-5) {
+        outFlux = 0.0;
+        return;
+    }
+
+    // Wall & sharp step-up barrier: blood dams cleanly against curbs/walls instead of climbing them
+    if (gR.b < 0.52 || (gR.r - gD.r) > 3.2) {
+        outFlux = 0.0;
+        return;
+    }
+
+    // Capillary contact-angle pinning on dry floor + deterministic micro-roughness lobes
+    const float dryR = 1.0 - smoothstep(0.0, 0.055, fR.r);
+    const float pinThresh = cb.simParams2.x * dryR * (0.35 + 1.30 * MicroRough(wR));
+    const float effDH = min(max(abs(dH) - pinThresh, 0.0), 6.0);
+    if (effDH <= 1.0e-6) {
+        outFlux = 0.0;
+        return;
+    }
+
+    // Nonlinear Poiseuille thin-film retention + coagulation slowdown as blood ages
+    const float fluidity = pow(1.0 - saturate(fD.g), 2.3);
+    const float hD = fD.r;
+    const float thinFilm = (hD * hD) / (hD * hD + 0.015);
+    const float mobility = cb.simParams.y * fluidity * thinFilm / max(cb.simParams.z, 0.15);
+
+    // Strictly below 2D 5-point stability (4 * 0.11 = 0.44 < 0.50) and pairwise equilibrium -> eliminates checkerboarding
+    const float maxEquil = 0.22 * effDH / max(hScale, 0.25);
+    const float mag = min(effDH * mobility * cb.simParams.x, min(0.11 * hD, maxEquil));
+    outFlux = pDonor ? mag : -mag;
+}
+
+void main() {
+    const int activeIdx = int(gl_GlobalInvocationID.z);
+    if (activeIdx >= int(cb.simParams2.z + 0.5)) return;
+
+    const int tx = int(gl_GlobalInvocationID.x);
+    const int ty = int(gl_GlobalInvocationID.y);
+    if (tx >= 128 || ty >= 128) return;
+
+    const PatchInfo p = cb.patches[activeIdx];
+    const int slot = int(p.meta.w + 0.5);
+    const ivec2 base = ivec2((slot & 7) * 128, (slot >> 3) * 128);
+    const ivec2 ac = base + ivec2(tx, ty);
+
+    const float ts = p.origin.w;
+    const vec2 wC = p.origin.xy + (vec2(tx, ty) + 0.5) * ts;
+    const vec2 wL = p.origin.xy + (vec2(max(tx - 1, 0), ty) + 0.5) * ts;
+    const vec2 wR = p.origin.xy + (vec2(min(tx + 1, 127), ty) + 0.5) * ts;
+    const vec2 wD = p.origin.xy + (vec2(tx, max(ty - 1, 0)) + 0.5) * ts;
+    const vec2 wU = p.origin.xy + (vec2(tx, min(ty + 1, 127)) + 0.5) * ts;
+
+    const ivec2 acL = base + ivec2(max(tx - 1, 0), ty);
+    const ivec2 acR = base + ivec2(min(tx + 1, 127), ty);
+    const ivec2 acD = base + ivec2(tx, max(ty - 1, 0));
+    const ivec2 acU = base + ivec2(tx, min(ty + 1, 127));
+
+    vec4 gC = imageLoad(i_groundIn, ac);
+    const vec4 gL = imageLoad(i_groundIn, acL);
+    const vec4 gR = imageLoad(i_groundIn, acR);
+    const vec4 gD = imageLoad(i_groundIn, acD);
+    const vec4 gU = imageLoad(i_groundIn, acU);
+
+    // Confidence-weighted harmonic ground inpainting + gentle bilateral micro-smoothing on captured ground
+    if (gC.g < 0.95) {
+        const float w0 = max(gL.g, 0.0) * (gL.b > 0.55 ? 1.0 : 0.15);
+        const float w1 = max(gR.g, 0.0) * (gR.b > 0.55 ? 1.0 : 0.15);
+        const float w2 = max(gD.g, 0.0) * (gD.b > 0.55 ? 1.0 : 0.15);
+        const float w3 = max(gU.g, 0.0) * (gU.b > 0.55 ? 1.0 : 0.15);
+        const float wSum = w0 + w1 + w2 + w3;
+        const float maxConf = max(max(gL.g, gR.g), max(gD.g, gU.g));
+        if (wSum > 1.0e-4 && maxConf > gC.g) {
+            const float avgZ = (gL.r * w0 + gR.r * w1 + gD.r * w2 + gU.r * w3) / wSum;
+            const float avgNz = (gL.b * w0 + gR.b * w1 + gD.b * w2 + gU.b * w3) / wSum;
+            gC.r = mix(gC.r, avgZ, 0.45);
+            gC.b = mix(gC.b, avgNz, 0.45);
+            gC.g = min(0.88, max(gC.g, maxConf * 0.96));
+        }
+    } else if (gC.b > 0.60) {
+        const float bw0 = (gL.g > 0.70 && gL.b > 0.60 && abs(gL.r - gC.r) < 2.2) ? 1.0 : 0.0;
+        const float bw1 = (gR.g > 0.70 && gR.b > 0.60 && abs(gR.r - gC.r) < 2.2) ? 1.0 : 0.0;
+        const float bw2 = (gD.g > 0.70 && gD.b > 0.60 && abs(gD.r - gC.r) < 2.2) ? 1.0 : 0.0;
+        const float bw3 = (gU.g > 0.70 && gU.b > 0.60 && abs(gU.r - gC.r) < 2.2) ? 1.0 : 0.0;
+        const float bwSum = bw0 + bw1 + bw2 + bw3;
+        if (bwSum > 0.5) {
+            const float smoothZ = (gL.r * bw0 + gR.r * bw1 + gD.r * bw2 + gU.r * bw3) / bwSum;
+            gC.r = mix(gC.r, smoothZ, 0.12);
+        }
+    }
+    imageStore(i_groundOut, ac, gC);
+
+    const vec4 fC = imageLoad(i_fluidIn, ac);
+    const vec4 fL = imageLoad(i_fluidIn, acL);
+    const vec4 fR = imageLoad(i_fluidIn, acR);
+    const vec4 fD = imageLoad(i_fluidIn, acD);
+    const vec4 fU = imageLoad(i_fluidIn, acU);
+
+    float fluxL = 0.0, fluxR = 0.0, fluxD = 0.0, fluxU = 0.0;
+    float ageL = 0.0, ageR = 0.0, ageD = 0.0, ageU = 0.0;
+
+    if (tx > 0)   ComputeEdge(fC, gC, wC, fL, gL, wL, vec2(-1.0,  0.0), fluxL, ageL);
+    if (tx < 127) ComputeEdge(fC, gC, wC, fR, gR, wR, vec2( 1.0,  0.0), fluxR, ageR);
+    if (ty > 0)   ComputeEdge(fC, gC, wC, fD, gD, wD, vec2( 0.0, -1.0), fluxD, ageD);
+    if (ty < 127) ComputeEdge(fC, gC, wC, fU, gU, wU, vec2( 0.0,  1.0), fluxU, ageU);
+
+    // Positive flux means fluid leaves C; negative means fluid enters C
+    const float netFlux = -(fluxL + fluxR + fluxD + fluxU);
+
+    // Incoming mass & age from donors
+    const float inL = max(-fluxL, 0.0);
+    const float inR = max(-fluxR, 0.0);
+    const float inD = max(-fluxD, 0.0);
+    const float inU = max(-fluxU, 0.0);
+    const float totalOut = max(fluxL, 0.0) + max(fluxR, 0.0) + max(fluxD, 0.0) + max(fluxU, 0.0);
+
+    // Emitter injection (torso, moving drag smear, dismembered stumps, and geyser splash landings)
+    float deposit = 0.0;
+    vec2 addVel = vec2(0.0);
+    const int emitCount = int(cb.simParams2.w + 0.5);
+    const float jitter = 0.78 + 0.44 * MicroRough(wC * 1.4);
+    for (int i = 0; i < emitCount; i++) {
+        const Emitter e = cb.emitters[i];
+        if (int(e.velRate.w + 0.5) != slot) continue;
+        vec2 delta = wC - e.posRad.xy;
+        const float r = max(e.posRad.w, 0.5);
+        const float evLen = length(e.velRate.xy);
+        if (evLen > 2.0) {
+            const vec2 eDir = e.velRate.xy / evLen;
+            const float along = dot(delta, eDir);
+            const vec2 perp = delta - eDir * along;
+            delta = perp + eDir * (along / (1.0 + min(evLen * 0.038, 0.55)));
+        }
+        const float d = length(delta);
+        if (d < r && gC.b > 0.48) {
+            const float u = 1.0 - (d * d) / (r * r);
+            const float edgeLobe = smoothstep(0.05, 0.55, u + (jitter - 1.0) * 0.55);
+            const float k = u * u * jitter * mix(edgeLobe, 1.0, u);
+            deposit += e.velRate.z * k * cb.simParams.x;
+            addVel += e.velRate.xy * k;
+        }
+    }
+
+    // Footstep wake displacement through wet blood pools
+    vec2 wakeVel = vec2(0.0);
+    const int wakeCount = int(cb.simParams3.x + 0.5);
+    if (fC.r > 0.004 && fC.g < 0.72) {
+        for (int i = 0; i < wakeCount; i++) {
+            const Wake w = cb.wakes[i];
+            if (int(w.velStr.w + 0.5) != slot) continue;
+            const vec2 delta = wC - w.posRad.xy;
+            const float d = length(delta);
+            const float wr = max(w.posRad.w, 1.0);
+            if (d < wr) {
+                const float fall = 1.0 - d / wr;
+                const vec2 dirOut = d > 0.25 ? (delta / d) : vec2(0.0);
+                wakeVel += (dirOut * (14.0 * w.velStr.z) + w.velStr.xy * 0.65) * (fall * fall);
+            }
+        }
+    }
+
+    float hNew = max(fC.r + netFlux + deposit, 0.0);
+    // Soft rim absorption at outer 2 texels so blood never builds a square box wall
+    if (tx <= 1 || tx >= 126 || ty <= 1 || ty >= 126) {
+        hNew *= exp(-4.0 * cb.simParams.x);
+    }
+
+    // Mass-conserving age blend (new deposits arrive at age 0.0)
+    const float hRemain = max(fC.r - totalOut, 0.0);
+    const float ageMass = hRemain * fC.g + inL * ageL + inR * ageR + inD * ageD + inU * ageU;
+    float ageNew = 0.0;
+    if (hNew > 1.0e-5) {
+        const float ageMix = clamp(ageMass / hNew, 0.0, 1.0);
+        const float dryRate = (1.0 / max(cb.simParams.w, 10.0)) * mix(2.3, 0.72, saturate(hNew * 1.5));
+        ageNew = saturate(ageMix + dryRate * cb.simParams.x);
+    }
+
+    // Damped flow velocity for smear directional persistence & footstep wakes
+    const vec2 flowDir = vec2(fluxR - fluxL, fluxU - fluxD);
+    vec2 vNew = fC.ba * exp(-6.0 * cb.simParams.x) + flowDir * 1.6 + addVel * min(cb.simParams.x * 12.0, 1.0) + wakeVel * min(cb.simParams.x * 18.0, 1.0);
+    const float vLen = length(vNew);
+    if (vLen > 34.0) vNew *= 34.0 / vLen;
+
+    if (hNew < 1.0e-5) {
+        hNew = 0.0;
+        ageNew = 0.0;
+        vNew = vec2(0.0);
+    }
+
+    imageStore(i_fluidOut, ac, vec4(hNew, ageNew, vNew));
+}

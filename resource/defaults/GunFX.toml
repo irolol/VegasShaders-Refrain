@@ -1,0 +1,24 @@
+[_Shaders.GunFX.Main]
+BarrelGlow = true                       # UNOFFICIAL (2026-11-28), live: PBR blackbody thermal glow on metallic gun barrels from sustained fire (wood, polymer, and hands never glow).
+HeatHaze = true                         # UNOFFICIAL (2026-11-28), live: depth-aware convective air shimmer rising around a hot barrel.
+MuzzleBlast = true                      # UNOFFICIAL (2026-11-28), live: crisp per-shot concussion distortion ripple radiating from the muzzle.
+VolumetricSmoke = true                  # UNOFFICIAL (2026-11-28), live: HDR depth-tested 3D volumetric gunsmoke lit by sun, sky, and muzzle flash.
+MuzzlePuff = true                       # UNOFFICIAL (2026-11-28), live: volumetric smoke burst from the muzzle on each shot.
+HeatSmoke = true                        # UNOFFICIAL (2026-11-28), live: rising wisp of smoke from a hot barrel while firing.
+AfterFireTrail = true                   # UNOFFICIAL (2026-11-28), live: thin cigarette-like trail drifting from the barrel after you stop firing.
+EjectionSmoke = true                    # UNOFFICIAL (2026-11-28), live: smoke burst from the shell ejection port, stronger when hot.
+RoomHaze = true                         # UNOFFICIAL (2026-11-28), live: lingering drifting smoke haze that builds up indoors across sustained fire.
+FlashBounce = true                      # UNOFFICIAL (2026-11-28), live: per-shot warm PBR muzzle-flash illumination across gun metal, hands, and nearby walls/ground.
+Sparks = true                           # UNOFFICIAL (2026-11-28), live: hot ballistic burning powder embers launched from the muzzle on gunfire.
+EnergyWeapons = false                   # UNOFFICIAL (2026-11-28), live: also run GunFX effects on laser, plasma, and energy weapons.
+GlowMetalOnly = true                    # UNOFFICIAL (2026-11-28), live: gate barrel heat glow by G-buffer metallicity so wood stocks and leather/polymer grips stay cool.
+HeatPerShot = 0.85                      # [0.0-3.0] UNOFFICIAL (2026-11-28), live: how much thermal heat each shot deposits into the active gun's barrel.
+CoolRate = 1.0                          # [0.1-4.0] UNOFFICIAL (2026-11-28), live: how quickly barrels cool down after firing stops.
+GlowStrength = 1.0                      # [0.0-3.0] UNOFFICIAL (2026-11-28), live: brightness of incandescent barrel blackbody radiation.
+SmokeDensity = 1.0                      # [0.0-3.0] UNOFFICIAL (2026-11-28), live: overall density and opacity multiplier for all volumetric gunsmoke and haze.
+HazeStrength = 1.0                      # [0.0-3.0] UNOFFICIAL (2026-11-28), live: strength of convective barrel heat shimmer and muzzle blast ripples.
+FlashStrength = 1.0                     # [0.0-3.0] UNOFFICIAL (2026-11-28), live: intensity of per-shot muzzle flash bounce lighting.
+DebugView = 0                           # [0-2] UNOFFICIAL (2026-11-28), live, test only: 1 overlays weapon mask & barrel heat zone; 2 overlays volumetric smoke & haze distortion.
+
+[_Shaders.GunFX.Status]
+Enabled = true                          # UNOFFICIAL (2026-11-28), live, needs NVR DXVK: unified G-buffer PBR barrel heat glow, muzzle flash bounce, volumetric gunsmoke, powder sparks, and heat shimmer.

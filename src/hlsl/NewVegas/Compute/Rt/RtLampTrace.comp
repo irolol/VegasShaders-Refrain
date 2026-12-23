@@ -1,0 +1,362 @@
+#version 460
+// UNOFFICIAL 2026-10-28 RT lamp shadows, the trace pass ([Shaders.ShadowsInteriors.RT], core\RtLampShadows.h;
+// docs\next\FORK-RT-LAMPS.md). Runs in the 64-bit RT helper (NvrRtHelper.exe; its binding layout: FORK-RT-CORE.md), not in the game.
+// 2026-10-29 v4, per-pixel lamp selection: the lamp table (binding 5) holds EVERY shadowed lamp NVR published this frame (up to 63,
+// by cube slot); each pixel ranks them by the light they would bring it unshadowed (intensity x the game's falloff x N.L) and traces
+// only its LampsPerPixel (1-3) strongest, so every lamp is traced where it matters and the cost is 3 lamps a pixel, not all of them.
+// Output RG32F, exact integers below 2^24:
+//   an entry = cube slot (0-62; 63 = none) + 64 x visibility in 16 steps (0 blocked .. 15 lit): 10 bits
+//   r = entry 0 + 1024 x entry 1,  g = entry 2 + 1024 x the view depth's 12-bit log code (round(log2(z) / log2(far) x 4095); 0 = sky)
+// The lamp shaders of the next frame (PointShadowForward.hlsl, POINT_SHADOW_RT) reproject into this frame and, where the depth matches,
+// look their lamp's cube slot up among the three entries; a lamp not there (or no match) takes its cube map.
+// Each traced lamp: Rays rays aimed over a disc of the lamp's radius facing the point (golden-angle spiral turned per pixel and frame),
+// each in two segments: the whole ray with the far mask, the last LampModelDistance next to the lamp with the near mask (lamp models
+// skipped too), stopping max(LampStop, the lamp's own stop) short of the lamp, starting off the surface along its normal.
+// Compile: glslangValidator -V --target-env vulkan1.2 -o RtLampTrace.spv RtLampTrace.comp
+// 2026-11-07 ShadowDenoiser 1 (docs/next/RT-DENOISER.md): RtLampTraceSigma.spv (-DSIGMA) also traces the lamps the RT shadow denoiser
+// takes (sigma.x of them, cube slots in sigmaSlots) with ONE ray each at every pixel they light, aimed at a uniform point of the lamp's
+// disc (its physical size: the table's disc radius), and writes per lamp (binding 6, RG16F, the lamps stacked: rows k H .. (k + 1) H - 1)
+// x = visibility (0 / 1), y = the penumbra half-width that ray implies here (lamp radius x blocker distance / (lamp distance - blocker
+// distance); 0 = free). Those lamps are not traced again in the three entries (their visibility is the denoiser's, RtShadowDenoisePack).
+// glslangValidator -V --target-env vulkan1.2 -DSIGMA -o RtLampTraceSigma.spv RtLampTrace.comp
+// 2026-10-29 Denoise: the variant RtLampTraceSplit.spv (-DSPLIT) also writes ranks 0 and 1 apart for the shared denoiser (bindings 6-9:
+// visibility 0..1 and the cube slot, 63 = none): glslangValidator -V --target-env vulkan1.2 -DSPLIT -o RtLampTraceSplit.spv RtLampTrace.comp
+// 2026-10-29 Exteriors: RtLampTraceExterior.spv (-DEXTERIOR) writes the screen-space lamp mask instead (binding 6, R32F): what
+// PointShadows.fx Shadow() sums (each lamp's amount x its weight, edge-windowed, saturated), with each pixel's strongest lamps'
+// amounts times their traced visibility instead of the cube maps; the rest count unshadowed, as that pass's tracked lamps do.
+// The ranking then uses that amount. glslangValidator -V --target-env vulkan1.2 -DEXTERIOR -o RtLampTraceExterior.spv RtLampTrace.comp
+#extension GL_EXT_ray_query : require
+#extension GL_GOOGLE_include_directive : require
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(set = 0, binding = 0) uniform accelerationStructureEXT scene;
+layout(set = 0, binding = 1, std140) uniform Pass {
+	vec4 size;          // x width, y height, z 1 / width, w 1 / height
+	vec4 forward;       // xyz camera forward (scene space), w farZ (the depth buffer holds view z / farZ)
+	vec4 right;         // xyz camera right / projection[0][0]
+	vec4 up;            // xyz camera up / projection[1][1]
+	vec4 origin;        // xyz the view origin in scene space (RtCore::Eye, 0), w 4095 / log2(farZ)
+	vec4 params;        // x rays per lamp (1-8), y StartOffset (units), z LampStop (units), w noise offset (0..1)
+	vec4 params2;       // x LampModelDistance (0 = one segment), y far cull mask, z near cull mask, w lamps in the table (0-63)
+	vec4 flags;         // x: 1 = OneSided (diagnostic): only the closest surface counts, and only if it faces the lamp, as the cube
+	                    //    maps draw casters (one-sided, seen from the lamp); 0 = every surface both ways (the scene's own)
+	                    // y: lamps a pixel traces (1-3)
+	                    // z: Interleave (1, 2 or 4): a pixel is traced every z-th frame; w: this frame's phase (0 .. z-1)
+	vec4 mask;          // EXTERIOR: x EdgeFade (TESR_PointShadowNear.y), y LampReachMask (.z: > 0 reach from it, < 0 no angle term),
+	                    // z ExteriorDebug (diagnostic: 1 = the mask 0 everywhere, 2 = 1 everywhere); the other variants: RankBy
+	                    //   (0 the light a lamp brings, 1 the game's own falloff: as the game picks a draw's lamps by distance),
+	                    // w StartOffsetPerUnit (all variants): the start offset grows by this x the view depth
+	// (RtLampTraceMany's many, reproject[4], many2: the C++ block is shared. 2026-11-06: was manyUnused[7] since 120cb59d, so jitter read
+	// the C++ rect (0): alpha-tested casters never tested in lamp shadows (AlphaTest did nothing) and no depth jitter)
+	vec4 sigma;         // (2026-11-07, -DSIGMA: the C++ many) x lamps denoised (layers, 0-8), y frame number (the ray pattern)
+	vec4 sigmaSlots[2]; // (-DSIGMA: the C++ reproject[0..1]) layer k's cube slot (-1 none)
+	vec4 manyUnused[3];
+	vec4 jitter;        // (vec4 15: RtLampShadows.h asserts it) (2026-11-03) xy the depth's jitter (TAA / FSR / DLSS, screen uv): the depth pixel lies on the unjittered ray;
+	                    // z (rtalpha) 1 = alpha-tested casters tested (binding 12, the alpha atlas)
+	                    // through uv + this (the rebuilt point stays on the surface; the lookup's Reproject takes the same jitter off)
+	vec4 rectUnused;    // (the C++ rect: ManyLights' variants)
+	vec4 slack;         // (2026-11-07 rtgap-tess; core/RtTessContact.h) the tessellated bumps: x Strength, y FadeStart, z FadeEnd (0: none)
+	vec4 contact;       // (2026-11-07 rtgap-tess 1b, RtContact.glsl) ContactShadows: x length (pixels), y longest (units), z thickness, w strength (0 off)
+	vec4 contactGate;   // xy the march fades out between these view depths (y <= x: no fade), z thickness per unit
+} p;
+layout(set = 0, binding = 2, r32f) uniform readonly image2D depthImage;      // TESR_DepthBuffer's red: view z / farZ
+layout(set = 0, binding = 3, rgba16f) uniform readonly image2D normalImage;  // TESR_NormalsBuffer: view-space normal * 0.5 + 0.5
+layout(set = 0, binding = 4, rg32f) uniform writeonly image2D resultImage;
+// The lamp table, 4 texels a lamp, lamp = cube slot s at x = 4s: (x, y), (z, reach), (intensity, the game's radius), (stop, disc radius)
+// (scene space; reach 0 = no lamp in that slot)
+layout(set = 0, binding = 5, rg32f) uniform readonly image2D lampTable;
+// (2026-11-03 rtalpha) the core's alpha atlas (pass image 8; a 1 x 1 stand-in with jitter.z 0)
+layout(set = 0, binding = 12, r16f) uniform readonly image2D alphaAtlas;
+#define RT_ALPHA_ATLAS alphaAtlas
+#include "RtAlpha.glsl"
+#include "RtHidden.glsl"   // (2026-11-07 ptaaa-firstperson)
+#define RT_CONTACT_DEPTH depthImage
+#include "RtContact.glsl"
+#ifdef SPLIT
+layout(set = 0, binding = 6, r32f) uniform writeonly image2D vis0Image;
+layout(set = 0, binding = 7, r32f) uniform writeonly image2D vis1Image;
+layout(set = 0, binding = 8, r32f) uniform writeonly image2D id0Image;
+layout(set = 0, binding = 9, r32f) uniform writeonly image2D id1Image;
+void storeSplit(ivec2 pixel, float e0, float e1) {
+	float v0 = floor(e0 / 64.0), v1 = floor(e1 / 64.0);
+	imageStore(vis0Image, pixel, vec4(v0 / 15.0));
+	imageStore(vis1Image, pixel, vec4(v1 / 15.0));
+	imageStore(id0Image, pixel, vec4(e0 - 64.0 * v0));
+	imageStore(id1Image, pixel, vec4(e1 - 64.0 * v1));
+}
+#else
+void storeSplit(ivec2 pixel, float e0, float e1) { }
+#endif
+#ifdef SIGMA
+layout(set = 0, binding = 6, rg16f) uniform writeonly image2D signalImage;
+int sigmaLayers() { return clamp(int(p.sigma.x + 0.5), 0, 8); }
+int sigmaSlot(int k) { return int(floor((k < 4 ? p.sigmaSlots[0][k] : p.sigmaSlots[1][k - 4]) + 0.5)); }
+bool sigmaLamp(int s) { for (int k = 0; k < sigmaLayers(); k++) if (sigmaSlot(k) == s) return true; return false; }
+void storeSigmaNone(ivec2 pixel) { for (int k = 0; k < sigmaLayers(); k++) imageStore(signalImage, pixel + ivec2(0, k * int(p.size.y)), vec4(1.0, 0.0, 0.0, 0.0)); }
+#else
+#define storeSigmaNone(pixel)
+#endif
+#ifdef EXTERIOR
+layout(set = 0, binding = 6, r32f) uniform writeonly image2D maskImage;
+// PointShadows.fx: LampAmount (GetPointLightAtten / LampReach) x EdgeWindow, per lamp, for a distance normalised by the lamp's reach
+float lampAmount(vec3 dir, float distance, float s, vec3 normal, float weight) {
+	if (!(distance < 1.0) || weight <= 0.0) return 0.0;
+	float amount;
+	if (p.mask.y > 0.0) amount = 1.0 - smoothstep(p.mask.y, 1.0, distance);
+	else {
+		float atten = clamp((1.0 - s) * (1.0 - s) / (1.0 + 5.0 * s), 0.0, 1.0);
+		float diffuse = p.mask.y < 0.0 ? 1.0 : mix(1.0, dot(dir, normal), smoothstep(0.0, 0.2, distance));
+		amount = clamp(diffuse * atten, 0.0, 1.0);
+	}
+	float edge = p.mask.x > 0.0 ? 1.0 - smoothstep(1.0 - p.mask.x, 1.0, distance) : 1.0;
+	return clamp(amount * weight, 0.0, 1.0) * edge;
+}
+#endif
+
+float hash12(vec2 q) {
+	vec3 h = fract(vec3(q.xyx) * 0.1031);
+	h += dot(h, h.yzx + 33.33);
+	return fract((h.x + h.y) * h.z);
+}
+
+bool blocked(vec3 origin, vec3 segment, float tMin, float tMax, uint mask) {
+	if (!(tMax > tMin)) return false;
+	rayQueryEXT q;
+	bool oneSided = p.flags.x > 0.5;
+	// (2026-11-03 rtalpha) jitter.z 1: alpha-tested casters (foliage cards, fences, chain link, wires: non-opaque, mask 0x10) come as
+	// candidates and their diffuse alpha decides (RtAlpha.glsl, as the sun's rays); 0: they are skipped (mask without 0x10), as before
+	const bool testAlpha = p.jitter.z > 0.5;
+	// (2026-11-07 ptaaa-firstperson) from (the view model, a counter you stand at) or toward (the Pip-Boy light, the flashlight moved
+	// onto the beam) a point within arm's reach of the eye: the hidden first-person body is passed over (RtHidden.glsl)
+	if (rtHiddenPassOver(origin, origin + segment, p.origin.xyz))
+		return rtBlockedPassHidden(origin, segment, tMin, tMax, testAlpha ? (mask | 0x10u) : mask, testAlpha, oneSided ? kRtOneSided : kRtAnyHit);
+	rayQueryInitializeEXT(q, scene, (oneSided ? 0u : gl_RayFlagsTerminateOnFirstHitEXT) | (testAlpha ? 0u : gl_RayFlagsOpaqueEXT),
+		testAlpha ? (mask | 0x10u) : mask, origin, tMin, segment, tMax);
+	// (2026-11-07 rtgap-decals) a shadow ray: decals (NVR_RT_CUSTOM_DECAL) never block it (RtAlpha.glsl rtAlphaPassShadow)
+	for (uint rtCap_ = 0u; rayQueryProceedEXT(q); ) if (++rtCap_ > 256u) { rayQueryTerminateEXT(q); break; } else
+		if (rayQueryGetIntersectionTypeEXT(q, false) == gl_RayQueryCandidateIntersectionTriangleEXT &&
+			rtAlphaPassShadow(rayQueryGetIntersectionInstanceCustomIndexEXT(q, false), rayQueryGetIntersectionInstanceIdEXT(q, false), rayQueryGetIntersectionPrimitiveIndexEXT(q, false),
+				rayQueryGetIntersectionBarycentricsEXT(q, false)))
+			rayQueryConfirmIntersectionEXT(q);
+	if (rayQueryGetIntersectionTypeEXT(q, true) == gl_RayQueryCommittedIntersectionNoneEXT) return false;
+	// OneSided: the ray runs from the surface toward the lamp, so a caster facing the lamp is hit on its BACK face
+	return !oneSided || !rayQueryGetIntersectionFrontFaceEXT(q, true);
+}
+
+#ifdef SIGMA
+// (2026-11-07) The CLOSEST blocker on the segment (t in segment units), -1 = free: the denoiser sizes the penumbra from it
+float closestBlocker(vec3 origin, vec3 segment, float tMin, float tMax, uint mask) {
+	if (!(tMax > tMin)) return -1.0;
+	rayQueryEXT q;
+	bool oneSided = p.flags.x > 0.5;
+	const bool testAlpha = p.jitter.z > 0.5;
+	if (rtHiddenPassOver(origin, origin + segment, p.origin.xyz)) {   // (2026-11-07 ptaaa-firstperson, as blocked())
+		float t;
+		if (!rtBlockedPassHidden(origin, segment, tMin, tMax, testAlpha ? (mask | 0x10u) : mask, testAlpha, oneSided ? kRtOneSided : kRtClosest, t)) return -1.0;
+		return t;
+	}
+	rayQueryInitializeEXT(q, scene, testAlpha ? 0u : gl_RayFlagsOpaqueEXT, testAlpha ? (mask | 0x10u) : mask, origin, tMin, segment, tMax);
+	// (2026-11-07 rtgap-decals) a shadow ray: decals (NVR_RT_CUSTOM_DECAL) never block it (RtAlpha.glsl rtAlphaPassShadow)
+	for (uint rtCap_ = 0u; rayQueryProceedEXT(q); ) if (++rtCap_ > 256u) { rayQueryTerminateEXT(q); break; } else
+		if (rayQueryGetIntersectionTypeEXT(q, false) == gl_RayQueryCandidateIntersectionTriangleEXT &&
+			rtAlphaPassShadow(rayQueryGetIntersectionInstanceCustomIndexEXT(q, false), rayQueryGetIntersectionInstanceIdEXT(q, false), rayQueryGetIntersectionPrimitiveIndexEXT(q, false),
+				rayQueryGetIntersectionBarycentricsEXT(q, false)))
+			rayQueryConfirmIntersectionEXT(q);
+	if (rayQueryGetIntersectionTypeEXT(q, true) == gl_RayQueryCommittedIntersectionNoneEXT) return -1.0;
+	if (oneSided && rayQueryGetIntersectionFrontFaceEXT(q, true)) return -1.0;
+	return rayQueryGetIntersectionTEXT(q, true);
+}
+#endif
+
+// UNOFFICIAL 2026-11-19: cooperative shared-memory lamp table (up to 63 lamps, 1 load/thread vs up to 189 global imageLoads/thread)
+shared vec4 shLampA[63];   // xyz pos, w reach
+shared vec4 shLampB[63];   // x intensity, y game radius, z stop, w disc radius
+
+void main() {
+	int count = min(int(p.params2.w), 63);
+	int lid = int(gl_LocalInvocationIndex);
+	if (lid < count) {
+		vec4 a = imageLoad(lampTable, ivec2(4 * lid, 0)), b = imageLoad(lampTable, ivec2(4 * lid + 1, 0));
+		vec4 c = imageLoad(lampTable, ivec2(4 * lid + 2, 0)), e = imageLoad(lampTable, ivec2(4 * lid + 3, 0));
+		shLampA[lid] = vec4(a.xy, b.x, b.y);
+		shLampB[lid] = vec4(c.x, c.y, e.x, e.y);
+	}
+	barrier();
+
+	ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
+	if (pixel.x >= int(p.size.x) || pixel.y >= int(p.size.y))
+		return;
+	// Interleave: the other pixels keep the answer of the frame that traced them (the result image persists); the lamp shaders'
+	// depth check sends a pixel whose surface moved since to its cube map
+	int interleave = int(p.flags.z + 0.5);
+	if (interleave >= 2) {
+		int cell = interleave >= 4 ? (pixel.x & 1) + 2 * (pixel.y & 1) : (pixel.x + pixel.y) & 1;
+		if (cell != int(p.flags.w + 0.5)) return;
+	}
+
+	const float none = 1023.0;                // slot 63, visibility 15
+	float linear01 = imageLoad(depthImage, pixel).r;
+	float viewZ = linear01 * p.forward.w;
+	if (!(linear01 > 0.0) || linear01 >= 0.9999 || viewZ < 1.0) {
+		imageStore(resultImage, pixel, vec4(none + 1024.0 * none, none, 0.0, 0.0));   // sky / nothing: depth code 0 never matches
+		storeSplit(pixel, none, none);
+		storeSigmaNone(pixel);
+#ifdef EXTERIOR
+		imageStore(maskImage, pixel, vec4(0.0));
+#endif
+		return;
+	}
+
+	// The position and normal as RtSunShadow.comp (SunShadows.glsl's toWorld())
+	vec2 uv = (vec2(pixel) + 0.5) * p.size.zw + p.jitter.xy;
+	vec3 position = p.origin.xyz + (p.forward.xyz + p.right.xyz * (2.0 * uv.x - 1.0) - p.up.xyz * (2.0 * uv.y - 1.0)) * viewZ;
+	vec3 n = imageLoad(normalImage, pixel).xyz * 2.0 - 1.0;
+	vec3 normal = normalize(normalize(p.right.xyz) * n.x + normalize(p.up.xyz) * n.y + normalize(p.forward.xyz) * n.z);
+	// the start offset grows with the distance: the position rebuilt from the depth is off by more far away (outdoors: 1000s of units)
+	// (2026-11-07 rtgap-tess 1a) + the bumps' Strength while they are drawn: a hollow of the depth buffer lies under the flat RT surface
+	float offset = p.params.y + p.mask.w * viewZ + rtTessSlack(p.slack, viewZ);
+	vec3 origin = position + normal * offset;
+	// (1b) ContactShadows: the depth buffer's march toward a lamp from the surface (the steps' offset per pixel and frame)
+	const float contactNoise = fract(hash12(vec2(pixel) + 7.0) + p.params.w);
+#define LAMP_CONTACT(lampPos) rtContactShadow(position, normal, normalize((lampPos) - position), length((lampPos) - position), viewZ, \
+		p.forward, p.right.xyz, p.up.xyz, p.origin.xyz, p.jitter.xy, p.size.xy, p.contact, p.contactGate, contactNoise)
+
+	// The pixel's strongest lamps (unshadowed): intensity x the game's falloff (1 - (d / radius)^2) x N.L, within the shadow's reach
+	int best[3] = int[3](-1, -1, -1);
+	float weight[3] = float[3](0.0, 0.0, 0.0);
+	float total = 0.0;   // EXTERIOR: the mask's sum, unshadowed
+	for (int s = 0; s < count; s++) {
+		vec4 la = shLampA[s], lb = shLampB[s];
+		if (!(la.w > 0.0)) continue;
+		vec3 toLamp = la.xyz - origin;
+		float d2 = dot(toLamp, toLamp);
+		if (d2 >= la.w * la.w) continue;
+#ifdef EXTERIOR
+		// the mask's amount for this lamp (reach = the mask's radius, intensity = its weight); it ranks the lamps too
+		float invDist = inversesqrt(max(d2, 1.0e-8));
+		float invReach = 1.0 / la.w;
+		float distN = (d2 * invDist) * invReach;
+		float distS = min(d2 * invReach * invReach, 1.0);
+		float w = lampAmount(toLamp * invDist, distN, distS, normal, lb.x);
+		total += w;
+		if (!(w > 0.0)) continue;
+#else
+		float ndl = dot(toLamp, normal);
+		if (ndl <= 0.0) continue;
+		float falloff = clamp(1.0 - d2 / max(lb.y * lb.y, 1.0), 0.0, 1.0);
+		float w = lb.x * max(falloff, 0.02) * ndl * inversesqrt(d2);   // a floor, so lamps past their game radius still rank by intensity
+		// RankBy 1 (2026-10-30): the lamps the game would give the draw here: its own falloff over its radius, brightness left out
+		// (Novac, rtlamp-31: by light brought, each pixel's two strongest were not the draw's own lamps)
+		if (p.mask.z > 0.5) w = falloff > 0.0 ? falloff + 1e-3 : 0.0;
+		if (!(w > 0.0)) continue;
+#endif
+		if (w > weight[2]) {
+			if (w > weight[1]) {
+				weight[2] = weight[1]; best[2] = best[1];
+				if (w > weight[0]) { weight[1] = weight[0]; best[1] = best[0]; weight[0] = w; best[0] = s; }
+				else { weight[1] = w; best[1] = s; }
+			} else { weight[2] = w; best[2] = s; }
+		}
+	}
+
+#ifdef SIGMA
+	// The denoised lamps: one ray each at every pixel they light (not only where they rank in the top three), so each lamp's signal
+	// is whole over the screen for the denoiser's spatial filter
+	{
+		float u1 = hash12(vec2(pixel) * 1.37 + 11.0), u2 = hash12(vec2(pixel.yx) * 0.71 + 3.0);
+		uint sigmaFar = uint(p.params2.y), sigmaNear = uint(p.params2.z);
+		for (int k = 0; k < sigmaLayers(); k++) {
+			vec2 signal = vec2(1.0, 0.0);
+			int s = sigmaSlot(k);
+			if (s >= 0 && s < count) {
+				vec4 la = shLampA[s], lb = shLampB[s];
+				vec3 toLamp = la.xyz - origin;
+				float d2 = dot(toLamp, toLamp);
+				float stop = max(p.params.z, lb.z);
+				if (la.w > 0.0 && d2 < la.w * la.w && dot(toLamp, normal) > 0.0 && sqrt(d2) > stop + offset) {
+					vec3 dir = toLamp * inversesqrt(d2);
+					vec3 t = normalize(cross(dir, abs(dir.z) < 0.9 ? vec3(0.0, 0.0, 1.0) : vec3(1.0, 0.0, 0.0)));
+					vec3 bt = cross(dir, t);
+					// a uniform point of the disc: a per-pixel pattern stepped per frame and decorrelated per lamp (golden ratios)
+					float rr = lb.w * sqrt(fract(u1 + p.sigma.y * 0.61803399 + float(k) * 0.38196601));
+					float ang = 6.2831853 * fract(u2 + p.sigma.y * 0.75487767 + float(k) * 0.56984029);
+					vec3 segment = toLamp + (t * cos(ang) + bt * sin(ang)) * rr;
+					float invLen = inversesqrt(dot(segment, segment));
+					float tEnd = clamp(1.0 - stop * invLen, 0.0, 1.0);
+					float tMin = min(offset * invLen, tEnd);
+					float th;
+					if (sigmaFar == sigmaNear) {
+						th = closestBlocker(origin, segment, tMin, tEnd, sigmaFar);
+					} else {
+						float tSplit = clamp(1.0 - p.params2.x * invLen, tMin, tEnd);
+						th = closestBlocker(origin, segment, tMin, tSplit, sigmaFar);
+						if (th < 0.0) th = closestBlocker(origin, segment, tSplit, tEnd, sigmaNear);
+					}
+					if (th >= 0.0) {
+						float lampDistance = 1.0 / invLen, blocker = th * lampDistance;
+						signal = vec2(0.0, max(lb.w * blocker / max(lampDistance - blocker, 0.02 * lampDistance), 1.0e-3));
+					}
+					else if (p.contact.w > 0.0) {   // (2026-11-07 1b) free: the contact march may still block it (sharp: a blocker at the surface)
+						const float cv = LAMP_CONTACT(la.xyz);
+						if (cv < 1.0) signal = vec2(cv, 1.0e-3);
+					}
+				}
+			}
+			imageStore(signalImage, pixel + ivec2(0, k * int(p.size.y)), vec4(signal, 0.0, 0.0));
+		}
+	}
+#endif
+	uint rays = uint(clamp(p.params.x, 1.0, 8.0));
+	float spin = 6.2831853 * fract(hash12(vec2(pixel)) + p.params.w);
+	uint farMask = uint(p.params2.y), nearMask = uint(p.params2.z);
+	int perPixel = clamp(int(p.flags.y), 1, 3);
+	float entry[3] = float[3](none, none, none);
+	for (int k = 0; k < perPixel; k++) {
+		int s = best[k];
+		if (s < 0) break;
+		vec4 la = shLampA[s], lb = shLampB[s];
+		vec3 toLamp = la.xyz - origin;
+		float dist = length(toLamp);
+		float stop = max(p.params.z, lb.z);
+		float steps = 15.0;                                   // lit: at the lamp (within its stop)
+#ifdef SIGMA
+		if (sigmaLamp(s)) { entry[k] = float(s) + 64.0 * steps; continue; }   // the denoiser's (RtShadowDenoisePack)
+#endif
+		if (dist > stop + offset) {
+			vec3 dir = toLamp / dist;
+			vec3 t = normalize(cross(dir, abs(dir.z) < 0.9 ? vec3(0.0, 0.0, 1.0) : vec3(1.0, 0.0, 0.0)));
+			vec3 bt = cross(dir, t);
+			uint lit = 0u;
+			for (uint i = 0u; i < rays; i++) {
+				float rr = lb.w * sqrt((float(i) + 0.5) / float(rays));
+				float ang = float(i) * 2.3999632 + spin;
+				vec3 segment = toLamp + (t * cos(ang) + bt * sin(ang)) * rr;
+				float invLen = inversesqrt(dot(segment, segment));
+				float tEnd = clamp(1.0 - stop * invLen, 0.0, 1.0);
+				float tMin = min(offset * invLen, tEnd);
+				bool ok;
+				if (farMask == nearMask) {
+					ok = !blocked(origin, segment, tMin, tEnd, farMask);
+				} else {
+					float tSplit = clamp(1.0 - p.params2.x * invLen, tMin, tEnd);
+					ok = !blocked(origin, segment, tMin, tSplit, farMask) && !blocked(origin, segment, tSplit, tEnd, nearMask);
+				}
+				if (ok) lit++;
+			}
+			steps = floor(15.0 * float(lit) / float(rays) + 0.5);
+			if (steps > 0.0 && p.contact.w > 0.0) steps = floor(steps * LAMP_CONTACT(la.xyz) + 0.5);   // (2026-11-07 1b)
+		}
+		entry[k] = float(s) + 64.0 * steps;
+#ifdef EXTERIOR
+		total -= weight[k] * (1.0 - steps / 15.0);   // this lamp's share, shadowed
+#endif
+	}
+#ifdef EXTERIOR
+	float m = p.mask.z > 1.5 ? 1.0 : p.mask.z > 0.5 ? 0.0 : clamp(total, 0.0, 1.0);
+	imageStore(maskImage, pixel, vec4(m));
+#endif
+	float depthCode = clamp(floor(log2(viewZ) * p.origin.w + 0.5), 1.0, 4095.0);
+	imageStore(resultImage, pixel, vec4(entry[0] + 1024.0 * entry[1], entry[2] + 1024.0 * depthCode, 0.0, 0.0));
+	storeSplit(pixel, entry[0], entry[1]);
+}

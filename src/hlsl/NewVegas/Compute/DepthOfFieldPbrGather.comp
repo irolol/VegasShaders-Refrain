@@ -1,0 +1,180 @@
+// AAA PBR DOF Pass 4 (Vulkan Compute): Adaptive Tile-Classified Separated Near & Far Aperture Bokeh Gather.
+// Writes half-res i_far (HDR linear + center far CoC) and i_near (HDR linear + foreground coverage alpha):
+//   - GPU tile classification fast paths:
+//       class 0 (sharp): immediate early-out (~0 ALU)
+//       class 1 (uniform far-only): skips near-field loop completely & adapts ring count to blur radius
+//       class 2 (complex far edge) & class 3 (near+far overlap): full depth-aware separated gather
+//   - Full physical optics: curved polygonal blades, aperture rotation, anamorphic squeeze, cat-eye &
+//     two-circle pupil clipping, bokeh distortion, energy-normalized spherical aberration, onion rings,
+//     and axial LoCA chromatic color fringing
+//   - Adaptive ring density driven by Preset (Performance / High / Cinematic), dynamicScale, and local CoC
+#version 450
+#extension GL_GOOGLE_include_directive : enable
+#include "DepthOfFieldPbr.glsl"
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 1, binding = 0) uniform texture2D t_prefilter; // Half-res HDR linear RGB + signed CoC
+layout(set = 1, binding = 1) uniform texture2D t_tile;      // 1/16-res dilated (maxNear, maxFar, minDepthM, tileClass)
+layout(set = 1, binding = 2) uniform texture2D t_cocDepth;  // Half-res (maxNear, maxFar, minDepthM, maxDepthM)
+layout(set = 1, binding = 3, rgba16f) writeonly uniform image2D i_far;
+layout(set = 1, binding = 4, rgba16f) writeonly uniform image2D i_near;
+
+void main() {
+    ivec2 h = ivec2(gl_GlobalInvocationID.xy);
+    if (h.x >= int(pc.dimX) || h.y >= int(pc.dimY)) return;
+
+    vec2 uv = (vec2(h) + 0.5) * u.halfRes.zw;
+    vec4 center = texelFetch(sampler2D(t_prefilter, PBR_POINT), h, 0);
+    vec4 tile   = textureLod(sampler2D(t_tile, PBR_LINEAR), uv, 0.0);
+
+    float tileNearPx = tile.x;
+    float tileFarPx  = tile.y;
+    float tileClass  = tile.w;
+
+    // Fast early-out on completely sharp tiles (Class 0).
+    if (tileClass < 0.5 || max(tileNearPx, tileFarPx) < 0.35) {
+        imageStore(i_far,  h, vec4(center.rgb, max(center.a, 0.0)));
+        imageStore(i_near, h, vec4(0.0));
+        return;
+    }
+
+    float centerCoC      = center.a;
+    float farRadiusHalf  = max(centerCoC, 0.0) * 0.5;
+    float nearRadiusHalf = tileNearPx * 0.5;
+    bool  doFar          = farRadiusHalf > 0.25;
+    bool  doNear         = (tileClass >= 2.5) && (nearRadiusHalf > 0.25);
+
+    if (!doFar && !doNear) {
+        imageStore(i_far,  h, vec4(center.rgb, max(centerCoC, 0.0)));
+        imageStore(i_near, h, vec4(0.0));
+        return;
+    }
+
+    // Adaptive sample ring budget:
+    //   Preset 0 (Performance): 2 rings (19 taps)
+    //   Preset 1 (High):        3 rings (37 taps), scales to 2 on small CoC < 3 px
+    //   Preset 2 (Cinematic):   4-5 rings (61-91 taps on large CoC > 8 px)
+    int baseRings = (u.quality.x < 0.5) ? 2 : ((u.quality.x < 1.5) ? 3 : 4);
+    float maxLocalR = max(farRadiusHalf, nearRadiusHalf);
+    if (u.quality.x >= 1.5 && maxLocalR > 7.5 && u.cameraDelta.w > 0.85) baseRings = 5;
+    if (maxLocalR < 2.2) baseRings = min(baseRings, 2);
+    if (u.cameraDelta.w < 0.72) baseRings = max(baseRings - 1, 2);
+
+    float ringScale   = 1.0 / float(baseRings);
+    float angleJitter = PbrIGN(vec2(h)) * TWO_PI;
+    float caAmt       = u.aberrations.y;
+    bool  simplePerf  = (u.quality.x < 0.5);
+    vec2  invHalf     = u.halfRes.zw;
+
+    vec3  farSum    = vec3(0.0);
+    vec3  farW      = vec3(0.0);
+    vec3  nearSum   = vec3(0.0);
+    vec3  nearW     = vec3(0.0);
+    float nearHits  = 0.0;
+    float totalTaps = 0.0;
+
+    // Center tap contribution (energy-weighted by spherical aberration at d = 0)
+    {
+        float cProfFar  = simplePerf ? 1.0 : PbrBokehRadialProfile(0.0,  max(centerCoC, 0.1), max(centerCoC, 1.0));
+        float cProfNear = simplePerf ? 1.0 : PbrBokehRadialProfile(0.0, -max(-centerCoC, 0.1), max(-centerCoC, 1.0));
+        if (centerCoC > 0.1) {
+            float fw = saturate(centerCoC * 0.5) * cProfFar;
+            farSum += center.rgb * fw;
+            farW   += vec3(fw);
+        }
+        if (centerCoC < -0.1) {
+            float nw = saturate(-centerCoC * 0.5) * cProfNear;
+            nearSum  += center.rgb * nw;
+            nearW    += vec3(nw);
+            nearHits += saturate(-centerCoC * 0.35);
+        }
+        totalTaps += 1.0;
+    }
+
+    // Concentric rings: ring r has 6*r taps (ring 1: 6, 2: 12, 3: 18, 4: 24, 5: 30)
+    for (int r = 1; r <= 5; r++) {
+        if (r > baseRings) break;
+        int   count        = 6 * r;
+        float normR        = float(r) * ringScale;
+        float stepA        = TWO_PI / float(count);
+        float ringAngleOff = angleJitter + float(r) * 0.5235988;
+
+        // Axial LoCA radial channel tint: subtly boosts green/cyan on far outer rim and red/magenta on near rim
+        // while keeping average luminance energy normalized!
+        vec3 farChW  = vec3(1.0);
+        vec3 nearChW = vec3(1.0);
+        if (!simplePerf && caAmt > 0.01) {
+            float rim = smoothstep(0.55, 1.0, normR) * caAmt * 0.32;
+            farChW  = vec3(1.0 - rim * 0.45, 1.0 + rim * 0.35, 1.0 + rim * 0.10);
+            nearChW = vec3(1.0 + rim * 0.40, 1.0 - rim * 0.30, 1.0 + rim * 0.15);
+        }
+
+        float profFar  = simplePerf ? 1.0 : PbrBokehRadialProfile(normR,  max(centerCoC, 1.0), farRadiusHalf * 2.0);
+        float profNear = simplePerf ? 1.0 : PbrBokehRadialProfile(normR, -max(tileNearPx, 1.0), tileNearPx);
+
+        for (int i = 0; i < 30; i++) {
+            if (i >= count) break;
+            float theta = ringAngleOff + float(i) * stepA;
+            float pupilW = 1.0;
+            vec2 ap = PbrGatherApertureOffset(normR, theta, uv, pupilW);
+            if (pupilW <= 0.005) continue;
+            totalTaps += pupilW;
+
+            // --- Far-field gather ---
+            if (doFar) {
+                vec2 fOffPx = ap * farRadiusHalf;
+                vec2 fUV = clamp(uv + fOffPx * invHalf, vec2(0.0), vec2(1.0));
+                vec4 s = textureLod(sampler2D(t_prefilter, PBR_LINEAR), fUV, 0.0);
+                // Strict foreground occlusion guard: ignore sharp/foreground samples (s.a <= 0.15)
+                if (s.a > 0.15) {
+                    float sHalf = s.a * 0.5;
+                    float distPx = length(fOffPx);
+                    float cocCover = smoothstep(distPx - 0.75, distPx + 0.75, sHalf + 0.35);
+                    // Depth-aware agreement prevents sharp mid-ground leaking onto distant background
+                    float depthAgree = (tileClass < 1.5) ? 1.0 : saturate(s.a / max(centerCoC, 0.5));
+                    vec3 w = vec3(cocCover * depthAgree * pupilW * profFar) * farChW;
+                    farSum += s.rgb * w;
+                    farW   += w;
+                }
+            }
+
+            // --- Near-field gather ---
+            if (doNear) {
+                vec2 nOffPx = ap * nearRadiusHalf;
+                vec2 nUV = clamp(uv + nOffPx * invHalf, vec2(0.0), vec2(1.0));
+                vec4 s = textureLod(sampler2D(t_prefilter, PBR_LINEAR), nUV, 0.0);
+                if (s.a < -0.15) {
+                    float sNearHalf = -s.a * 0.5;
+                    float distPx = length(nOffPx);
+                    float cover = smoothstep(distPx - 0.75, distPx + 0.75, sNearHalf + 0.5);
+                    if (cover > 0.001) {
+                        float areaNorm = 1.0 / (sNearHalf * sNearHalf + 1.0);
+                        vec3 w = vec3(cover * areaNorm * pupilW * profNear) * nearChW;
+                        nearSum  += s.rgb * w;
+                        nearW    += w;
+                        nearHits += cover * pupilW * saturate(-s.a * 0.35);
+                    }
+                }
+            }
+        }
+    }
+
+    vec3 outFar = vec3(
+        (farW.r > 1.0e-5) ? (farSum.r / farW.r) : center.r,
+        (farW.g > 1.0e-5) ? (farSum.g / farW.g) : center.g,
+        (farW.b > 1.0e-5) ? (farSum.b / farW.b) : center.b
+    );
+
+    vec3 outNear = vec3(
+        (nearW.r > 1.0e-5) ? (nearSum.r / nearW.r) : 0.0,
+        (nearW.g > 1.0e-5) ? (nearSum.g / nearW.g) : 0.0,
+        (nearW.b > 1.0e-5) ? (nearSum.b / nearW.b) : 0.0
+    );
+
+    float nearAlpha = (nearW.g > 1.0e-5 && totalTaps > 0.5) ? saturate((nearHits / totalTaps) * 2.25) : 0.0;
+    if (centerCoC < -1.5) nearAlpha = max(nearAlpha, saturate((-centerCoC - 1.0) * 0.35));
+
+    imageStore(i_far,  h, vec4(outFar, max(centerCoC, 0.0)));
+    imageStore(i_near, h, vec4(outNear, nearAlpha));
+}

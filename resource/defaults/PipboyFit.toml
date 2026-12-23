@@ -1,0 +1,16 @@
+[_Shaders.PipboyFit.Main]
+Enabled = true                       # UNOFFICIAL (2026-11-03): NEEDS A RESTART to switch on or off (Save, then restart the game). In first person, armor sleeves are pulled in under the arm-mounted Pip-Boy so they no longer poke through its casing (done in the vertex shader after skinning; only vertices on the left forearm move). The values below apply immediately
+Strength = 1.0                       # [0.0-1.0] How much of the pull is applied (0 = none, 1 = sleeves end on the ellipse below)
+Knee = 0.7                           # Where the soft pull starts, as a share of the ellipse radius: sleeves inside it never move, past it they are eased in so nothing passes the ellipse
+Falloff = 2.0                        # Units over which the pull fades in at the elbow end and out past the wrist end (avoids a step in the sleeve)
+Start = 4.5                          # Where the Pip-Boy casing starts along the forearm (units from the elbow, in the "Bip01 L ForeTwist" bone's frame; the vanilla casing spans 4.4 to 17.1, the wrist is at 18.1)
+End = 17.0                           # Where the casing ends along the forearm
+CenterY = 0.1                        # The casing's inner ellipse: its centre across the forearm (bone y, units)
+CenterZ = 0.4                        # Its centre across the forearm (bone z, units; +z is the screen side)
+RadiusY = 2.6                        # Its radius along bone y (units; the vanilla casing's inside is about 2.7-3.6). Smaller = sleeves pulled in further
+RadiusZ = 2.6                        # Its radius along bone z (units; about 2.7-3.5 inside)
+WristScale = 0.6                     # The casing narrows towards the wrist (inside about 2 units across its last 4): the radius is scaled down to this at End
+Axis = 0                             # Which axis of the ForeTwist bone runs along the forearm (0 x, the vanilla skeleton's; 1 y, 2 z)
+PowerArmor = true                    # UNOFFICIAL (2026-11-05, mrfury97; ported 2026-11-16), live: also fit the sleeves while you wear power armor (true = as before). false: power armor arms are left as they are (its gauntlets are too bulky to squeeze).
+ThirdPerson = true                   # Also fit your own sleeves in third person (only your character; NPCs are never changed)
+Exclude = "pipboy"                   # Meshes whose name holds one of these (comma-separated) are never squeezed: the Pip-Boy itself

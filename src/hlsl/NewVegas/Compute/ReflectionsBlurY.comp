@@ -1,0 +1,103 @@
+// UNOFFICIAL: Reflections Blur Y as LDS-cached Vulkan compute (reads t_trace + t_meta -> i_buffer).
+// Matches ReflectionsBlur.frag line-for-line for non-RT SSR frames without re-evaluating Reflectivity/ViewNormal.
+#version 450
+#extension GL_EXT_samplerless_texture_functions : require
+
+layout(local_size_x = 8, local_size_y = 32, local_size_z = 1) in;
+
+layout(set = 1, binding = 0) uniform texture2D t_src;
+layout(set = 1, binding = 1) uniform texture2D t_meta;
+layout(set = 1, binding = 2, rgba16f) uniform writeonly image2D i_dst;
+layout(set = 1, binding = 3) uniform texture2D t_traceDist;
+layout(set = 1, binding = 4) uniform texture2D t_normals;
+
+layout(push_constant) uniform Push {
+    ivec4 dims;    // x = activeW, y = activeH, z = fullActiveW, w = fullActiveH
+    vec4  params;  // x = BlurRadius, y = contactScale (<0 raster TraceDist)
+} pc;
+
+shared vec4 s_col[48][8];
+shared vec2 s_dw[48][8]; // x = depth, y = weaponFlag (0 or 1)
+shared vec3 s_nrm[48][8];
+
+void main() {
+    const int lx = int(gl_LocalInvocationID.x);
+    const int ly = int(gl_LocalInvocationID.y);
+    const int bx = int(gl_WorkGroupID.x) * 8;
+    const int by = int(gl_WorkGroupID.y) * 32;
+    const int x = bx + lx;
+    const int y = by + ly;
+    const int maxX = max(pc.dims.x - 1, 0);
+    const int maxY = max(pc.dims.y - 1, 0);
+    const vec2 fullScale = vec2(pc.dims.zw) / max(vec2(pc.dims.xy), vec2(1.0));
+    const ivec2 fullMax = max(pc.dims.zw - 1, ivec2(0));
+
+    for (uint idx = gl_LocalInvocationIndex; idx < 384u; idx += 256u) {
+        const int sxLocal = int(idx & 7u);
+        const int syLocal = int(idx >> 3u);
+        const ivec2 sp = ivec2(clamp(bx + sxLocal, 0, maxX), clamp(by + syLocal - 8, 0, maxY));
+        s_col[syLocal][sxLocal] = texelFetch(t_src, sp, 0);
+        const vec4 m = texelFetch(t_meta, sp, 0);
+        s_dw[syLocal][sxLocal] = vec2(m.r, float(uint(m.a + 0.5) & 1u));
+        const ivec2 fp = clamp(ivec2((vec2(sp) + 0.5) * fullScale), ivec2(0), fullMax);
+        vec3 rn = texelFetch(t_normals, fp, 0).xyz * 2.0 - 1.0;
+        float nl2 = dot(rn, rn);
+        s_nrm[syLocal][sxLocal] = nl2 > 1.0e-5 ? rn * inversesqrt(nl2) : vec3(0.0, 0.0, 1.0);
+    }
+    barrier();
+
+    if (x >= pc.dims.x || y >= pc.dims.y) return;
+
+    const ivec2 px = ivec2(x, y);
+    const vec4 centre = s_col[ly + 8][lx];
+    const vec4 meta = texelFetch(t_meta, px, 0);
+    const uint mf = uint(meta.a + 0.5);
+    const float amount = meta.b;
+    const bool probeOnly = (mf & 2u) != 0u;
+    if (amount <= 0.0 || probeOnly || centre.a < 0.0) {
+        imageStore(i_dst, px, centre);
+        return;
+    }
+
+    const float roughness = meta.g;
+    const float depth = meta.r;
+    const float cWeap = float(mf & 1u);
+    float radius = pc.params.x * clamp(0.5 + roughness * 2.0, 0.0, 1.0) * smoothstep(0.03, 0.15, roughness);
+    if (pc.params.y < 0.0) {
+        const float hitDist = texelFetch(t_traceDist, px, 0).r;
+        if (hitDist > 0.5) radius *= mix(-pc.params.y, 1.0, smoothstep(8.0, 220.0, hitDist));
+    }
+    if (radius < 1.0) {
+        imageStore(i_dst, px, centre);
+        return;
+    }
+
+    const float sigma = max(radius * 0.5, 0.5);
+    const float falloffLog2 = (-0.5 / (sigma * sigma)) * 1.44269504;
+    const float tol = depth * 0.03 + 4.0;
+    const vec3 centerN = s_nrm[ly + 8][lx];
+    vec4 sum = centre;
+    float weights = 1.0;
+
+    for (int n = 1; n <= 8; n++) {
+        if (float(n) > radius) break;
+        const float gauss = exp2(falloffLog2 * float(n * n));
+        const vec4 sa = s_col[ly + 8 + n][lx];
+        const vec4 sb = s_col[ly + 8 - n][lx];
+        const vec2 dwa = s_dw[ly + 8 + n][lx];
+        const vec2 dwb = s_dw[ly + 8 - n][lx];
+        const bool va = sa.a >= 0.0 && dwa.y == cWeap;
+        const bool vb = sb.a >= 0.0 && dwb.y == cWeap;
+        float na = 1.0;
+        float nb = 1.0;
+        if (n <= 4) {
+            if (va) { float d = max(dot(centerN, s_nrm[ly + 8 + n][lx]), 0.0); float d2 = d * d; float d4 = d2 * d2; na = d4 * d4 * d4 * d4; }
+            if (vb) { float d = max(dot(centerN, s_nrm[ly + 8 - n][lx]), 0.0); float d2 = d * d; float d4 = d2 * d2; nb = d4 * d4 * d4 * d4; }
+        }
+        const float wa = va ? (gauss * na / (1.0 + abs(dwa.x - depth) / tol)) : 0.0;
+        const float wb = vb ? (gauss * nb / (1.0 + abs(dwb.x - depth) / tol)) : 0.0;
+        sum += sa * wa + sb * wb;
+        weights += wa + wb;
+    }
+    imageStore(i_dst, px, sum / weights);
+}

@@ -1,0 +1,126 @@
+// AAA PBR DOF Pass 2 (Vulkan Compute): Hierarchical Tile Classification + Min/Max Depth & CoC Pyramid + Dilation.
+//   passMode 0 (Reduce & Classify): 8x8 workgroup covers one 8x8 half-res tile (= 16x16 full-res px).
+//     Uses Vulkan 1.1 subgroup reductions + shared memory to find (maxNearCoC, maxFarCoC, minDepth, maxDepth),
+//     and classifies each tile into:
+//       0.0 = Sharp Skip (zero blur, gather early-outs immediately)
+//       1.0 = Uniform Far-Only (fast path: skips near-field loop & heavy edge checks)
+//       2.0 = Complex Far / Depth Discontinuity (full depth-aware far gather)
+//       3.0 = Near + Far Overlap (full separated near/far gather + foreground dilation)
+//   passMode 1 (Dilate H) & passMode 2 (Dilate V): Separable dilation over neighboring tiles so foreground
+//     bokeh bleeds cleanly over sharp backgrounds across up to 40 full-res px with zero tile seams.
+#version 450
+#extension GL_GOOGLE_include_directive : enable
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+#include "DepthOfFieldPbr.glsl"
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 1, binding = 0) uniform texture2D t_in;
+layout(set = 1, binding = 1, rgba16f) writeonly uniform image2D i_out;
+
+shared float s_maxNear[64];
+shared float s_maxFar[64];
+shared float s_minDepth[64];
+shared float s_maxDepth[64];
+
+void reduceTile() {
+    ivec2 tile = ivec2(gl_WorkGroupID.xy);
+    ivec2 halfSize = ivec2(u.halfRes.xy);
+    ivec2 p = tile * 8 + ivec2(gl_LocalInvocationID.xy);
+    ivec2 pcClamped = min(p, max(halfSize - ivec2(1), ivec2(0)));
+
+    vec4 cd = texelFetch(sampler2D(t_in, PBR_POINT), pcClamped, 0);
+    float locNear = cd.x;
+    float locFar  = cd.y;
+    float locMinD = cd.z;
+    float locMaxD = cd.w;
+
+    // Wave-level subgroup reductions first
+    float sgNear = subgroupMax(locNear);
+    float sgFar  = subgroupMax(locFar);
+    float sgMinD = subgroupMin(locMinD);
+    float sgMaxD = subgroupMax(locMaxD);
+
+    uint lid = gl_LocalInvocationIndex;
+    s_maxNear[lid]  = 0.0;
+    s_maxFar[lid]   = 0.0;
+    s_minDepth[lid] = 1.0e6;
+    s_maxDepth[lid] = 0.0;
+    barrier();
+
+    if (subgroupElect()) {
+        s_maxNear[gl_SubgroupID]  = sgNear;
+        s_maxFar[gl_SubgroupID]   = sgFar;
+        s_minDepth[gl_SubgroupID] = sgMinD;
+        s_maxDepth[gl_SubgroupID] = sgMaxD;
+    }
+    barrier();
+
+    if (lid == 0u && tile.x < int(pc.dimX) && tile.y < int(pc.dimY)) {
+        float tNear = 0.0;
+        float tFar  = 0.0;
+        float tMinD = 1.0e6;
+        float tMaxD = 0.0;
+        uint numSubgroups = min(gl_NumSubgroups, 64u);
+        for (uint s = 0u; s < numSubgroups; s++) {
+            tNear = max(tNear, s_maxNear[s]);
+            tFar  = max(tFar,  s_maxFar[s]);
+            tMinD = min(tMinD, s_minDepth[s]);
+            tMaxD = max(tMaxD, s_maxDepth[s]);
+        }
+
+        // GPU-side tile classification
+        float tileClass = 0.0;
+        if (tNear >= 0.35) {
+            tileClass = 3.0; // Near + Far overlap
+        } else if (tFar >= 0.35) {
+            float relSpread = (tMaxD - tMinD) / max(tMinD, 0.5);
+            tileClass = (relSpread > 0.18) ? 2.0 : 1.0; // Complex edge vs uniform far-only
+        }
+        imageStore(i_out, tile, vec4(tNear, tFar, tMinD, tileClass));
+    }
+}
+
+void dilateTile() {
+    ivec2 tile = ivec2(gl_GlobalInvocationID.xy);
+    if (tile.x >= int(pc.dimX) || tile.y >= int(pc.dimY)) return;
+
+    ivec2 maxTile = ivec2(int(pc.dimX) - 1, int(pc.dimY) - 1);
+    ivec2 stepDir = (pc.passMode == 1u) ? ivec2(1, 0) : ivec2(0, 1);
+
+    // Tile width = 16 full-res px: +/-2 tiles covers up to 32 px CoC, +/-3 covers up to 48 px CoC
+    int rad = (u.lens.w > 26.0) ? 3 : 2;
+    vec4 center = texelFetch(sampler2D(t_in, PBR_POINT), tile, 0);
+
+    float maxNear = center.x;
+    float maxFar  = center.y;
+    float minD    = center.z;
+    float cls     = center.w;
+
+    for (int i = -3; i <= 3; i++) {
+        if (i < -rad || i > rad || i == 0) continue;
+        ivec2 q = clamp(tile + stepDir * i, ivec2(0), maxTile);
+        vec4 s = texelFetch(sampler2D(t_in, PBR_POINT), q, 0);
+        // Only propagate foreground near CoC when its blur radius actually reaches this tile!
+        float distFullPx = float(abs(i) - 1) * 16.0;
+        if (s.x > distFullPx) {
+            maxNear = max(maxNear, s.x);
+            minD = min(minD, s.z);
+        }
+        // Propagate far CoC slightly (1 tile) so far-blur boundary transitions stay smooth
+        if (abs(i) <= 1) {
+            maxFar = max(maxFar, s.y);
+        }
+    }
+
+    if (maxNear >= 0.35) cls = 3.0;
+    else if (maxFar >= 0.35 && cls < 1.0) cls = 2.0;
+
+    imageStore(i_out, tile, vec4(maxNear, maxFar, minD, cls));
+}
+
+void main() {
+    if (pc.passMode == 0u) reduceTile();
+    else dilateTile();
+}

@@ -1,0 +1,966 @@
+From 9a50145c315e4440c1608215403ff19ca5ad7f91 Mon Sep 17 00:00:00 2001
+From: mrfury97 <mrfury97@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 04:48:22 +1300
+Subject: [PATCH] NVR extension 1.10-vram-trim: unpin retired bindless
+ textures, ID3D9NvrExtAsset3 TrimMemory/Stats, and external import retry
+
+---
+ src/d3d9/d3d9_device.cpp       |   5 +
+ src/d3d9/d3d9_nvr_bindless.cpp |  79 +++++++--
+ src/d3d9/d3d9_nvr_bindless.h   |   8 +
+ src/d3d9/d3d9_nvr_ext.cpp      | 107 +++++++++++++
+ src/d3d9/d3d9_nvr_ext.h        |  11 +-
+ src/d3d9/d3d9_nvr_ext_api.h    |  39 +++++
+ src/dxvk/dxvk_context.cpp      |  20 ++-
+ src/dxvk/dxvk_context.h        |   4 +
+ src/dxvk/dxvk_device.cpp       |  15 ++
+ src/dxvk/dxvk_device.h         |   4 +
+ src/dxvk/dxvk_image.cpp        |  18 +++
+ src/dxvk/dxvk_image.h          |   4 +
+ src/dxvk/dxvk_memory.cpp       | 284 ++++++++++++++++++++++++++++++++-
+ src/dxvk/dxvk_memory.h         |  37 +++++
+ 14 files changed, 608 insertions(+), 27 deletions(-)
+
+diff --git a/src/d3d9/d3d9_device.cpp b/src/d3d9/d3d9_device.cpp
+index 964c77a..b9efcac 100644
+--- a/src/d3d9/d3d9_device.cpp
++++ b/src/d3d9/d3d9_device.cpp
+@@ -217,6 +217,11 @@ namespace dxvk {
+       return S_OK;
+     }
+ 
++    if (riid == __uuidof(ID3D9NvrExtAsset3)) {
++      *ppvObject = ref(static_cast<ID3D9NvrExtAsset3*>(&m_nvrExt));
++      return S_OK;
++    }
++
+     if (riid == __uuidof(ID3D9NvrExtHdr)) {
+       *ppvObject = ref(&m_nvrExtHdr);
+       return S_OK;
+diff --git a/src/d3d9/d3d9_nvr_bindless.cpp b/src/d3d9/d3d9_nvr_bindless.cpp
+index 8dc69f2..6d1da20 100755
+--- a/src/d3d9/d3d9_nvr_bindless.cpp
++++ b/src/d3d9/d3d9_nvr_bindless.cpp
+@@ -218,6 +218,18 @@ namespace dxvk {
+   : m_device(pDevice), m_ext(pExt) { }
+ 
+   D3D9NvrBindless::~D3D9NvrBindless() {
++    for (auto& cs : m_csSlots) {
++      if (cs.image != nullptr)
++        cs.image->decBindlessPin();
++    }
++    m_csSlots.clear();
++    for (auto& rp : m_csRetiredPins) {
++      if (rp.image != nullptr)
++        rp.image->decBindlessPin();
++    }
++    m_csRetiredPins.clear();
++    m_hasCsRetiredPins.store(false, std::memory_order_relaxed);
++
+     if (m_vkd != nullptr) {
+       for (uint32_t i = 0u; i < kSamplerCount; i++) {
+         if (m_samplers[i] != VK_NULL_HANDLE)
+@@ -612,17 +624,37 @@ namespace dxvk {
+   void D3D9NvrBindless::OnPresent() {
+     if (!m_initialized)
+       return;
+-    std::lock_guard<std::mutex> texLock(m_texMutex);
+-    m_presentEpoch++;
+-    for (size_t i = 0u; i < m_retiredSlots.size(); ) {
+-      if (m_presentEpoch - m_retiredSlots[i].epoch >= 6u) {
+-        m_freeSlots.push_back(m_retiredSlots[i].slot);
+-        m_retiredSlots[i] = std::move(m_retiredSlots.back());
+-        m_retiredSlots.pop_back();
+-      } else {
+-        i++;
++    uint32_t nowEpoch = 0u;
++    {
++      std::lock_guard<std::mutex> texLock(m_texMutex);
++      m_presentEpoch++;
++      nowEpoch = m_presentEpoch;
++      for (size_t i = 0u; i < m_retiredSlots.size(); ) {
++        if (m_presentEpoch - m_retiredSlots[i].epoch >= 6u) {
++          m_freeSlots.push_back(m_retiredSlots[i].slot);
++          m_retiredSlots[i] = std::move(m_retiredSlots.back());
++          m_retiredSlots.pop_back();
++        } else {
++          i++;
++        }
+       }
+     }
++    if (m_hasCsRetiredPins.load(std::memory_order_acquire)) {
++      m_ext->EmitCsExt([this, nowEpoch] (DxvkContext*) {
++        for (size_t i = 0u; i < m_csRetiredPins.size(); ) {
++          if (nowEpoch - m_csRetiredPins[i].epoch >= 6u) {
++            if (m_csRetiredPins[i].image != nullptr)
++              m_csRetiredPins[i].image->decBindlessPin();
++            m_csRetiredPins[i] = std::move(m_csRetiredPins.back());
++            m_csRetiredPins.pop_back();
++          } else {
++            i++;
++          }
++        }
++        if (m_csRetiredPins.empty())
++          m_hasCsRetiredPins.store(false, std::memory_order_release);
++      });
++    }
+   }
+ 
+   HRESULT STDMETHODCALLTYPE D3D9NvrBindless::ResetTextures() {
+@@ -636,8 +668,18 @@ namespace dxvk {
+ 
+     m_lastSet1Valid = false;
+     m_lastSet1 = VK_NULL_HANDLE;
++    for (auto& cs : m_csSlots) {
++      if (cs.image != nullptr)
++        cs.image->decBindlessPin();
++    }
+     m_csSlots.clear();
+     m_csActiveSlots.clear();
++    for (auto& rp : m_csRetiredPins) {
++      if (rp.image != nullptr)
++        rp.image->decBindlessPin();
++    }
++    m_csRetiredPins.clear();
++    m_hasCsRetiredPins.store(false, std::memory_order_release);
+     m_csTrackedCmdSeq = 0u;
+ 
+     std::lock_guard<std::mutex> texLock(m_texMutex);
+@@ -861,10 +903,12 @@ namespace dxvk {
+ 
+     std::vector<RegisteredSlot> pendingTex;
+     std::vector<uint32_t> pendingClears;
++    uint32_t clearEpoch = 0u;
+     {
+       std::lock_guard<std::mutex> texLock(m_texMutex);
+       pendingTex.swap(m_pendingTransitions);
+       pendingClears.swap(m_pendingClears);
++      clearEpoch = m_presentEpoch;
+     }
+ 
+     VkCullModeFlags cullMode = pDesc->CullMode == NVR_EXT_CULL_BACK ? VkCullModeFlags(VK_CULL_MODE_BACK_BIT)
+@@ -901,15 +945,9 @@ namespace dxvk {
+       cPushSize    = pDesc->PushDataSize,
+       cPushData     = pushData,
+       cPendingTex   = std::move(pendingTex),
+-      cPendingClear = std::move(pendingClears)
++      cPendingClear = std::move(pendingClears),
++      cClearEpoch   = clearEpoch
+     ] (DxvkContext* ctx) {
+-      DxvkImageUsageInfo pinUsage = { };
+-      pinUsage.stableGpuAddress = VK_TRUE;
+-      for (const auto& pt : cPendingTex) {
+-        if (pt.image != nullptr)
+-          ctx->ensureImageCompatibility(pt.image, pinUsage);
+-      }
+-
+       DxvkContextState savedState = ctx->nvrGetState();
+       VkCommandBuffer cmd = ctx->nvrBeginRawCommandsNoBarrier();
+ 
+@@ -972,6 +1010,10 @@ namespace dxvk {
+             if (backSlot != clearSlot && backSlot < m_csSlots.size())
+               m_csSlots[backSlot].activeIdx = actIdx;
+           }
++          if (m_csSlots[clearSlot].image != nullptr) {
++            m_csRetiredPins.push_back(CsRetiredPin { std::move(m_csSlots[clearSlot].image), cClearEpoch });
++            m_hasCsRetiredPins.store(true, std::memory_order_release);
++          }
+           m_csSlots[clearSlot] = CsBoundSlot { };
+         }
+       }
+@@ -988,6 +1030,9 @@ namespace dxvk {
+ 
+           if (pt.slot >= m_csSlots.size())
+             m_csSlots.resize(pt.slot + 1u);
++          if (m_csSlots[pt.slot].image != nullptr)
++            m_csSlots[pt.slot].image->decBindlessPin();
++          pt.image->incBindlessPin();
+           uint32_t actIdx = m_csSlots[pt.slot].activeIdx;
+           if (actIdx == UINT32_MAX) {
+             actIdx = uint32_t(m_csActiveSlots.size());
+diff --git a/src/d3d9/d3d9_nvr_bindless.h b/src/d3d9/d3d9_nvr_bindless.h
+index 728266e..dfbe7b9 100755
+--- a/src/d3d9/d3d9_nvr_bindless.h
++++ b/src/d3d9/d3d9_nvr_bindless.h
+@@ -6,6 +6,7 @@
+ #include "../dxvk/dxvk_buffer.h"
+ #include "../dxvk/dxvk_image.h"
+ 
++#include <atomic>
+ #include <cstdint>
+ #include <mutex>
+ #include <unordered_map>
+@@ -178,6 +179,11 @@ namespace dxvk {
+       uint32_t          epoch = 0u;
+     };
+ 
++    struct CsRetiredPin {
++      Rc<DxvkImage>     image;
++      uint32_t          epoch = 0u;
++    };
++
+     HRESULT RegisterImageInternal(
+             const Rc<DxvkImage>&      image,
+             const Rc<DxvkImageView>&  sampleView,
+@@ -195,6 +201,8 @@ namespace dxvk {
+     std::vector<RetiredSlot>    m_retiredSlots;
+     std::vector<CsBoundSlot>    m_csSlots;
+     std::vector<uint32_t>       m_csActiveSlots;
++    std::vector<CsRetiredPin>   m_csRetiredPins;
++    std::atomic<bool>           m_hasCsRetiredPins = { false };
+     uint64_t              m_csTrackedCmdSeq = 0u;
+     uint32_t              m_nextSlot = 1u;
+     uint32_t              m_presentEpoch = 0u;
+diff --git a/src/d3d9/d3d9_nvr_ext.cpp b/src/d3d9/d3d9_nvr_ext.cpp
+index 0be711a..8bd0e9b 100644
+--- a/src/d3d9/d3d9_nvr_ext.cpp
++++ b/src/d3d9/d3d9_nvr_ext.cpp
+@@ -237,6 +237,12 @@ namespace dxvk {
+       return S_OK;
+     }
+ 
++    // 1.10-vram-trim: DXVK memory stats and explicit trim / defragmentation
++    if (ppvObject != nullptr && riid == __uuidof(ID3D9NvrExtAsset3)) {
++      *ppvObject = ref(static_cast<ID3D9NvrExtAsset3*>(this));
++      return S_OK;
++    }
++
+     // 1.9-gpuworld: bindless textures + indirect count into GBufferV2
+     if (ppvObject != nullptr && riid == __uuidof(ID3D9NvrExtBindless)) {
+       if (!m_bindless)
+@@ -3133,4 +3139,105 @@ namespace dxvk {
+     return D3D_OK;
+   }
+ 
++
++  HRESULT STDMETHODCALLTYPE D3D9NvrExt::GetDxvkMemoryStats(
++          NVR_EXT_VRAM_STATS*             pStats) {
++    if (unlikely(!pStats))
++      return E_POINTER;
++
++    *pStats = NVR_EXT_VRAM_STATS();
++
++    Rc<DxvkDevice> device = m_device->GetDXVKDevice();
++    DxvkMemoryAllocator::DetailedMemoryStats det = { };
++    device->getDetailedMemoryStats(det);
++
++    UINT64 osBudget = 0ull, osUsage = 0ull;
++    GetVramBudget(&osBudget, &osUsage);
++
++    pStats->DeviceLocalAllocatedBytes = det.deviceLocalAllocated;
++    pStats->DeviceLocalUsedBytes      = det.deviceLocalUsed;
++    pStats->HostVisibleAllocatedBytes = det.hostVisibleAllocated;
++    pStats->HostVisibleUsedBytes      = det.hostVisibleUsed;
++    pStats->OsBudgetBytes             = osBudget;
++    pStats->OsUsageBytes              = osUsage;
++    pStats->DeviceLocalChunkCount     = det.deviceLocalChunks;
++    pStats->DeviceLocalMovableChunks  = det.deviceLocalMovable;
++    pStats->DeviceLocalEmptyChunks    = det.deviceLocalEmpty;
++    pStats->PendingRelocations        = det.pendingRelocations;
++    return D3D_OK;
++  }
++
++
++  HRESULT STDMETHODCALLTYPE D3D9NvrExt::TrimMemory(
++          UINT                            Flags,
++          NVR_EXT_VRAM_STATS*             pBefore,
++          NVR_EXT_VRAM_STATS*             pAfter) {
++    D3D9DeviceLock lock = m_device->LockDevice();
++
++    if (Flags == 0u)
++      Flags = NVR_EXT_TRIM_DEFAULT;
++
++    const bool freeEmpty = (Flags & NVR_EXT_TRIM_FREE_EMPTY) != 0u;
++    const bool doDefrag  = (Flags & NVR_EXT_TRIM_DEFRAG) != 0u;
++
++    NVR_EXT_VRAM_STATS before = { };
++    GetDxvkMemoryStats(&before);
++    if (pBefore)
++      *pBefore = before;
++
++    Rc<DxvkDevice> device = m_device->GetDXVKDevice();
++
++    // Retire in-flight command lists first so recently destroyed D3D9 textures drop to refcount 0
++    m_device->Flush();
++    m_device->SynchronizeCsThread(DxvkCsThread::SynchronizeAll);
++    device->waitForIdle();
++
++    const uint32_t maxPasses = doDefrag ? 4u : 1u;
++    uint32_t totalRelocBatches = 0u;
++
++    for (uint32_t pass = 0u; pass < maxPasses; pass++) {
++      uint32_t pending = device->trimMemory(freeEmpty, doDefrag);
++      if (!doDefrag || pending == 0u)
++        break;
++
++      // Drain queued relocations in bounded chunks on the CS thread and flush them to the GPU
++      constexpr uint32_t     kMaxRelocsPerBatch = 512u;
++      constexpr VkDeviceSize kMaxBytesPerBatch  = 128ull << 20;
++      uint32_t guard = 0u;
++      while (pending > 0u && guard++ < 16u) {
++        totalRelocBatches++;
++        m_device->EmitCs([] (DxvkContext* ctx) {
++          ctx->nvrRelocateQueuedResources(kMaxRelocsPerBatch, kMaxBytesPerBatch);
++        });
++        m_device->Flush();
++        m_device->SynchronizeCsThread(DxvkCsThread::SynchronizeAll);
++        device->waitForIdle();
++
++        DxvkMemoryAllocator::DetailedMemoryStats mid = { };
++        device->getDetailedMemoryStats(mid);
++        pending = mid.pendingRelocations;
++      }
++
++      // Free any chunks that became empty once relocated old allocations dropped
++      device->trimMemory(freeEmpty, false);
++    }
++
++    device->reviveNonEmptyChunks();
++
++    NVR_EXT_VRAM_STATS after = { };
++    GetDxvkMemoryStats(&after);
++    if (pAfter)
++      *pAfter = after;
++
++    Logger::info(str::format(
++      "NVR vram-trim: devAlloc ", (before.DeviceLocalAllocatedBytes >> 20), "->", (after.DeviceLocalAllocatedBytes >> 20),
++      " MiB (used ", (before.DeviceLocalUsedBytes >> 20), "->", (after.DeviceLocalUsedBytes >> 20),
++      " MiB), chunks ", before.DeviceLocalChunkCount, "->", after.DeviceLocalChunkCount,
++      " (movable=", after.DeviceLocalMovableChunks, ", empty=", after.DeviceLocalEmptyChunks,
++      "), osUsage ", (before.OsUsageBytes >> 20), "->", (after.OsUsageBytes >> 20),
++      " MiB, relocBatches=", totalRelocBatches));
++
++    return D3D_OK;
++  }
++
+ }
+diff --git a/src/d3d9/d3d9_nvr_ext.h b/src/d3d9/d3d9_nvr_ext.h
+index c07f514..b576e00 100644
+--- a/src/d3d9/d3d9_nvr_ext.h
++++ b/src/d3d9/d3d9_nvr_ext.h
+@@ -214,7 +214,7 @@ namespace dxvk {
+    *
+    * Like D3D9VkInteropDevice: its reference count is the device's.
+    */
+-  class D3D9NvrExt final : public ID3D9NvrExt, public ID3D9NvrExtGeometry, public ID3D9NvrExtReadback, public ID3D9NvrExtGeometryScene, public ID3D9NvrExtShare, public ID3D9NvrExtAsset, public ID3D9NvrExtAsset2 {
++  class D3D9NvrExt final : public ID3D9NvrExt, public ID3D9NvrExtGeometry, public ID3D9NvrExtReadback, public ID3D9NvrExtGeometryScene, public ID3D9NvrExtShare, public ID3D9NvrExtAsset, public ID3D9NvrExtAsset2, public ID3D9NvrExtAsset3 {
+ 
+   public:
+ 
+@@ -433,6 +433,15 @@ namespace dxvk {
+             UINT64*                         pBudgetBytes,
+             UINT64*                         pUsageBytes);
+ 
++    // 1.10-vram-trim: ID3D9NvrExtAsset3
++    HRESULT STDMETHODCALLTYPE GetDxvkMemoryStats(
++            NVR_EXT_VRAM_STATS*             pStats);
++
++    HRESULT STDMETHODCALLTYPE TrimMemory(
++            UINT                            Flags,
++            NVR_EXT_VRAM_STATS*             pBefore,
++            NVR_EXT_VRAM_STATS*             pAfter);
++
+     friend class D3D9NvrBindless;
+ 
+     template<typename Fn>
+diff --git a/src/d3d9/d3d9_nvr_ext_api.h b/src/d3d9/d3d9_nvr_ext_api.h
+index 16f776d..fb2efb1 100644
+--- a/src/d3d9/d3d9_nvr_ext_api.h
++++ b/src/d3d9/d3d9_nvr_ext_api.h
+@@ -1454,3 +1454,42 @@ ID3D9NvrExtAsset2 : public IUnknown {
+ __CRT_UUID_DECL(ID3D9NvrExtSharedMemory, 0x6e2b0f3a,0x9c14,0x4d57,0x8a,0x41,0xb2,0xf0,0xc7,0xa9,0xd3,0x3c);
+ __CRT_UUID_DECL(ID3D9NvrExtAsset2,       0x6e2b0f3a,0x9c14,0x4d57,0x8a,0x41,0xb2,0xf0,0xc7,0xa9,0xd3,0x3b);
+ #endif
++
++/**
++ * UNOFFICIAL 2026-12-17 (1.10-vram-trim): DXVK memory allocator telemetry and
++ * explicit memory trim / defragmentation on worldspace transitions.
++ * Query ID3D9NvrExtAsset3 from ID3D9NvrExt or IDirect3DDevice9 with QueryInterface.
++ */
++enum NVR_EXT_TRIM_FLAGS {
++  NVR_EXT_TRIM_FREE_EMPTY = 0x1, // Drain shared caches and vkFreeMemory all empty chunks immediately
++  NVR_EXT_TRIM_DEFRAG     = 0x2, // Relocate surviving resources out of fragmented DEVICE_LOCAL chunks, then free empty chunks
++  NVR_EXT_TRIM_DEFAULT    = (NVR_EXT_TRIM_FREE_EMPTY | NVR_EXT_TRIM_DEFRAG),
++};
++
++struct NVR_EXT_VRAM_STATS {
++  UINT64  DeviceLocalAllocatedBytes; // DXVK VkDeviceMemory chunks allocated on DEVICE_LOCAL heaps
++  UINT64  DeviceLocalUsedBytes;      // Live DXVK sub-allocations inside DEVICE_LOCAL chunks
++  UINT64  HostVisibleAllocatedBytes; // DXVK host-visible chunks allocated
++  UINT64  HostVisibleUsedBytes;      // Live host-visible sub-allocations
++  UINT64  OsBudgetBytes;             // VK_EXT_memory_budget total DEVICE_LOCAL budget
++  UINT64  OsUsageBytes;              // VK_EXT_memory_budget total DEVICE_LOCAL usage
++  UINT    DeviceLocalChunkCount;     // Live non-null DEVICE_LOCAL chunks
++  UINT    DeviceLocalMovableChunks;  // DEVICE_LOCAL chunks eligible for defragmentation (canMove == true)
++  UINT    DeviceLocalEmptyChunks;    // Empty DEVICE_LOCAL chunks not yet freed
++  UINT    PendingRelocations;        // Resources currently queued for CS relocation
++};
++
++MIDL_INTERFACE("6e2b0f3a-9c14-4d57-8a41-b2f0c7a9d33d")
++ID3D9NvrExtAsset3 : public IUnknown {
++  virtual HRESULT STDMETHODCALLTYPE GetDxvkMemoryStats(
++          NVR_EXT_VRAM_STATS*         pStats) = 0;
++
++  virtual HRESULT STDMETHODCALLTYPE TrimMemory(
++          UINT                        Flags,
++          NVR_EXT_VRAM_STATS*         pBefore,
++          NVR_EXT_VRAM_STATS*         pAfter) = 0;
++};
++
++#ifndef _MSC_VER
++__CRT_UUID_DECL(ID3D9NvrExtAsset3,       0x6e2b0f3a,0x9c14,0x4d57,0x8a,0x41,0xb2,0xf0,0xc7,0xa9,0xd3,0x3d);
++#endif
+diff --git a/src/dxvk/dxvk_context.cpp b/src/dxvk/dxvk_context.cpp
+index b60a78a..fe31f96 100644
+--- a/src/dxvk/dxvk_context.cpp
++++ b/src/dxvk/dxvk_context.cpp
+@@ -8999,9 +8999,15 @@ namespace dxvk {
+     // something reasonable. We don't know if we are transferring over PCIe.
+     constexpr static uint32_t MaxRelocationsPerSubmission = 128u;
+     constexpr static uint32_t MaxRelocatedMemoryPerSubmission = 16u << 20;
++    nvrRelocateQueuedResources(MaxRelocationsPerSubmission, MaxRelocatedMemoryPerSubmission);
++  }
++
+ 
++  void DxvkContext::nvrRelocateQueuedResources(
++          uint32_t                    maxCount,
++          VkDeviceSize                maxBytes) {
+     auto resourceList = m_common->memoryManager().pollRelocationList(
+-      MaxRelocationsPerSubmission, MaxRelocatedMemoryPerSubmission);
++      maxCount, maxBytes);
+ 
+     if (resourceList.empty())
+       return;
+@@ -9022,13 +9028,13 @@ namespace dxvk {
+       Rc<DxvkBuffer> buffer = dynamic_cast<DxvkBuffer*>(e.resource.ptr());
+ 
+       if (image) {
+-        auto& e = imageInfos.emplace_back();
+-        e.image = std::move(image);
+-        e.storage = std::move(storage);
++        auto& item = imageInfos.emplace_back();
++        item.image = std::move(image);
++        item.storage = std::move(storage);
+       } else if (buffer) {
+-        auto& e = bufferInfos.emplace_back();
+-        e.buffer = std::move(buffer);
+-        e.storage = std::move(storage);
++        auto& item = bufferInfos.emplace_back();
++        item.buffer = std::move(buffer);
++        item.storage = std::move(storage);
+       }
+     }
+ 
+diff --git a/src/dxvk/dxvk_context.h b/src/dxvk/dxvk_context.h
+index 8bb68a4..8892633 100644
+--- a/src/dxvk/dxvk_context.h
++++ b/src/dxvk/dxvk_context.h
+@@ -47,6 +47,10 @@ namespace dxvk {
+     uint64_t nvrCmdListSeq() const {
+       return m_nvrCmdSeq;
+     }
++
++    void nvrRelocateQueuedResources(
++            uint32_t                    maxCount,
++            VkDeviceSize                maxBytes);
+     
+     /**
+      * \brief Ends command buffer recording
+diff --git a/src/dxvk/dxvk_device.cpp b/src/dxvk/dxvk_device.cpp
+index bdeaf20..228fa65 100644
+--- a/src/dxvk/dxvk_device.cpp
++++ b/src/dxvk/dxvk_device.cpp
+@@ -602,6 +602,21 @@ namespace dxvk {
+   }
+ 
+ 
++  void DxvkDevice::getDetailedMemoryStats(DxvkMemoryAllocator::DetailedMemoryStats& stats) {
++    m_objects.memoryManager().getDetailedMemoryStats(stats);
++  }
++
++
++  uint32_t DxvkDevice::trimMemory(bool freeAllEmpty, bool queueDefrag) {
++    return m_objects.memoryManager().trimMemory(freeAllEmpty, queueDefrag);
++  }
++
++
++  void DxvkDevice::reviveNonEmptyChunks() {
++    m_objects.memoryManager().reviveNonEmptyChunks();
++  }
++
++
+   uint32_t DxvkDevice::getCurrentFrameId() const {
+     return m_statCounters.getCtr(DxvkStatCounter::QueuePresentCount);
+   }
+diff --git a/src/dxvk/dxvk_device.h b/src/dxvk/dxvk_device.h
+index aee931a..b1e5c31 100644
+--- a/src/dxvk/dxvk_device.h
++++ b/src/dxvk/dxvk_device.h
+@@ -575,6 +575,10 @@ namespace dxvk {
+      */
+     DxvkSharedAllocationCacheStats getMemoryAllocationStats(DxvkMemoryAllocationStats& stats);
+ 
++    void getDetailedMemoryStats(DxvkMemoryAllocator::DetailedMemoryStats& stats);
++    uint32_t trimMemory(bool freeAllEmpty, bool queueDefrag);
++    void reviveNonEmptyChunks();
++
+     /**
+      * \brief Queries descriptor properties
+      *
+diff --git a/src/dxvk/dxvk_image.cpp b/src/dxvk/dxvk_image.cpp
+index 4892676..dd5f1ce 100644
+--- a/src/dxvk/dxvk_image.cpp
++++ b/src/dxvk/dxvk_image.cpp
+@@ -297,10 +297,28 @@ namespace dxvk {
+ 
+   bool DxvkImage::canRelocate() const {
+     return !m_imageInfo.mapPtr && !m_shared && !m_stableAddress
++        && m_bindlessPinCount.load(std::memory_order_acquire) == 0u
+         && !(m_info.flags & VK_IMAGE_CREATE_SPARSE_BINDING_BIT);
+   }
+ 
+ 
++  void DxvkImage::incBindlessPin() {
++    if (m_bindlessPinCount.fetch_add(1u, std::memory_order_acq_rel) == 0u) {
++      if (!m_imageInfo.mapPtr && !m_shared && !m_stableAddress && m_storage != nullptr)
++        m_allocator->setBindlessPin(m_storage, true);
++    }
++  }
++
++
++  void DxvkImage::decBindlessPin() {
++    uint32_t prev = m_bindlessPinCount.fetch_sub(1u, std::memory_order_acq_rel);
++    if (prev == 1u) {
++      if (!m_imageInfo.mapPtr && !m_shared && !m_stableAddress && m_storage != nullptr)
++        m_allocator->setBindlessPin(m_storage, false);
++    }
++  }
++
++
+   HANDLE DxvkImage::sharedHandle() const {
+     HANDLE handle = INVALID_HANDLE_VALUE;
+ 
+diff --git a/src/dxvk/dxvk_image.h b/src/dxvk/dxvk_image.h
+index 8d3aa69..ed9a083 100644
+--- a/src/dxvk/dxvk_image.h
++++ b/src/dxvk/dxvk_image.h
+@@ -653,6 +653,9 @@ namespace dxvk {
+      */
+     bool canRelocate() const;
+ 
++    void incBindlessPin();
++    void decBindlessPin();
++
+     /**
+      * \brief Create a new shared handle to dedicated memory backing the image
+      * \returns The shared handle with the type given by DxvkSharedHandleInfo::type
+@@ -869,6 +872,7 @@ namespace dxvk {
+     uint32_t                    m_version     = 0u;
+     bool                        m_shared      = false;
+     bool                        m_stableAddress = false;
++    std::atomic<uint32_t>       m_bindlessPinCount = { 0u };
+ 
+     bool                        m_unifiedLayoutEnabled = false;
+     bool                        m_unifiedLayoutAvailable = false;
+diff --git a/src/dxvk/dxvk_memory.cpp b/src/dxvk/dxvk_memory.cpp
+index 3767b04..bc33998 100644
+--- a/src/dxvk/dxvk_memory.cpp
++++ b/src/dxvk/dxvk_memory.cpp
+@@ -1378,6 +1378,13 @@ namespace dxvk {
+ 
+     VkDeviceMemory memory = VK_NULL_HANDLE;
+     vr = vk->vkAllocateMemory(vk->device(), &memInfo, nullptr, &memory);
++    if (vr != VK_SUCCESS) {
++      if (importInfo.memoryTypeIndex < m_memTypeCount && m_memTypes[importInfo.memoryTypeIndex].heap) {
++        std::unique_lock lock(m_mutex);
++        freeEmptyChunksInHeap(*m_memTypes[importInfo.memoryTypeIndex].heap, VkDeviceSize(-1), high_resolution_clock::time_point());
++      }
++      vr = vk->vkAllocateMemory(vk->device(), &memInfo, nullptr, &memory);
++    }
+     if (vr != VK_SUCCESS) {
+       Logger::err(str::format("NVR assetbank: vkAllocateMemory (image, type=", importInfo.memoryTypeIndex,
+         ", size=", importInfo.allocationSize, ", dedicated=", importInfo.dedicated, ") failed: ", vr));
+@@ -1446,6 +1453,13 @@ namespace dxvk {
+ 
+     VkDeviceMemory memory = VK_NULL_HANDLE;
+     vr = vk->vkAllocateMemory(vk->device(), &memInfo, nullptr, &memory);
++    if (vr != VK_SUCCESS) {
++      if (importInfo.memoryTypeIndex < m_memTypeCount && m_memTypes[importInfo.memoryTypeIndex].heap) {
++        std::unique_lock lock(m_mutex);
++        freeEmptyChunksInHeap(*m_memTypes[importInfo.memoryTypeIndex].heap, VkDeviceSize(-1), high_resolution_clock::time_point());
++      }
++      vr = vk->vkAllocateMemory(vk->device(), &memInfo, nullptr, &memory);
++    }
+     if (vr != VK_SUCCESS) {
+       Logger::err(str::format("NVR assetbank: vkAllocateMemory (buffer, type=", importInfo.memoryTypeIndex,
+         ", size=", importInfo.allocationSize, ", dedicated=", importInfo.dedicated, ") failed: ", vr));
+@@ -1493,6 +1507,13 @@ namespace dxvk {
+ 
+     VkDeviceMemory memory = VK_NULL_HANDLE;
+     VkResult vr = vk->vkAllocateMemory(vk->device(), &memInfo, nullptr, &memory);
++    if (vr != VK_SUCCESS) {
++      if (importInfo.memoryTypeIndex < m_memTypeCount && m_memTypes[importInfo.memoryTypeIndex].heap) {
++        std::unique_lock lock(m_mutex);
++        freeEmptyChunksInHeap(*m_memTypes[importInfo.memoryTypeIndex].heap, VkDeviceSize(-1), high_resolution_clock::time_point());
++      }
++      vr = vk->vkAllocateMemory(vk->device(), &memInfo, nullptr, &memory);
++    }
+     if (vr != VK_SUCCESS) {
+       Logger::err(str::format("NVR assetbank2: vkAllocateMemory (slab, type=", importInfo.memoryTypeIndex,
+         ", size=", importInfo.allocationSize, ") failed: ", vr));
+@@ -1884,7 +1905,21 @@ namespace dxvk {
+ 
+           if (!allocation->m_mapPtr) {
+             uint32_t chunkIndex = allocation->m_address >> DxvkPageAllocator::ChunkAddressBits;
+-            pool.chunks[chunkIndex].removeAllocation(allocation);
++            auto& chunk = pool.chunks[chunkIndex];
++            chunk.removeAllocation(allocation);
++            if (!chunk.canMove
++             && (!allocation->m_flags.test(DxvkAllocationFlag::CanMove)
++              || allocation->m_flags.test(DxvkAllocationFlag::BindlessPinned))) {
++              bool allMovable = true;
++              for (auto a = chunk.allocationList; a; a = a->m_nextInChunk) {
++                if (!a->m_flags.test(DxvkAllocationFlag::CanMove)
++                 || a->m_flags.test(DxvkAllocationFlag::BindlessPinned)) {
++                  allMovable = false;
++                  break;
++                }
++              }
++              chunk.canMove = allMovable;
++            }
+           }
+ 
+           if (unlikely(pool.free(allocation->m_address, allocation->m_size))) {
+@@ -2550,6 +2585,246 @@ namespace dxvk {
+   }
+ 
+ 
++  void DxvkMemoryAllocator::setBindlessPin(
++    const Rc<DxvkResourceAllocation>& allocation,
++          bool                        pinned) {
++    if (allocation == nullptr || !allocation->m_type)
++      return;
++
++    std::unique_lock lock(m_mutex);
++
++    if (pinned) {
++      allocation->m_flags.set(DxvkAllocationFlag::BindlessPinned);
++      if (!allocation->m_flags.test(DxvkAllocationFlag::OwnsMemory) && !allocation->m_mapPtr) {
++        uint32_t chunkIndex = allocation->m_address >> DxvkPageAllocator::ChunkAddressBits;
++        auto& pool = allocation->m_type->devicePool;
++        if (chunkIndex < pool.chunks.size())
++          pool.chunks[chunkIndex].canMove = false;
++      }
++    } else {
++      allocation->m_flags.clr(DxvkAllocationFlag::BindlessPinned);
++      if (!allocation->m_flags.test(DxvkAllocationFlag::OwnsMemory) && !allocation->m_mapPtr) {
++        uint32_t chunkIndex = allocation->m_address >> DxvkPageAllocator::ChunkAddressBits;
++        auto& pool = allocation->m_type->devicePool;
++        if (chunkIndex < pool.chunks.size()) {
++          bool allMovable = true;
++          for (auto a = pool.chunks[chunkIndex].allocationList; a; a = a->m_nextInChunk) {
++            if (!a->m_flags.test(DxvkAllocationFlag::CanMove)
++             || a->m_flags.test(DxvkAllocationFlag::BindlessPinned)) {
++              allMovable = false;
++              break;
++            }
++          }
++          pool.chunks[chunkIndex].canMove = allMovable;
++        }
++      }
++    }
++  }
++
++
++  void DxvkMemoryAllocator::getDetailedMemoryStats(
++          DetailedMemoryStats&        stats) {
++    stats = DetailedMemoryStats();
++    std::unique_lock lock(m_mutex);
++
++    for (uint32_t i = 0u; i < m_memTypeCount; i++) {
++      const auto& type = m_memTypes[i];
++      if (!type.heap)
++        continue;
++
++      const bool isDeviceLocal = (type.heap->properties.flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) != 0u;
++      if (isDeviceLocal) {
++        stats.deviceLocalAllocated += type.stats.memoryAllocated;
++        stats.deviceLocalUsed      += type.stats.memoryUsed;
++
++        auto countPool = [&](const DxvkMemoryPool& pool, bool isDevicePool) {
++          for (uint32_t c = 0u; c < pool.chunks.size(); c++) {
++            if (!pool.chunks[c].memory.memory)
++              continue;
++            stats.deviceLocalChunks += 1u;
++            uint32_t used = pool.pageAllocator.pagesUsed(c);
++            if (used == 0u)
++              stats.deviceLocalEmpty += 1u;
++            else if (isDevicePool && pool.chunks[c].canMove)
++              stats.deviceLocalMovable += 1u;
++          }
++        };
++        countPool(type.devicePool, true);
++        countPool(type.mappedPool, false);
++      } else {
++        stats.hostVisibleAllocated += type.stats.memoryAllocated;
++        stats.hostVisibleUsed      += type.stats.memoryUsed;
++      }
++    }
++
++    stats.pendingRelocations = uint32_t(m_relocations.count());
++  }
++
++
++  uint32_t DxvkMemoryAllocator::trimMemory(
++          bool                        freeAllEmpty,
++          bool                        queueDefrag) {
++    std::unique_lock lock(m_mutex);
++
++    auto now = high_resolution_clock::now();
++    updateMemoryHeapBudgets();
++
++    // 1. Recompute chunk.canMove from live allocations so no chunk stays stuck immovable
++    for (uint32_t i = 0u; i < m_memTypeCount; i++) {
++      auto& pool = m_memTypes[i].devicePool;
++      for (uint32_t c = 0u; c < pool.chunks.size(); c++) {
++        auto& chunk = pool.chunks[c];
++        if (!chunk.memory.memory)
++          continue;
++        bool allMovable = true;
++        for (auto a = chunk.allocationList; a; a = a->m_nextInChunk) {
++          if (!a->m_flags.test(DxvkAllocationFlag::CanMove)
++           || a->m_flags.test(DxvkAllocationFlag::BindlessPinned)) {
++            allMovable = false;
++            break;
++          }
++        }
++        chunk.canMove = allMovable;
++      }
++    }
++
++    // 2. Drain shared allocation caches and free ALL empty chunks immediately
++    if (freeAllEmpty) {
++      auto futureTime = now + std::chrono::seconds(60);
++      for (uint32_t i = 0u; i < m_memTypeCount; i++) {
++        if (m_memTypes[i].sharedCache)
++          m_memTypes[i].sharedCache->cleanupUnusedFromLockedAllocator(futureTime);
++      }
++
++      for (uint32_t h = 0u; h < m_memHeapCount; h++) {
++        bool freedAny = false;
++        for (auto typeIndex : bit::BitMask(m_memHeaps[h].memoryTypes)) {
++          auto& type = m_memTypes[typeIndex];
++          auto freeAllInPool = [&](DxvkMemoryPool& pool) {
++            for (uint32_t c = 0u; c < pool.chunks.size(); c++) {
++              auto& chunk = pool.chunks[c];
++              if (!chunk.memory.memory || pool.pageAllocator.pagesUsed(c))
++                continue;
++              freeDeviceMemory(type, chunk.memory);
++              chunk = DxvkMemoryChunk();
++              pool.pageAllocator.removeChunk(c);
++              freedAny = true;
++            }
++          };
++          freeAllInPool(type.devicePool);
++          freeAllInPool(type.mappedPool);
++        }
++        if (freedAny)
++          updateMemoryHeapStats(h);
++      }
++    }
++
++    // 3. Aggressive multi-chunk defragmentation on fragmented DEVICE_LOCAL pools
++    if (queueDefrag && enableDefrag()) {
++      for (uint32_t i = 0u; i < m_memTypeCount; i++) {
++        auto& type = m_memTypes[i];
++        if (!(type.properties.propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT))
++          continue;
++
++        auto& pool = type.devicePool;
++        if (pool.chunks.size() < 2u)
++          continue;
++
++        // Revive any previously killed non-empty chunks so free-page accounting is exact
++        struct ChunkCand {
++          uint32_t index;
++          uint32_t used;
++          uint32_t capacity;
++        };
++        std::vector<ChunkCand> movable;
++        uint32_t liveChunkCount = 0u;
++        uint32_t totalFreePages = 0u;
++
++        for (uint32_t c = 0u; c < pool.chunks.size(); c++) {
++          if (!pool.chunks[c].memory.memory)
++            continue;
++          uint32_t used = pool.pageAllocator.pagesUsed(c);
++          uint32_t cap  = pool.pageAllocator.pageCount(c);
++          if (!used) {
++            pool.pageAllocator.killChunk(c);
++            continue;
++          }
++          if (!pool.pageAllocator.chunkIsAvailable(c))
++            pool.pageAllocator.reviveChunk(c);
++          liveChunkCount += 1u;
++          totalFreePages += (cap > used) ? (cap - used) : 0u;
++          if (pool.chunks[c].canMove)
++            movable.push_back(ChunkCand { c, used, cap });
++        }
++
++        if (liveChunkCount < 2u || movable.empty())
++          continue;
++
++        std::sort(movable.begin(), movable.end(), [](const ChunkCand& a, const ChunkCand& b) {
++          return a.used < b.used;
++        });
++
++        constexpr uint32_t kMaxChunksPerPass = 4u;
++        std::vector<uint32_t> picked;
++        uint32_t pickedUsedPages = 0u;
++        uint32_t remainingFreePages = totalFreePages;
++
++        for (const auto& cand : movable) {
++          if (picked.size() >= kMaxChunksPerPass)
++            break;
++          if (liveChunkCount <= picked.size() + 1u)
++            break;
++          uint32_t candFree = (cand.capacity > cand.used) ? (cand.capacity - cand.used) : 0u;
++          uint32_t nextFree = (remainingFreePages > candFree) ? (remainingFreePages - candFree) : 0u;
++          uint32_t nextUsed = pickedUsedPages + cand.used;
++          // Require 25% free-page headroom in the surviving chunks so NoAllocation moves succeed
++          if (4u * nextFree < 5u * nextUsed)
++            break;
++          picked.push_back(cand.index);
++          pickedUsedPages = nextUsed;
++          remainingFreePages = nextFree;
++        }
++
++        if (picked.empty())
++          continue;
++
++        DxvkAllocationModes mode(DxvkAllocationMode::NoAllocation, DxvkAllocationMode::NoFallback);
++
++        std::unique_lock resLock(m_resourceMutex);
++        for (uint32_t chunkIdx : picked) {
++          pool.pageAllocator.killChunk(chunkIdx);
++          for (auto a = pool.chunks[chunkIdx].allocationList; a; a = a->m_nextInChunk) {
++            if (!a->m_flags.test(DxvkAllocationFlag::CanMove)
++             || a->m_flags.test(DxvkAllocationFlag::BindlessPinned))
++              continue;
++            auto entry = m_resourceMap.find(a->m_resourceCookie);
++            if (entry == m_resourceMap.end())
++              continue;
++            auto resource = entry->second->tryAcquire();
++            if (!resource)
++              continue;
++            m_relocations.addResource(std::move(resource), a, mode);
++          }
++        }
++      }
++    }
++
++    return uint32_t(m_relocations.count());
++  }
++
++
++  void DxvkMemoryAllocator::reviveNonEmptyChunks() {
++    std::unique_lock lock(m_mutex);
++    for (uint32_t i = 0u; i < m_memTypeCount; i++) {
++      auto& pool = m_memTypes[i].devicePool;
++      for (uint32_t c = 0u; c < pool.chunks.size(); c++) {
++        if (pool.chunks[c].memory.memory && pool.pageAllocator.pagesUsed(c) && !pool.pageAllocator.chunkIsAvailable(c))
++          pool.pageAllocator.reviveChunk(c);
++      }
++    }
++  }
++
++
+   VkDeviceAddress DxvkMemoryAllocator::getBufferDeviceAddress(VkBuffer buffer) const {
+     auto vk = m_device->vkd();
+ 
+@@ -2706,6 +2981,10 @@ namespace dxvk {
+     std::unique_lock lock(m_resourceMutex);
+ 
+     for (auto a = pool.chunks[chunkIndex].allocationList; a; a = a->m_nextInChunk) {
++      if (!a->m_flags.test(DxvkAllocationFlag::CanMove)
++       || a->m_flags.test(DxvkAllocationFlag::BindlessPinned))
++        continue;
++
+       // If we can't find the resource by its cookie, it has probably
+       // already been destroyed. This is fine since the allocation will
+       // likely get freed soon anyway.
+@@ -2885,7 +3164,8 @@ namespace dxvk {
+       VkDeviceSize memoryEvicted = 0u;
+ 
+       for (auto a = chunk.allocationList; a; a = a->m_nextInChunk) {
+-        if (!a->flags().test(DxvkAllocationFlag::CanMove))
++        if (!a->flags().test(DxvkAllocationFlag::CanMove)
++         || a->flags().test(DxvkAllocationFlag::BindlessPinned))
+           continue;
+ 
+         // Look up resource by its cookie
+diff --git a/src/dxvk/dxvk_memory.h b/src/dxvk/dxvk_memory.h
+index e96642e..410a68a 100644
+--- a/src/dxvk/dxvk_memory.h
++++ b/src/dxvk/dxvk_memory.h
+@@ -527,6 +527,8 @@ namespace dxvk {
+     /// Memory must be cleared to zero when the allocation
+     /// is freed. Only used to work around app bugs.
+     ClearOnFree = 6,
++    /// Allocation is temporarily pinned by an active NVR bindless descriptor slot.
++    BindlessPinned = 7,
+   };
+ 
+   using DxvkAllocationFlags = Flags<DxvkAllocationFlag>;
+@@ -1160,6 +1162,11 @@ namespace dxvk {
+       return m_entries.empty();
+     }
+ 
++    size_t count() {
++      std::lock_guard lock(m_mutex);
++      return m_entries.size();
++    }
++
+   private:
+ 
+     struct RelocationOrdering {
+@@ -1434,6 +1441,36 @@ namespace dxvk {
+     void lockResourceGpuAddress(
+       const Rc<DxvkResourceAllocation>& allocation);
+ 
++    /**
++     * \brief Temporarily pins or unpins a resource for NVR bindless descriptors
++     *
++     * Unlike lockResourceGpuAddress, unpinning recomputes the parent chunk's
++     * canMove flag so defragmentation can reclaim fragmented chunks later.
++     */
++    void setBindlessPin(
++      const Rc<DxvkResourceAllocation>& allocation,
++            bool                        pinned);
++
++    struct DetailedMemoryStats {
++      VkDeviceSize deviceLocalAllocated  = 0u;
++      VkDeviceSize deviceLocalUsed       = 0u;
++      VkDeviceSize hostVisibleAllocated  = 0u;
++      VkDeviceSize hostVisibleUsed       = 0u;
++      uint32_t     deviceLocalChunks     = 0u;
++      uint32_t     deviceLocalMovable    = 0u;
++      uint32_t     deviceLocalEmpty      = 0u;
++      uint32_t     pendingRelocations    = 0u;
++    };
++
++    void getDetailedMemoryStats(
++            DetailedMemoryStats&        stats);
++
++    uint32_t trimMemory(
++            bool                        freeAllEmpty,
++            bool                        queueDefrag);
++
++    void reviveNonEmptyChunks();
++
+     /**
+      * \brief Performs clean-up tasks
+      *
+-- 
+2.56.0.windows.1
+
