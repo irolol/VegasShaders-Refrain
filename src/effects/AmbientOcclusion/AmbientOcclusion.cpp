@@ -561,8 +561,6 @@ namespace {
 			std::partial_sort(picks.begin(), picks.begin() + keep, picks.end(), [](const Pick& a, const Pick& b) { return a.weight > b.weight; });
 			picks.resize(keep);
 		}
-		D3DLOCKED_RECT r;
-		if (FAILED(RtGlowTexture->LockRect(0, &r, nullptr, D3DLOCK_DISCARD))) return false;
 		float row[3][GlowLightsMax * 4] = {};
 		for (size_t i = 0; i < picks.size(); i++) {
 			const RtCore::GlowLight& g = *picks[i].light;
@@ -574,8 +572,17 @@ namespace {
 		}
 		row[2][0] = (float)picks.size();
 		row[2][1] = Strength;
-		for (int y = 0; y < 3; y++) D3DXFloat32To16Array((D3DXFLOAT16*)((BYTE*)r.pBits + y * r.Pitch), row[y], GlowLightsMax * 4);
-		RtGlowTexture->UnlockRect(0);
+		static IDirect3DTexture9* lastGlowTex = nullptr;
+		static float lastGlowRow[3][GlowLightsMax * 4] = {};
+		const bool glowChanged = (lastGlowTex != RtGlowTexture) || (memcmp(lastGlowRow, row, sizeof(row)) != 0);
+		if (glowChanged) {
+			D3DLOCKED_RECT r;
+			if (FAILED(RtGlowTexture->LockRect(0, &r, nullptr, D3DLOCK_DISCARD))) return false;
+			for (int y = 0; y < 3; y++) D3DXFloat32To16Array((D3DXFLOAT16*)((BYTE*)r.pBits + y * r.Pitch), row[y], GlowLightsMax * 4);
+			RtGlowTexture->UnlockRect(0);
+			memcpy(lastGlowRow, row, sizeof(row));
+			lastGlowTex = RtGlowTexture;
+		}
 		static bool logged = false;
 		if (!logged && !picks.empty()) { logged = true; Logger::Log("UNOFFICIAL RT AO: GlowDirect lights the bounce from %u glow-mapped instances (of %u this frame).", (UInt32)picks.size(), (UInt32)RtCore::GlowLights().size()); }
 		return true;
@@ -644,12 +651,28 @@ namespace {
 		// (2026-11-12 sungi p3: 2 rows, the second the sky SH)
 		if (!RtLampTexture && FAILED(Device->CreateTexture(4 * GILampImageMax, 2, 1, D3DUSAGE_DYNAMIC, D3DFMT_G32R32F, D3DPOOL_DEFAULT, &RtLampTexture, nullptr)))
 			return false;
-		D3DLOCKED_RECT r = {};
-		if (FAILED(RtLampTexture->LockRect(0, &r, nullptr, D3DLOCK_DISCARD))) return false;
-		memset(r.pBits, 0, sizeof(RtLampData));
-		memcpy(r.pBits, RtLampData, sizeof(float) * 8 * (std::max)(RtLampCount, 0));
-		if (RtSkyDataOn) memcpy((char*)r.pBits + r.Pitch, RtSkyData, sizeof(RtSkyData));
-		RtLampTexture->UnlockRect(0);
+		static IDirect3DTexture9* lastLampTex = nullptr;
+		static int lastLampCount = -1;
+		static bool lastSkyOn = false;
+		static float lastLampData[GILampImageMax][8] = {};
+		static float lastSkyData[16][2] = {};
+		const int curLamps = (std::max)(RtLampCount, 0);
+		const bool lampChanged = (lastLampTex != RtLampTexture) || (lastLampCount != curLamps) || (lastSkyOn != RtSkyDataOn) ||
+			(curLamps > 0 && memcmp(lastLampData, RtLampData, sizeof(float) * 8 * curLamps) != 0) ||
+			(RtSkyDataOn && memcmp(lastSkyData, RtSkyData, sizeof(RtSkyData)) != 0);
+		if (lampChanged) {
+			D3DLOCKED_RECT r = {};
+			if (FAILED(RtLampTexture->LockRect(0, &r, nullptr, D3DLOCK_DISCARD))) return false;
+			memset(r.pBits, 0, sizeof(RtLampData));
+			memcpy(r.pBits, RtLampData, sizeof(float) * 8 * curLamps);
+			if (RtSkyDataOn) memcpy((char*)r.pBits + r.Pitch, RtSkyData, sizeof(RtSkyData));
+			RtLampTexture->UnlockRect(0);
+			lastLampTex = RtLampTexture;
+			lastLampCount = curLamps;
+			lastSkyOn = RtSkyDataOn;
+			if (curLamps > 0) memcpy(lastLampData, RtLampData, sizeof(float) * 8 * curLamps);
+			if (RtSkyDataOn) memcpy(lastSkyData, RtSkyData, sizeof(RtSkyData));
+		}
 		return RtCore::CopyIn(RtImageLamps, RtLampTexture);
 	}
 	void RtRecordUser(IDirect3DDevice9* Device) {
