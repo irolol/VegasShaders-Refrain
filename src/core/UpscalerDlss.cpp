@@ -1107,7 +1107,7 @@ namespace {
 		dispatch.GroupsX = (In.RenderWidth + 7) / 8;
 		dispatch.GroupsY = (In.RenderHeight + 7) / 8;
 		dispatch.GroupsZ = 1;
-		DxvkCompute::PreLoad(b, _countof(b));
+		// UNOFFICIAL 2026-12-23 (Refrain 2): In.Depth, In.ViewModel, and maskTex are D3DPOOL_DEFAULT render targets (skip PreLoad COM calls).
 		const RECT render = { 0, 0, (LONG)In.RenderWidth, (LONG)In.RenderHeight };
 		if (FAILED(DxvkCompute::Extension()->Dispatch(&dispatch)) || FAILED(share->CopyToShared(maskImage, 0, 0, maskTex.Texture, &render))) {
 			Logger::Log("UNOFFICIAL Vegas Shaders DXVK: DLSS: the bias current colour mask could not be made or copied to the helper; DLSS runs without it until "

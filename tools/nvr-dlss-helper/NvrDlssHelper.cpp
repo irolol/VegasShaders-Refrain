@@ -1613,11 +1613,29 @@ namespace {
 		// UNOFFICIAL 2026-11-01 protocol 3: the bias current colour mask, on the frames NVR wrote it (WeaponMask above 0)
 		const bool mask = h.hasBiasMask && (f.flags & NVR_DLSS_FRAME_BIAS_MASK) != 0;
 		const uint32_t srCount = mask ? 4u : 3u;
-		for (uint32_t k = 0; k < srCount; k++)
-			Barrier(cmd, InputImage(h, kSrInputs[k], exact).image, VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT, VK_IMAGE_LAYOUT_GENERAL, read,
-				VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
-		Barrier(cmd, h.images[NVR_DLSS_IMAGE_OUTPUT].image, 0, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT, VK_IMAGE_LAYOUT_UNDEFINED,
-			VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+		// UNOFFICIAL 2026-12-23 (Refrain 2): batch all pre-DLSS image barriers into one vkCmdPipelineBarrier instead of 4-5 separate flushes.
+		{
+			VkImageMemoryBarrier pre[5] = {};
+			for (uint32_t k = 0; k < srCount; k++) {
+				pre[k].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+				pre[k].srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
+				pre[k].dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+				pre[k].oldLayout = VK_IMAGE_LAYOUT_GENERAL;
+				pre[k].newLayout = read;
+				pre[k].srcQueueFamilyIndex = pre[k].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+				pre[k].image = InputImage(h, kSrInputs[k], exact).image;
+				pre[k].subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
+			}
+			pre[srCount].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+			pre[srCount].srcAccessMask = 0;
+			pre[srCount].dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+			pre[srCount].oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+			pre[srCount].newLayout = VK_IMAGE_LAYOUT_GENERAL;
+			pre[srCount].srcQueueFamilyIndex = pre[srCount].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+			pre[srCount].image = h.images[NVR_DLSS_IMAGE_OUTPUT].image;
+			pre[srCount].subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
+			vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, nullptr, 0, nullptr, srCount + 1, pre);
+		}
 
 		const VkImageSubresourceRange range = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
 		NVSDK_NGX_Resource_VK res[NVR_DLSS_IMAGE_COUNT] = {};
@@ -1656,11 +1674,29 @@ namespace {
 		NVSDK_NGX_Result r = NGX_VULKAN_EVALUATE_DLSS_EXT(cmd, h.dlss, h.ngxParams, &eval);
 		if (g_shared) g_shared->ngxResult = (int32_t)r;
 
-		for (uint32_t k = 0; k < srCount; k++)
-			Barrier(cmd, InputImage(h, kSrInputs[k], exact).image, VK_ACCESS_SHADER_READ_BIT, 0, read, VK_IMAGE_LAYOUT_GENERAL,
-				VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
-		Barrier(cmd, h.images[NVR_DLSS_IMAGE_OUTPUT].image, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT,
-			VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
+		// UNOFFICIAL 2026-12-23 (Refrain 2): batch all post-DLSS image barriers into one vkCmdPipelineBarrier.
+		{
+			VkImageMemoryBarrier post[5] = {};
+			for (uint32_t k = 0; k < srCount; k++) {
+				post[k].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+				post[k].srcAccessMask = VK_ACCESS_SHADER_READ_BIT;
+				post[k].dstAccessMask = 0;
+				post[k].oldLayout = read;
+				post[k].newLayout = VK_IMAGE_LAYOUT_GENERAL;
+				post[k].srcQueueFamilyIndex = post[k].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+				post[k].image = InputImage(h, kSrInputs[k], exact).image;
+				post[k].subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
+			}
+			post[srCount].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+			post[srCount].srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+			post[srCount].dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+			post[srCount].oldLayout = VK_IMAGE_LAYOUT_GENERAL;
+			post[srCount].newLayout = VK_IMAGE_LAYOUT_GENERAL;
+			post[srCount].srcQueueFamilyIndex = post[srCount].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+			post[srCount].image = h.images[NVR_DLSS_IMAGE_OUTPUT].image;
+			post[srCount].subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
+			vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, nullptr, 0, nullptr, srCount + 1, post);
+		}
 		if (NVSDK_NGX_FAILED(r)) {
 			Status("NGX: DLSS evaluate failed: %s", NgxResultString(r).c_str());
 			return false;
