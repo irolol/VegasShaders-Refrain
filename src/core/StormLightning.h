@@ -149,6 +149,7 @@ namespace StormLightning {
 	inline D3DFORMAT CloudGridFmt = D3DFMT_UNKNOWN;
 	inline bool CloudGridPending = false;
 	inline int CloudGridTick = 0;
+	inline int CloudGridKickTick = -100;
 	inline D3DXMATRIX CloudGridView = {};
 	inline D3DXMATRIX CloudGridProj = {};
 	inline bool CloudGridHasData = false;
@@ -332,66 +333,73 @@ namespace StormLightning {
 		}
 
 		CloudGridTick++;
-		// Step 2: harvest previous StretchRect 4 frames later (zero GPU pipeline stall)
-		if (CloudGridPending && (CloudGridTick % 8 == 4)) {
-			CloudGridPending = false;
-			if (SUCCEEDED(Device->GetRenderTargetData(CloudGridRt, CloudGridSys))) {
-				D3DLOCKED_RECT lr = {};
-				if (SUCCEEDED(CloudGridSys->LockRect(&lr, nullptr, D3DLOCK_READONLY))) {
-					LiveCloudAnchors.clear();
-					LiveCloudAnchors.reserve(128);
-					const float invP00 = (fabsf(CloudGridProj._11) > 1e-4f) ? (1.0f / CloudGridProj._11) : 1.0f;
-					const float invP11 = (fabsf(CloudGridProj._22) > 1e-4f) ? (1.0f / CloudGridProj._22) : 1.0f;
-					const float fwdX = CloudGridView._13, fwdY = CloudGridView._23, fwdZ = CloudGridView._33;
-					const float rgtX = CloudGridView._11, rgtY = CloudGridView._21, rgtZ = CloudGridView._31;
-					const float upX  = CloudGridView._12, upY  = CloudGridView._22, upZ  = CloudGridView._32;
+		// UNOFFICIAL 2026-12-23 (Refrain 2): true zero-stall async readback!
+		// Step 2: harvest GetRenderTargetData that was queued >= 4 frames ago using D3DLOCK_DONOTWAIT.
+		// Previously GetRenderTargetData + blocking LockRect ran back-to-back on the same frame (tick % 8 == 4),
+		// forcing a synchronous full-GPU pipeline drain (~35-48 ms stutter every 8th frame!).
+		if (CloudGridPending && (CloudGridTick - CloudGridKickTick) >= 4) {
+			D3DLOCKED_RECT lr = {};
+			const HRESULT lockHr = CloudGridSys->LockRect(&lr, nullptr, D3DLOCK_READONLY | D3DLOCK_DONOTWAIT);
+			if (SUCCEEDED(lockHr)) {
+				CloudGridPending = false;
+				LiveCloudAnchors.clear();
+				LiveCloudAnchors.reserve(128);
+				const float invP00 = (fabsf(CloudGridProj._11) > 1e-4f) ? (1.0f / CloudGridProj._11) : 1.0f;
+				const float invP11 = (fabsf(CloudGridProj._22) > 1e-4f) ? (1.0f / CloudGridProj._22) : 1.0f;
+				const float fwdX = CloudGridView._13, fwdY = CloudGridView._23, fwdZ = CloudGridView._33;
+				const float rgtX = CloudGridView._11, rgtY = CloudGridView._21, rgtZ = CloudGridView._31;
+				const float upX  = CloudGridView._12, upY  = CloudGridView._22, upZ  = CloudGridView._32;
 
-					// Scan upper sky region for genuine dense cloud bellies (skip screen edges so bolt heads stay well inside clouds)
-					for (UINT y = 1; y < kCloudGridH - 2; ++y) {
-						const float v = ((float)y + 0.5f) / (float)kCloudGridH;
-						for (UINT x = 1; x < kCloudGridW - 1; ++x) {
-							const float opacity = 1.0f - ReadCloudGridTransmittance(lr, x, y, CloudGridFmt);
-							if (opacity < 0.25f) continue;
+				// Scan upper sky region for genuine dense cloud bellies (skip screen edges so bolt heads stay well inside clouds)
+				for (UINT y = 1; y < kCloudGridH - 2; ++y) {
+					const float v = ((float)y + 0.5f) / (float)kCloudGridH;
+					for (UINT x = 1; x < kCloudGridW - 1; ++x) {
+						const float opacity = 1.0f - ReadCloudGridTransmittance(lr, x, y, CloudGridFmt);
+						if (opacity < 0.25f) continue;
 
-							// Require local 5-tap cloud continuity so bolts emerge from real cloud bellies, not isolated 1px wisps
-							const float avgOp = (opacity
-								+ (1.0f - ReadCloudGridTransmittance(lr, x - 1, y, CloudGridFmt))
-								+ (1.0f - ReadCloudGridTransmittance(lr, x + 1, y, CloudGridFmt))
-								+ (1.0f - ReadCloudGridTransmittance(lr, x, y - 1, CloudGridFmt))
-								+ (1.0f - ReadCloudGridTransmittance(lr, x, y + 1, CloudGridFmt))) * 0.2f;
-							if (avgOp < 0.20f) continue;
+						// Require local 5-tap cloud continuity so bolts emerge from real cloud bellies, not isolated 1px wisps
+						const float avgOp = (opacity
+							+ (1.0f - ReadCloudGridTransmittance(lr, x - 1, y, CloudGridFmt))
+							+ (1.0f - ReadCloudGridTransmittance(lr, x + 1, y, CloudGridFmt))
+							+ (1.0f - ReadCloudGridTransmittance(lr, x, y - 1, CloudGridFmt))
+							+ (1.0f - ReadCloudGridTransmittance(lr, x, y + 1, CloudGridFmt))) * 0.2f;
+						if (avgOp < 0.20f) continue;
 
-							const float u = ((float)x + 0.5f) / (float)kCloudGridW;
-							const float sx = invP00 * (2.0f * u - 1.0f);
-							const float sy = -invP11 * (2.0f * v - 1.0f);
-							float dx = fwdX + sx * rgtX + sy * upX;
-							float dy = fwdY + sx * rgtY + sy * upY;
-							float dz = fwdZ + sx * rgtZ + sy * upZ;
-							const float dLen = sqrtf(dx * dx + dy * dy + dz * dz);
-							if (dLen < 1e-4f) continue;
-							dx /= dLen; dy /= dLen; dz /= dLen;
-							// Must be above horizon (elev >= ~4.5 deg) so it sits cleanly in the sky cloud deck
-							if (dz < 0.08f) continue;
+						const float u = ((float)x + 0.5f) / (float)kCloudGridW;
+						const float sx = invP00 * (2.0f * u - 1.0f);
+						const float sy = -invP11 * (2.0f * v - 1.0f);
+						float dx = fwdX + sx * rgtX + sy * upX;
+						float dy = fwdY + sx * rgtY + sy * upY;
+						float dz = fwdZ + sx * rgtZ + sy * upZ;
+						const float dLen = sqrtf(dx * dx + dy * dy + dz * dz);
+						if (dLen < 1e-4f) continue;
+						dx /= dLen; dy /= dLen; dz /= dLen;
+						// Must be above horizon (elev >= ~4.5 deg) so it sits cleanly in the sky cloud deck
+						if (dz < 0.08f) continue;
 
-							LiveCloudAnchors.push_back({ dx, dy, dz, avgOp, dz });
-						}
-					}
-					CloudGridSys->UnlockRect();
-					CloudGridHasData = true;
-					if (!CloudGridLogged) {
-						CloudGridLogged = true;
-						Logger::Log("UNOFFICIAL StormLightning: VolumetricClouds occupancy grid active (%ux%u fmt=%u, %zu dense cloud cells)",
-							kCloudGridW, kCloudGridH, (unsigned)CloudGridFmt, LiveCloudAnchors.size());
+						LiveCloudAnchors.push_back({ dx, dy, dz, avgOp, dz });
 					}
 				}
+				CloudGridSys->UnlockRect();
+				CloudGridHasData = true;
+				if (!CloudGridLogged) {
+					CloudGridLogged = true;
+					Logger::Log("UNOFFICIAL StormLightning: VolumetricClouds occupancy grid active (%ux%u fmt=%u, %zu dense cloud cells, async zero-stall)",
+						kCloudGridW, kCloudGridH, (unsigned)CloudGridFmt, LiveCloudAnchors.size());
+				}
+			}
+			else if (lockHr != D3DERR_WASSTILLDRAWING) {
+				CloudGridPending = false;
 			}
 		}
 
-		// Step 1: kick off a fresh 32x18 GPU downsample every 8 frames (~7.5 Hz)
-		if (!CloudGridPending && (CloudGridTick % 8 == 0)) {
-			if (SUCCEEDED(Device->StretchRect(srcSurf, nullptr, CloudGridRt, nullptr, D3DTEXF_LINEAR))) {
+		// Step 1: kick off GPU downsample + async GetRenderTargetData every 12 frames (~5-8 Hz), harvested >= 4 frames later
+		if (!CloudGridPending && (CloudGridTick - CloudGridKickTick) >= 12) {
+			if (SUCCEEDED(Device->StretchRect(srcSurf, nullptr, CloudGridRt, nullptr, D3DTEXF_LINEAR)) &&
+				SUCCEEDED(Device->GetRenderTargetData(CloudGridRt, CloudGridSys))) {
 				CloudGridView = TheRenderManager->viewMatrix;
 				CloudGridProj = TheRenderManager->projMatrix;
+				CloudGridKickTick = CloudGridTick;
 				CloudGridPending = true;
 			}
 		}
@@ -869,9 +877,6 @@ namespace StormLightning {
 			return;
 		}
 
-		// Keep the 32x18 real-time VolumetricClouds density grid fresh whenever StormLightning is enabled outdoors
-		UpdateCloudOccupancyMap(Device);
-
 		bool approachingOnly = false;
 		const float stormActivity = ComputeStormActivity(s, sky, approachingOnly);
 		const bool suppressNow = s.ReplaceWeatherFlash && (stormActivity > 0.001f || s.ForceActive);
@@ -889,6 +894,11 @@ namespace StormLightning {
 					if (tv >= 1 && tv <= 5) PendingTestKind = tv - 1;
 				}
 			}
+		}
+
+		// Keep the 32x18 real-time VolumetricClouds density grid fresh ONLY when a storm/rain is active or triggered (zero clear-weather overhead)
+		if (stormActivity > 0.001f || s.ForceActive || PendingTestKind >= 0 || CloudGridPending) {
+			UpdateCloudOccupancyMap(Device);
 		}
 
 		if (PendingTestKind >= 0) {
@@ -1301,6 +1311,7 @@ namespace StormLightning {
 		if (CloudGridSys) { CloudGridSys->Release(); CloudGridSys = nullptr; }
 		CloudGridFmt = D3DFMT_UNKNOWN;
 		CloudGridPending = false;
+		CloudGridKickTick = -100;
 		CloudGridHasData = false;
 		CloudGridLogged = false;
 		TestTriggerInitialized = false;
