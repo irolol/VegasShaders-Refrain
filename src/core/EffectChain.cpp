@@ -363,10 +363,14 @@ void ShaderManager::PreStep_ShadowPasses(ChainContext& ctx) {
 	D3DXHANDLE fusedExtTech = (extShadowPasses && Effects.SunShadows->Effect) ? Effects.SunShadows->TechniqueHandle(fusedExteriorsCache, "ForwardContactShadows") : NULL;
 	const bool extContactNoop = extShadowPasses && Effects.ShadowsExteriors->Constants.ShadowFade.z == 0.0f &&
 		ScreenSpaceShadows::UsedThisFrame() && Effects.ShadowsExteriors->Settings.Exteriors.ForwardShadows &&
-		fusedExtTech != NULL && Effects.SunShadows->Effect->GetTechnique(1) == fusedExtTech && !RtSunShadows::Replacing();
+		fusedExtTech != NULL && Effects.SunShadows->Effect->GetTechnique(1) == fusedExtTech &&
+		!RtSunShadows::Replacing() && !RtSunShadows::WantsShadowBuffer();
 	if ((forwardInterior && !keepDarkening) || extContactNoop) {
 		if (!shadowBufferClear) { Effects.ShadowsExteriors->clearShadowsBuffer(); shadowBufferClear = true; }
-		if (extContactNoop) RtPathTrace::MaskShadowBuffer(Device, Effects.ShadowsExteriors->Textures.ShadowPassSurface);
+		if (extContactNoop) {
+			RtSunShadows::Apply(Device);	// UNOFFICIAL 2026-12-24 FIX: ForwardLookup must still pack TESR_RtSunForward when deferred contact pass is skipped
+			RtPathTrace::MaskShadowBuffer(Device, Effects.ShadowsExteriors->Textures.ShadowPassSurface);
+		}
 	}
 	else if (extShadowPasses || (!GameState.isExterior && Effects.ShadowsInteriors->Enabled)) {
 		shadowBufferClear = false;	// the passes below write it

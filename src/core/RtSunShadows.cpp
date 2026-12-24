@@ -853,6 +853,10 @@ namespace RtSunShadows {
 		return mode1 && forwardCompiled && forwardTexture && (S.debugView == 0 || S.debugView == 15);
 	}
 
+	bool WantsShadowBuffer() {
+		return S.enabled && RtCore::Running() && TheShaderManager->GameState.isExterior && SunShadowsOn() && !ForwardActive();
+	}
+
 	void RegisterForwardTexture() {
 		if (!forwardCompiled || forwardTexture) return;
 		TheTextureManager->InitTexture("TESR_RtSunForward", &forwardTexture, &forwardSurface, TheRenderManager->width, TheRenderManager->height, D3DFMT_G16R16F);
