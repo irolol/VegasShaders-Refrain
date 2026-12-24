@@ -758,7 +758,7 @@ GIDistance = 1500.0
 GIDistanceInterior = 3647.81
 GIGameLamps = true
 GIGrassDenoise = 3
-GIInterleave = 1
+GIInterleave = 2
 GILeafTransmission = 0.0
 GIMovingHistory = 4
 GIOffscreen = 1.0
@@ -827,11 +827,13 @@ Enabled = false
 
 [_Shaders.BloodFluid.Main]
 BMovieMode = false
+BrightnessExterior = 0.7
+BrightnessInterior = 1.0
 DebugView = 0
 DismemberBoost = 1.6
 Distance = 1800.0
 DragSmears = true
-DryTime = 90.0
+DryTime = 180.0
 Footprints = true
 GeyserStrength = 1.0
 Geysers = true
@@ -840,6 +842,9 @@ HideVanillaDecals = false
 LensSplats = true
 Meniscus = 1.0
 PoolVolume = 1.0
+Reflectivity = 1.0
+SheenExterior = 1.0
+SheenInterior = 1.0
 SpreadSpeed = 1.0
 Strength = 1.0
 Viscosity = 1.0
@@ -1752,6 +1757,9 @@ Enabled = false
 [_Shaders.LUT]
 
 [_Shaders.LUT.Main]
+AfterImageAdjustDay = false
+AfterImageAdjustInterior = false
+AfterImageAdjustNight = false
 DayLUT = "neutral_lut.png"
 HDRCompat = true
 InteriorLUT = "neutral_lut.png"
@@ -1760,6 +1768,36 @@ PreTonemapping = false
 Strength = 1.0
 
 [_Shaders.LUT.Status]
+Enabled = false
+
+
+[_Shaders.Lightning]
+
+[_Shaders.Lightning.Main]
+BoltBrightness = 1.5
+BoltThickness = 1.0
+Branching = 1.0
+CloudGlowRadius = 1.0
+CloudGlowStrength = 1.4
+ColorB = 1.0
+ColorG = 0.88
+ColorR = 0.78
+FarWeight = 1.0
+ForceActive = false
+Frequency = 1.0
+GroundPoolStrength = 1.35
+MidWeight = 1.0
+MultiStrikeChance = 0.3
+NearWeight = 0.45
+PlumeChance = 0.4
+RainTransitionStart = 0.05
+ReplaceWeatherFlash = true
+RestrikeChance = 0.75
+SyncToWeatherThunder = true
+TestTrigger = 0
+WorldFlashStrength = 0.85
+
+[_Shaders.Lightning.Status]
 Enabled = false
 
 
@@ -1909,7 +1947,8 @@ MarkShadersVanilla = 0
 MarkShadersVsFrom = 0
 MarkShadersVsTo = 0
 MetalnessScale = 1.0072
-PbrV2 = true
+PbrV2 = false
+PbrV3 = true
 ReflectivityExterior = 1.77
 ReflectivityInterior = 1.0
 Roughness = 1.0
@@ -2105,6 +2144,16 @@ Refraction = 1.0
 SkipHiddenLayers = true
 Speed = 3.0
 VerticalScale = 1.6
+WorldDensity = 1.0
+WorldDistance = 1800.0
+WorldDropSize = 1.0
+WorldOpacity = 0.52
+WorldRefraction = 1.0
+WorldSpace = true
+WorldSpeed = 1.0
+WorldSplashes = 0.55
+WorldStreakLength = 1.0
+WorldWind = 1.0
 
 [_Shaders.Precipitations.Status]
 Enabled = true
@@ -2117,6 +2166,7 @@ DebugView = 0
 LevelOverride = -1.0
 
 [_Shaders.Puddles.Main]
+BounceRadius = 1400.0
 Cavity = 1.802
 Coverage = 0.34
 Darkening = 1.0
@@ -2134,6 +2184,10 @@ Roughness = 0.02
 Size = 150.0
 SlopeFull = 1.0
 SlopeStart = 0.5
+TracedBounce = 1.0
+TracedReflections = 1.0
+TracedReflectionsDay = -1.0
+TracedReflectionsNight = -1.0
 WetRing = 0.5
 
 [_Shaders.Puddles.Status]
@@ -3270,6 +3324,8 @@ HideGameClouds = true
 History = 0.8
 JitterWrap = false
 MaxDistance = 80000.0
+MiddayBrightness = -1.0
+NightBrightness = -1.0
 PhysicalMoonlight = false
 PhysicalShadows = false
 PhysicalSkyLight = true
@@ -3293,6 +3349,7 @@ TowerAnvil = 1.0
 TowerHeight = 5.0
 Towering = 0.0
 Turbulence = 1.53165
+TwilightBrightness = -1.0
 WaterReflections = 1.0
 WeatherSize = 18721.5
 WeatherTint = 0.5
