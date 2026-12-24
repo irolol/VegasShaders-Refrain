@@ -777,7 +777,9 @@ IDirect3DTexture9* AmbientOcclusionEffect::RtDenoisedGI(IDirect3DDevice9* Device
 	const bool roomGiDenoise = RtAmbient::RoomGIIndoors() && RtAmbient::Current.GIDenoiseRoomGI;
 	if ((RtAmbient::SunGIOutdoors() && RtAmbient::Current.GIDenoiseSunGI) || roomGiDenoise) {
 		s.HistoryClamp = 1.5f;
-		s.Kernel = 5;
+		// UNOFFICIAL 2026-12-24 (Refrain 2 GI opt): honor user's DenoiseKernel (3 = 9 taps/pass, ~2.5x cheaper than 5 = 25 taps/pass)
+		// instead of unconditionally forcing Kernel 5 on SunGI/RoomGI, while keeping all 3 guided A-Trous levels intact.
+		s.Kernel = RtAmbient::Current.DenoiseKernel <= 3 ? 3 : 5;
 		s.Iterations = 3;
 		s.ObjectMotion = TheSettingManager->GetSettingI("Main.Main.Quality", "ObjectMotion") != 0;
 		IDirect3DTexture9* lit = TheTextureManager->RenderedTexture;
