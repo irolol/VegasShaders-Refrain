@@ -1666,7 +1666,8 @@ void ReflectionsEffect::RenderPuddleBounce(IDirect3DDevice9* Device) {
 // surroundings).
 bool ReflectionsEffect::PbrWantsCube() const {
 	const PBRShaders* pbr = TheShaderManager->Shaders.PBR;
-	const bool pbrV2 = TheSettingManager && TheSettingManager->GetSettingI("Shaders.PBR.Main", "PbrV2") != 0;
+	const bool pbrV2 = TheSettingManager && (TheSettingManager->GetSettingI("Shaders.PBR.Main", "PbrV3") != 0 ||
+		TheSettingManager->GetSettingI("Shaders.PBR.Main", "PbrV2") != 0);
 	return pbr && pbr->Enabled && (pbr->MetalSettings.CubeReflections > 0.0f || pbr->MetalSettings.EnvCubeReflections > 0.0f || pbrV2);
 }
 

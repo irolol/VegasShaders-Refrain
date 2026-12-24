@@ -859,8 +859,9 @@ namespace DeferredSun {
 			if (sssOn) flags |= 1u << 22u; // UNOFFICIAL 2026-11-26 Bottled Shaders Screen-Space Shadows
 			if (crossFadeActive) flags |= 1u << 23u; // UNOFFICIAL 2026-11-27 SunFadeDeferred in compute
 			if (Vm.on) flags |= 1u << 24u;
-			// UNOFFICIAL 2026-12-01 PBR v2 ([Shaders.PBR.Main] PbrV2, live): kFlagPbrV2.
-			if (TheSettingManager->GetSettingI("Shaders.PBR.Main", "PbrV2") != 0) flags |= 1u << 25u;
+			// UNOFFICIAL 2026-12-01 PBR v2 / 2026-12-24 PBR v3 ([Shaders.PBR.Main] PbrV2 / PbrV3, live): kFlagPbrV2.
+			if (TheSettingManager->GetSettingI("Shaders.PBR.Main", "PbrV3") != 0 ||
+				TheSettingManager->GetSettingI("Shaders.PBR.Main", "PbrV2") != 0) flags |= 1u << 25u;
 		}
 		if (filmTex) flags |= 1u << 27u;	// kFlagWetFilm
 		if (sheenPuddleGate) flags |= 1u << 28u;	// kFlagSheenPuddleGate
@@ -871,6 +872,7 @@ namespace DeferredSun {
 		// UNOFFICIAL 2026-12-18: ObjectMotion reprojection for RtSunForwardLookup so moving/turning 3rd-person actors
 		// (Power Armor, NPCs) sample their own previous-frame RT shadow texels instead of lagging or smearing.
 		UINT flags2 = 0u;
+		if (TheSettingManager->GetSettingI("Shaders.PBR.Main", "PbrV3") != 0) flags2 |= 1u << 1u;	// kFlag2PbrV3
 		IDirect3DBaseTexture9* objMotionTex = (!Vm.on && RtSunCompiled && rtSunTex) ? namedTex("TESR_ObjectMotionBuffer") : nullptr;
 		if (objMotionTex) {
 			auto md = TheShaderManager->FindConstant("TESR_ObjectMotionData");
