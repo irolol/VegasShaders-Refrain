@@ -54,6 +54,7 @@ namespace Paths {
 		MaxQuality,			// VegasShaders.maxquality.toml      (old: NewVegasReloaded.dll.maxquality.toml)
 		MaxQualityUser,		// VegasShaders.maxquality.user.toml (old: NewVegasReloaded.dll.maxquality.user.toml)
 		Materials,			// VegasShaders.materials.txt        (old: NewVegasReloaded.dll.materials.txt)
+		MaterialsUser,		// VegasShaders.materials.user.txt   (old: NewVegasReloaded.dll.materials.user.txt)
 		ImGuiLayout,		// VegasShaders.imgui.ini            (old: NewVegasReloaded.imgui.ini)
 	};
 	const char* NewName(File file);
@@ -74,6 +75,11 @@ namespace Paths {
 	const std::string& GameRoot();
 	std::string PluginsDir();
 	std::string ModuleDir();
+	// Material rule override folders (top-level *.txt loaded A -> Z):
+	// primary = <GameRoot>\Data\VegasShaders\Overrides\ (MO2/Vortex virtualized),
+	// secondary = <GameRoot>\VegasShaders\Overrides\ (manual/non-MO2 drop-ins).
+	std::string OverridesDir();
+	std::string GameOverridesDir();
 
 	// The legacy settings file of the original New Vegas Reloaded keeps its name; it is only ever read.
 	constexpr const char* LegacyConfigFile = "NewVegasReloaded.dll.config";

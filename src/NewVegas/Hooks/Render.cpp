@@ -53,6 +53,7 @@
 #include "../../core/PassSort.h"	// UNOFFICIAL 2026-11-14 PassSort (test only): pass 0xFC sorted by mesh before the main list (FD-BATCH-DESIGN.md iv)
 #include "../../core/MergeCopies.h"	// UNOFFICIAL 2026-11-14 MergeCopies (test only): pass 0xFC copies as one instanced draw (FD-MERGE-RESULTS.md)
 #include "../../core/GpuDrivenWorld.h"	// UNOFFICIAL 2026-12-03 GpuDrivenWorld: hybrid Vulkan bindless + vkCmdDrawIndexedIndirectCount static world renderer
+#include "../../core/GpuWorldEligibility.h"
 #include "../../core/AssetBank.h"	// UNOFFICIAL 2026-12-06 1.10-assetbank: 64-bit Vulkan asset & memory server client
 #include "../../core/OuterRingLod.h"	// UNOFFICIAL 2026-12-06 1.10-assetbank: static outer-ring LOD manager
 #include "../../core/TextureOffload.h"	// UNOFFICIAL 2026-12-06 1.10-assetbank: opt-in 4K static world texture proxy offload
@@ -1909,6 +1910,10 @@ namespace MaterialRulesDraw {
 	// Phase 3: 2048-slot per-frame direct-mapped front cache in front of ByTexture.
 	struct TexMatchSlot { const NiSourceTexture* tex; unsigned frame; UInt32 gen; MaterialRules::MatchResult match; };
 	static TexMatchSlot TexMatchCache[2048] = {};
+	// Direct-mapped per-frame front cache for per-mesh rules (zero allocs per draw when mesh rules exist).
+	// rule: -1 = no mesh rule matched, 0 = explicit "default", >0 = matched class index.
+	struct MeshMatchSlot { const NiGeometry* geo; const NiSourceTexture* tex; unsigned frame; UInt32 gen; int rule; };
+	static MeshMatchSlot MeshMatchCache[1024] = {};
 	static UInt32 TexMatchGen = 1u;
 	static size_t ByTextureCap = 4096;	// UNOFFICIAL 2026-11-12: ByTexture is bounded (CapTextureLookup above)
 	static unsigned ByTextureCleared = ~0u;
@@ -1917,6 +1922,7 @@ namespace MaterialRulesDraw {
 	static float Current[12] = {};
 	static bool Active = false;		// Current holds a rule's values (sent; resent after each bind)
 	static std::unordered_map<std::string, MaterialRules::Rule> LiveOverrides;
+	static std::unordered_map<std::string, MaterialRules::Rule> LiveMeshOverrides;
 
 	static std::string NormalizedDiffuseOf(NiGeometry* geometry, const NiSourceTexture** outDiffuse = nullptr) {
 		if (!geometry) return {};
@@ -1933,21 +1939,121 @@ namespace MaterialRulesDraw {
 	}
 
 	static const MaterialRules::Rule* LiveOverrideOf(NiGeometry* geometry) {
-		if (LiveOverrides.empty() || !geometry) return nullptr;
+		if ((LiveOverrides.empty() && LiveMeshOverrides.empty()) || !geometry) return nullptr;
 		const std::string norm = NormalizedDiffuseOf(geometry);
 		if (norm.empty()) return nullptr;
-		auto it = LiveOverrides.find(norm);
-		return it != LiveOverrides.end() ? &it->second : nullptr;
+		if (!LiveMeshOverrides.empty() && geometry->m_pcName && geometry->m_pcName[0]) {
+			const std::string normMesh = MaterialRules::NormalizeMeshName(geometry->m_pcName);
+			if (!normMesh.empty()) {
+				auto mit = LiveMeshOverrides.find(MaterialRules::MakeMeshKey(normMesh, norm));
+				if (mit == LiveMeshOverrides.end())
+					mit = LiveMeshOverrides.find(MaterialRules::MakeMeshKey(normMesh, "*"));
+				if (mit != LiveMeshOverrides.end()) return &mit->second;
+			}
+		}
+		if (!LiveOverrides.empty()) {
+			auto it = LiveOverrides.find(norm);
+			if (it != LiveOverrides.end()) return &it->second;
+		}
+		return nullptr;
 	}
 
 	static void InvalidateCaches() {
 		ByTexture.clear();
-		if (++TexMatchGen == 0u) { memset(TexMatchCache, 0, sizeof(TexMatchCache)); TexMatchGen = 1u; }
+		if (++TexMatchGen == 0u) {
+			memset(TexMatchCache, 0, sizeof(TexMatchCache));
+			memset(MeshMatchCache, 0, sizeof(MeshMatchCache));
+			TexMatchGen = 1u;
+		}
 		ByMeshName.clear();
 		LoggedMatches.clear();
 		Active = false;
 		MaterialRules::BumpMaterialRevision();
 		GpuDrivenWorld::InvalidateMaterialCache();
+	}
+
+	static std::vector<MaterialEditorBridge::LoadedOverrideFile> LoadedOverrides;
+
+	static int CountErrorLines(const std::string& errs) {
+		int n = 0;
+		for (char c : errs) if (c == '\n') ++n;
+		return n;
+	}
+
+	static void LoadOverrideDirectory(const std::string& dirPath, const char* labelPrefix) {
+		WIN32_FIND_DATAA fd = {};
+		const HANDLE h = FindFirstFileA((dirPath + "*").c_str(), &fd);
+		if (h == INVALID_HANDLE_VALUE) return;
+		std::vector<std::string> names;
+		do {
+			if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+			const std::string fn = fd.cFileName;
+			if (fn.size() < 5 || _stricmp(fn.c_str() + fn.size() - 4, ".txt") != 0) continue;
+			// Never accidentally re-load base/user master filenames if someone copied them into Overrides.
+			if (_stricmp(fn.c_str(), "VegasShaders.materials.txt") == 0 ||
+			    _stricmp(fn.c_str(), "VegasShaders.materials.user.txt") == 0 ||
+			    _stricmp(fn.c_str(), "NewVegasReloaded.dll.materials.txt") == 0 ||
+			    _stricmp(fn.c_str(), "NewVegasReloaded.dll.materials.user.txt") == 0) {
+				continue;
+			}
+			names.push_back(fn);
+		} while (FindNextFileA(h, &fd));
+		FindClose(h);
+		if (names.empty()) return;
+
+		// Deterministic A -> Z case-insensitive sort so Z... always overrides A... regardless of NTFS/USVFS order.
+		std::sort(names.begin(), names.end(), [](const std::string& a, const std::string& b) {
+			return _stricmp(a.c_str(), b.c_str()) < 0;
+		});
+
+		for (const std::string& fn : names) {
+			const std::string full = dirPath + fn;
+			std::ifstream in(full, std::ios::binary);
+			if (!in) continue;
+			std::stringstream ss;
+			ss << in.rdbuf();
+			std::string errs;
+			int added = 0;
+			const std::string label = std::string(labelPrefix) + fn;
+			if (!Table.Append(ss.str(), errs, label, &added)) {
+				Logger::Log("MaterialRules: lines skipped in %s:\n%s", full.c_str(), errs.c_str());
+			}
+			LoadedOverrides.push_back({ label, full, added, CountErrorLines(errs) });
+		}
+	}
+
+	static void LoadOverlaysAndUser() {
+		LoadedOverrides.clear();
+		// Priority order (least -> most):
+		//   1. VegasShaders.materials.txt (base, already loaded)
+		//   2. Data\VegasShaders\Overrides\*.txt (A -> Z, MO2/Vortex virtualized mod overrides)
+		//   3. <GameRoot>\VegasShaders\Overrides\*.txt (A -> Z, optional non-MO2 drop-ins)
+		//   4. VegasShaders.materials.user.txt (player's in-game Material Editor / Paint Mode saves)
+		LoadOverrideDirectory(Paths::OverridesDir(), "Overrides\\");
+		const std::string gameOvr = Paths::GameOverridesDir();
+		if (_stricmp(gameOvr.c_str(), Paths::OverridesDir().c_str()) != 0) {
+			LoadOverrideDirectory(gameOvr, "GameOverrides\\");
+		}
+		if (!LoadedOverrides.empty()) {
+			std::string summary;
+			for (size_t i = 0; i < LoadedOverrides.size(); ++i) {
+				if (i) summary += ", ";
+				summary += LoadedOverrides[i].label + "(" + std::to_string(LoadedOverrides[i].ruleCount) + ")";
+			}
+			Logger::Log("MaterialRules: applied %zu override file(s) [A->Z]: %s", LoadedOverrides.size(), summary.c_str());
+		}
+
+		const std::string userPath = Paths::ReadPath(Paths::ModuleDir(), Paths::File::MaterialsUser);
+		std::ifstream userFile(userPath, std::ios::binary);
+		if (!userFile) return;
+		std::stringstream userText;
+		userText << userFile.rdbuf();
+		std::string userErrors;
+		int userAdded = 0;
+		if (!Table.Append(userText.str(), userErrors, "VegasShaders.materials.user.txt", &userAdded))
+			Logger::Log("MaterialRules: lines skipped in %s:\n%s", userPath.c_str(), userErrors.c_str());
+		Logger::Log("MaterialRules: applied user overrides from %s (%d rules; %d total classes, %zu mesh rules).",
+			userPath.c_str(), userAdded, Table.Count() - 1, Table.MeshRuleCount());
 	}
 
 	static void ReloadFromDisk() {
@@ -1957,16 +2063,18 @@ namespace MaterialRulesDraw {
 		std::ifstream file(path, std::ios::binary);
 		if (!file) {
 			Table = MaterialRules::Table();
+			LoadOverlaysAndUser();
 			InvalidateCaches();
-			Logger::Log("MaterialRules: %s not found on reload, rules cleared.", path);
+			Logger::Log("MaterialRules: %s not found on reload, base rules cleared.", path);
 			return;
 		}
 		std::stringstream text;
 		text << file.rdbuf();
 		std::string errors;
-		if (!Table.Load(text.str(), errors)) Logger::Log("MaterialRules: lines skipped in %s:\n%s", path, errors.c_str());
+		if (!Table.Load(text.str(), errors, "VegasShaders.materials.txt")) Logger::Log("MaterialRules: lines skipped in %s:\n%s", path, errors.c_str());
+		LoadOverlaysAndUser();
 		InvalidateCaches();
-		Logger::Log("MaterialRules: reloaded %d classes from %s.", Table.Count() - 1, path);
+		Logger::Log("MaterialRules: reloaded %d classes from %s (+ %zu override file(s)).", Table.Count() - 1, path, LoadedOverrides.size());
 	}
 
 	static void Load() {
@@ -1977,12 +2085,17 @@ namespace MaterialRulesDraw {
 		const std::string pathText = Paths::ReadPath(Paths::ModuleDir(), Paths::File::Materials);
 		const char* path = pathText.c_str();
 		std::ifstream file(path, std::ios::binary);
-		if (!file) { Logger::Log("MaterialRules: %s not found, no rules.", path); return; }
+		if (!file) {
+			Logger::Log("MaterialRules: %s not found, no base rules.", path);
+			LoadOverlaysAndUser();
+			return;
+		}
 		std::stringstream text;
 		text << file.rdbuf();
 		std::string errors;
-		if (!Table.Load(text.str(), errors)) Logger::Log("MaterialRules: lines skipped in %s:\n%s", path, errors.c_str());
+		if (!Table.Load(text.str(), errors, "VegasShaders.materials.txt")) Logger::Log("MaterialRules: lines skipped in %s:\n%s", path, errors.c_str());
 		Logger::Log("MaterialRules: %d classes read from %s.", Table.Count() - 1, path);
+		LoadOverlaysAndUser();
 	}
 
 	// UNOFFICIAL 2026-11-30 LeanHooks (engine-cpu-2x): lean = the key looked up through MeshNameProbe, a string kept for it (assign
@@ -2010,6 +2123,29 @@ namespace MaterialRulesDraw {
 		const NiSourceTexture* diffuse = lighting->ppTextures[0] ? lighting->ppTextures[0][0] : nullptr;
 		if (!diffuse || !diffuse->ddsPath1 || !diffuse->ddsPath1[0]) return 0;
 		const unsigned frame = TheFrameRateManager ? TheFrameRateManager->FrameNumber : 0;
+		if (Table.HasMeshRules()) {
+			const UInt32 mIdx = ((UInt32)((((uintptr_t)geometry >> 4) ^ ((uintptr_t)diffuse >> 3)) * 2654435761u)) >> 22;
+			MeshMatchSlot& mslot = MeshMatchCache[mIdx];
+			int cachedMesh = -2;
+			if (mslot.geo == geometry && mslot.tex == diffuse && mslot.frame == frame && mslot.gen == TexMatchGen) {
+				cachedMesh = mslot.rule;
+			} else {
+				int mr = 0;
+				cachedMesh = (Table.MightMatchMesh(geometry->m_pcName) && Table.MatchMesh(MaterialRules::Normalize(diffuse->ddsPath1), geometry->m_pcName, mr)) ? mr : -1;
+				mslot = { geometry, diffuse, frame, TexMatchGen, cachedMesh };
+			}
+			if (cachedMesh >= 0) {
+				if (log && cachedMesh > 0) {
+					const std::string& className = Table.Get(cachedMesh).Name;
+					std::string logKey(geometry->m_pcName ? geometry->m_pcName : "");
+					logKey += '|'; logKey += diffuse->ddsPath1; logKey += '|'; logKey += className;
+					if (LoggedMatches.size() >= 2048) LoggedMatches.clear();
+					if (LoggedMatches.insert(std::move(logKey)).second)
+						Logger::Log("[MaterialRules] %s (mesh:%s, mesh-rule) -> %s", diffuse->ddsPath1, geometry->m_pcName ? geometry->m_pcName : "", className.c_str());
+				}
+				return cachedMesh;
+			}
+		}
 		TexMatchSlot& tslot = TexMatchCache[((UInt32)(((uintptr_t)diffuse >> 4) * 2654435761u)) >> 21];
 		MaterialRules::MatchResult pathMatch;
 		if (tslot.tex == diffuse && tslot.frame == frame && tslot.gen == TexMatchGen) {
@@ -2091,7 +2227,7 @@ namespace MaterialRulesDraw {
 		if (!geometry) return 0;
 		if (!Loaded) Load();
 		if (const MaterialRules::Rule* live = LiveOverrideOf(geometry))
-			return MaterialRules::SssModelId(live->Sss);
+			return live->Name == "default" ? 0 : MaterialRules::SssModelId(live->Sss);
 		int rule;
 		if (LeanHooks::On && ruleHint >= 0) {
 			rule = ruleHint;
@@ -2121,7 +2257,7 @@ namespace MaterialRulesDraw {
 			0.0f, 0.0f, 0.0f, 1.0f,
 			-1.0f, -1.0f, pbr->MaterialRough.z, 0.0f,
 			0.0f, 0.0f, 0.0f, 0.0f };
-		const MaterialRules::Rule* resolvedRule = live ? live : (index ? &Table.Get(index) : nullptr);
+		const MaterialRules::Rule* resolvedRule = live ? (live->Name == "default" ? nullptr : live) : (index ? &Table.Get(index) : nullptr);
 		if (resolvedRule) {
 			const MaterialRules::Rule& rule = *resolvedRule;
 			const bool metal = pbr->MaterialRulesSettings.MetalOn && rule.Metal != MaterialRules::MetalOff;
@@ -2157,7 +2293,7 @@ bool RtMaterialRuleOf(NiGeometry* geometry, float* roughness, float* metal) {
 	if (!MaterialRulesDraw::Loaded) MaterialRulesDraw::Load();
 	const MaterialRules::Rule* live = geometry ? MaterialRulesDraw::LiveOverrideOf(geometry) : nullptr;
 	const int index = (!live && geometry) ? MaterialRulesDraw::RuleFor(geometry, false) : 0;
-	if (!live && !index) return false;
+	if ((live && live->Name == "default") || (!live && !index)) return false;
 	const MaterialRules::Rule& rule = live ? *live : MaterialRulesDraw::Table.Get(index);
 	if (rule.RoughMin >= 0.0f && rule.RoughMax >= 0.0f) *roughness = 0.5f * (rule.RoughMin + rule.RoughMax);
 	if (rule.Metal == MaterialRules::MetalFull) *metal = rule.Strength;
@@ -2170,7 +2306,7 @@ bool RtMaterialRuleOf(NiGeometry* geometry, float* roughness, float* metal) {
 const char* RtMaterialClassOf(NiGeometry* geometry) {
 	if (!MaterialRulesDraw::Loaded) MaterialRulesDraw::Load();
 	if (const MaterialRules::Rule* live = geometry ? MaterialRulesDraw::LiveOverrideOf(geometry) : nullptr)
-		return live->Name.c_str();
+		return live->Name == "default" ? "" : live->Name.c_str();
 	const int index = geometry ? MaterialRulesDraw::RuleFor(geometry, false) : 0;
 	return index ? MaterialRulesDraw::Table.Get(index).Name.c_str() : "";
 }
@@ -3430,26 +3566,65 @@ static MaterialResolver::GlobalSettings CurrentMaterialGlobals() {
 }
 
 namespace MaterialEditorBridge {
-	bool QueryRule(const std::string& normPath, const char* meshName, MaterialRules::Rule& outRule, bool& outIsFileRule, bool& outHasLiveOverride, const MaterialRules::MeshSignals* signals) {
-		outIsFileRule = false;
-		outHasLiveOverride = false;
+	bool QueryRuleDetailed(const std::string& normPath, const char* meshName, RuleMatchInfo& outInfo, const MaterialRules::MeshSignals* signals) {
+		outInfo = RuleMatchInfo();
 		if (!MaterialRulesDraw::Loaded) MaterialRulesDraw::Load();
 		if (normPath.empty()) {
-			outRule = MaterialRules::Rule();
+			outInfo.rule = MaterialRules::Rule();
+			outInfo.rule.Name = "default";
+			outInfo.matchDesc = "no texture";
 			return false;
 		}
 		MaterialResolver::SurfaceInput in = {};
 		in.table = &MaterialRulesDraw::Table;
 		in.liveOverrides = &MaterialRulesDraw::LiveOverrides;
+		in.liveMeshOverrides = &MaterialRulesDraw::LiveMeshOverrides;
 		in.normDiffuse = normPath;
 		in.signals = signals ? *signals : MaterialRules::MeshSignals{};
 		in.signals.MeshName = meshName ? meshName : "";
 		if (!signals) in.signals.HasSpecular = true;
 		const MaterialResolver::ResolvedMaterial res = MaterialResolver::ResolveSurface(CurrentMaterialGlobals(), in);
-		outIsFileRule = res.isExactFileRule;
-		outHasLiveOverride = res.hasLiveOverride;
-		outRule = res.rule;
+		outInfo.isFileRule = res.isExactFileRule;
+		outInfo.isMeshRule = res.isMeshRule;
+		outInfo.hasLiveOverride = res.hasLiveOverride;
+		outInfo.rule = res.rule;
+		if (outInfo.rule.Name.empty()) outInfo.rule.Name = "default";
+		if (res.hasLiveOverride) {
+			outInfo.kind = res.isMeshRule ? MaterialRules::MatchKind::MeshExact : MaterialRules::MatchKind::Exact;
+			outInfo.matchDesc = res.isMeshRule ? "live preview (mesh + texture)" : "live preview (texture)";
+		} else {
+			int tracedRule = 0;
+			outInfo.matchDesc = MaterialRulesDraw::Table.DescribeMatch(normPath, in.signals, &tracedRule, &outInfo.kind);
+		}
 		return res.hasLiveOverride || res.ruleIndex > 0;
+	}
+
+	bool QueryRule(const std::string& normPath, const char* meshName, MaterialRules::Rule& outRule, bool& outIsFileRule, bool& outHasLiveOverride, const MaterialRules::MeshSignals* signals) {
+		RuleMatchInfo info;
+		const bool ok = QueryRuleDetailed(normPath, meshName, info, signals);
+		outRule = info.rule;
+		outIsFileRule = info.isFileRule;
+		outHasLiveOverride = info.hasLiveOverride;
+		return ok;
+	}
+
+	std::vector<MaterialRules::Rule> ListMaterialClasses() {
+		if (!MaterialRulesDraw::Loaded) MaterialRulesDraw::Load();
+		return MaterialRulesDraw::Table.AllRules();
+	}
+
+	bool FindClassRule(const std::string& className, MaterialRules::Rule& outRule) {
+		if (!MaterialRulesDraw::Loaded) MaterialRulesDraw::Load();
+		std::string low = className;
+		for (char& c : low) c = (char)tolower((unsigned char)c);
+		if (low == "default") {
+			outRule = MaterialRulesDraw::Table.Get(0);
+			return true;
+		}
+		const int idx = MaterialRulesDraw::Table.FindClass(low.c_str());
+		if (idx <= 0) return false;
+		outRule = MaterialRulesDraw::Table.Get(idx);
+		return true;
 	}
 
 	void SetLiveRuleOverride(const std::string& normPath, const MaterialRules::Rule& rule) {
@@ -3463,9 +3638,22 @@ namespace MaterialEditorBridge {
 			MaterialRulesDraw::InvalidateCaches();
 	}
 
+	void SetLiveMeshRuleOverride(const std::string& normMesh, const std::string& normPath, const MaterialRules::Rule& rule) {
+		if (normMesh.empty() || normPath.empty()) return;
+		MaterialRulesDraw::LiveMeshOverrides[MaterialRules::MakeMeshKey(normMesh, normPath)] = rule;
+		MaterialRulesDraw::InvalidateCaches();
+	}
+
+	void ClearLiveMeshRuleOverride(const std::string& normMesh, const std::string& normPath) {
+		if (normMesh.empty() || normPath.empty()) return;
+		if (MaterialRulesDraw::LiveMeshOverrides.erase(MaterialRules::MakeMeshKey(normMesh, normPath)))
+			MaterialRulesDraw::InvalidateCaches();
+	}
+
 	void ClearAllLiveRuleOverrides() {
-		if (MaterialRulesDraw::LiveOverrides.empty()) return;
+		if (MaterialRulesDraw::LiveOverrides.empty() && MaterialRulesDraw::LiveMeshOverrides.empty()) return;
 		MaterialRulesDraw::LiveOverrides.clear();
+		MaterialRulesDraw::LiveMeshOverrides.clear();
 		MaterialRulesDraw::InvalidateCaches();
 	}
 
@@ -3540,6 +3728,19 @@ namespace MaterialEditorBridge {
 		if (attrs != INVALID_FILE_ATTRIBUTES && !(attrs & FILE_ATTRIBUTE_DIRECTORY))
 			return readPath;
 		return Paths::WritePath(Paths::ModuleDir(), Paths::File::Materials);
+	}
+
+	std::string UserMaterialsFilePath() {
+		return Paths::WritePath(Paths::ModuleDir(), Paths::File::MaterialsUser);
+	}
+
+	std::string OverridesDirPath() {
+		return Paths::OverridesDir();
+	}
+
+	std::vector<LoadedOverrideFile> ListLoadedOverrideFiles() {
+		if (!MaterialRulesDraw::Loaded) MaterialRulesDraw::Load();
+		return MaterialRulesDraw::LoadedOverrides;
 	}
 
 	bool IsRmaosCompiled() {
@@ -3825,18 +4026,26 @@ namespace GrassFirst {
 	static void NoteRtGrass(void* pass, UInt32 passId) {
 		if (passId > kSplitLastId || ShaderSplit::CurrentContext != ShaderSplit::World || !RtCore::GrassWanted()) return;
 		NiGeometry* geometry = pass ? *(NiGeometry**)pass : nullptr;
-		TallGrassShader* shader = TallGrassShader::GetShader();
-		if (!geometry || !geometry->geomData || !shader || !shader->pInstanceData || !shader->ucInstanceCount) return;
+		if (!geometry || !geometry->geomData) return;
+		const NiPoint4* instData = nullptr;
+		UInt32 instCount = 0u;
+		if (!TryReadTallGrassGroup(geometry, instData, instCount)) {
+			TallGrassShader* shader = TallGrassShader::GetShader();
+			if (!shader || !shader->pInstanceData || !shader->ucInstanceCount) return;
+			instData = shader->pInstanceData;
+			instCount = (UInt32)shader->ucInstanceCount;
+		}
+		if (!instData || instCount == 0u) return;
 		float scale[4] = {};
 		if (FAILED(TheRenderManager->device->GetVertexShaderConstantF(2, scale, 1))) return;
 		NiDX9RenderState* state = TheRenderManager->renderState;
 		const UINT vpm = NewGrass::GetModel(geometry).VertsPerModel;
-		UINT rtTufts = (std::min)((UINT)shader->ucInstanceCount, (UINT)NewGrass::kTufts);
+		UINT rtTufts = (std::min)((UINT)instCount, (UINT)NewGrass::kTufts);
 		if (vpm > 0u && geometry->geomData->m_usVertices >= vpm) {
 			const UINT byVerts = (UINT)geometry->geomData->m_usVertices / vpm;
 			if (byVerts > 0u && rtTufts > byVerts) rtTufts = byVerts;
 		}
-		RtCore::NoteGrass(geometry, state->GetTexture(0), (const float*)shader->pInstanceData, rtTufts,
+		RtCore::NoteGrass(geometry, state->GetTexture(0), (const float*)instData, rtTufts,
 			vpm, scale, state->GetRenderState(D3DRS_ALPHAREF));
 	}
 
@@ -4688,6 +4897,30 @@ namespace GrassFirst {
 		if (ShaderSplit::CurrentContext == ShaderSplit::World && GpuDrivenWorld::ShouldSkipPass(pass)) {
 			if (MainListProf::InBatches) MainListProf::SkippedSum++;
 			return;
+		}
+		// Must cull BEFORE BSBatchRenderer::RenderPassImmediately (0x00B994F0) calls BeginPass + SetShadersHook
+		// and ShadowLightShader::DisableNonVolatileConstantsForPass; skipping inside RenderPassStandardHook (0x00B98E80)
+		// leaves non-volatile constants never-uploaded and then disabled for the entire rest of the 0x248/0x95 batch.
+		if (ShaderSplit::CurrentContext == ShaderSplit::World) {
+			const PointShadowForward::RenderPassView* rpv = (const PointShadowForward::RenderPassView*)pass;
+			if (rpv && rpv->geometry && rpv->geometry->m_pcName && TheRenderManager) {
+				const uint8_t* hud = *reinterpret_cast<const uint8_t* const*>(0x011D96C0u);
+				const bool scoped = (hud != nullptr) && (hud[0x1FCu] != 0u);
+				const bool inVats = (*reinterpret_cast<const uint32_t*>(0x011F2250u + 0x08u) != 0u);
+				const bool allowCull = (InterfaceManager != nullptr) && (InterfaceManager->currentMode == 1) && !scoped && !inVats;
+				if (allowCull) {
+					const D3DXVECTOR4& cam = TheRenderManager->CameraPosition;
+					const NiPoint3& gp = rpv->geometry->m_worldTransform.pos;
+					const float dx = gp.x - cam.x;
+					const float dy = gp.y - cam.y;
+					const float dz = gp.z - cam.z;
+					const float distSq = dx * dx + dy * dy + dz * dz;
+					if (GpuWorldEligibility::IsDistantFacialSubPartCullable(rpv->geometry->m_pcName, distSq, true)) {
+						if (MainListProf::InBatches) MainListProf::SkippedSum++;
+						return;
+					}
+				}
+			}
 		}
 		if (MainListProf::InBatches) MainListProf::DrawnSum++;
 		// UNOFFICIAL 2026-10-28 (native D3D9): the runtime puts its own device-table entries back; the main list's draw hooks are put in
@@ -6100,6 +6333,7 @@ static void GpuWorldQueryMaterial(NiGeometry* geometry, const NiSourceTexture* d
 	MaterialResolver::SurfaceInput in = {};
 	in.table = &MaterialRulesDraw::Table;
 	in.liveOverrides = &MaterialRulesDraw::LiveOverrides;
+	in.liveMeshOverrides = &MaterialRulesDraw::LiveMeshOverrides;
 	in.normDiffuse = (diffuse && diffuse->ddsPath1 && diffuse->ddsPath1[0]) ? MaterialRules::Normalize(diffuse->ddsPath1) : std::string();
 	in.rmaosReady = (out.rmaosTex != nullptr);
 	in.hasCoatTex = (out.coatTex != nullptr);
@@ -6458,6 +6692,55 @@ static bool IsWaterDepthPassOutsideFrustum(NiGeometry* geo) {
 	return false;
 }
 
+// Preserve masked EnvMap / LiveCube detail on first-person weapons authored with SF_SPECULAR=0 and SF_ENVIRONMENT_MAPPING=1
+// (no _rmaos map): their base pass has no METAL/SPECULAR bit in GBufferV2 and holds all steel wear/scratches in the _s env mask.
+// Suppress ReplaceForward (c36.x) and WithMetal dimming (c34.x) during their 0x244-0x24B env-map pass so EnvTemplate renders intact.
+struct Spec0EnvWeaponScope {
+	IDirect3DDevice9* device = nullptr;
+	PBRShaders* pbr = nullptr;
+	bool active = false;
+	float savedReplaceX = 0.0f;
+	float savedMetalX = 0.0f;
+
+	static bool EnvPsBound() {
+		const char* name = ShaderRecordPixel::Current ? ShaderRecordPixel::Current->Name : nullptr;
+		return name && (!strcmp(name, "SLS2057.pso") || !strcmp(name, "SLS2058.pso"));
+	}
+
+	Spec0EnvWeaponScope(const PointShadowForward::RenderPassView* pass, IDirect3DDevice9* dev) : device(dev) {
+		if (!dev || ShaderSplit::CurrentContext != ShaderSplit::FirstPerson || !pass || !pass->geometry) return;
+		if (pass->passEnum < 0x244 || pass->passEnum > 0x24B) return;
+		if (RmaosDraw::ThisDraw) return;
+		if (!IsFirstPersonWeaponGeometry(pass->geometry)) return;
+		BSShaderProperty* prop = (BSShaderProperty*)pass->geometry->GetProperty(NiProperty::PropertyType::kType_Shade);
+		if (!prop) return;
+		const UInt32 flags = EyeMesh::Flags(prop);
+		if ((flags & BSShaderProperty::Specular) != 0u) return;
+		if ((flags & (1u << BSSP_ENVIRONMENT_MAPPING)) == 0u) return;
+		if ((flags & ((1u << BSSP_EYE_ENVIRONMENT_MAPPING) | (1u << BSSP_WINDOW_ENVIRONMENT_MAPPING))) != 0u) return;
+		active = true;
+		savedReplaceX = ReflMaterial::ForwardReplace[0];
+		ReflMaterial::ForwardReplace[0] = 0.0f;
+		if (EnvPsBound()) dev->SetPixelShaderConstantF(36, ReflMaterial::ForwardReplace, 1);
+		pbr = TheShaderManager ? TheShaderManager->Shaders.PBR : nullptr;
+		if (pbr) {
+			savedMetalX = pbr->Constants.Metal.x;
+			pbr->Constants.Metal.x = 0.0f;
+			dev->SetPixelShaderConstantF(34, (const float*)&pbr->Constants.Metal, 1);
+		}
+	}
+
+	~Spec0EnvWeaponScope() {
+		if (!active || !device) return;
+		ReflMaterial::ForwardReplace[0] = savedReplaceX;
+		if (EnvPsBound()) device->SetPixelShaderConstantF(36, ReflMaterial::ForwardReplace, 1);
+		if (pbr) {
+			pbr->Constants.Metal.x = savedMetalX;
+			device->SetPixelShaderConstantF(34, (const float*)&pbr->Constants.Metal, 1);
+		}
+	}
+};
+
 void __cdecl RenderPassStandardHook(void* Pass, UInt32 Arg2, UInt32 Arg3, UInt32 Arg4) {
 	HookTimer::Scope _htStd(HookTimer::kRenderPassStandardHook);
 	OnePassDepth::HookSeen = true;
@@ -6651,6 +6934,7 @@ void __cdecl RenderPassStandardHook(void* Pass, UInt32 Arg2, UInt32 Arg3, UInt32
 			}
 		}
 		{
+			Spec0EnvWeaponScope spec0EnvWeapon((const PointShadowForward::RenderPassView*)Pass, TheRenderManager->device);
 			HookTimer::ExcludeScope _htVanilla(_htStd);
 			if (MergeCopies::InList) MergeCopies::Entry(Pass, Arg2, Arg3, Arg4, RenderPassStandard);
 			else RenderPassStandard(Pass, Arg2, Arg3, Arg4);
@@ -6753,6 +7037,7 @@ void __cdecl RenderPassSkinnedHook(void* Pass, UInt32 Arg2, UInt32 Arg3, UInt32 
 	if (DeferredRenderer::SwappedFrom) RmaosDraw::AfterBind();
 	if (DeepProbe::CensusActive()) DeepProbe::NoteDraw(((const PointShadowForward::RenderPassView*)Pass)->geometry, true, (int)ShaderSplit::CurrentContext);
 	{
+		Spec0EnvWeaponScope spec0EnvWeapon((const PointShadowForward::RenderPassView*)Pass, TheRenderManager->device);
 		HookTimer::ExcludeScope _htVanilla(_htSkin);
 		RenderPassSkinned(Pass, Arg2, Arg3, Arg4);
 	}
@@ -8236,6 +8521,7 @@ void __cdecl ProcessImageSpaceShadersHook(NiDX9Renderer* Renderer, BSRenderedTex
 		SettingShots::Land::OnPicture(device, outputSurface);	// UNOFFICIAL 2026-10-30, test only: 'landflicker' (before Capture, which may end the shot)
 		ParityTest::Capture(ParityTest::Final, outputSurface);	// UNOFFICIAL 2026-11-14, test only: the parity self-test's 'final' point
 		SettingShots::Capture(outputSurface);	// UNOFFICIAL, test only
+		LiveStudioBridge::TickPreHud(device, outputSurface);	// UNOFFICIAL 2026-12-26: Live Engine Studio pre-HUD/G-buffer capture & anomaly watch
 #endif
 		ReShadeIntegration::RenderEffects(outputSurface);	// UNOFFICIAL: with ReShade loaded, its effects here (before the HUD) on NVR's depth
 		// UNOFFICIAL 2026-12-26 DLSS 4 Frame Generation: capture finished pre-HUD (post-ReShadeBeforeHUD) scene color so HUDLess matches Backbuffer 1:1 on non-HUD pixels.
@@ -8323,6 +8609,7 @@ void __fastcall RenderInterfaceHook(void* apThis, void*, void* apCuller, bool ab
 	ImGuiManager::Render();
 #if NVR_TEST_TOOLS
 	SettingShots::CaptureMenu();	// UNOFFICIAL 2026-10-19, test only: 'menu' shots (the menu drawn on the picture)
+	LiveStudioBridge::TickPostImGui(dev);	// UNOFFICIAL 2026-12-26: Live Engine Studio post-ImGui final capture
 #endif
 }
 

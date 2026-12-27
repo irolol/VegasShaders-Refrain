@@ -8,6 +8,7 @@
 #include <cstring>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 // UNOFFICIAL material rules (docs/MATERIAL-RULES-PLAN.md): per-texture settings for the object shaders' PBR guess, picked
@@ -22,10 +23,11 @@
 //   folder   <prefix> <class> [final|fallback] longest prefix wins; "final" decides before keywords, "fallback" yields to keywords, specific folders, pathwords, and live mesh signals
 //   keyword  <word> <class> [not=<a>,<b>] the file name contains <word> and none of the not= words
 //   pathword <word> <class> [not=<a>,<b>] a folder segment in the texture path contains <word> and none of the not= words
-//   file     <path> <class>               one texture, before everything else
+//   file     <path> <class>               one texture, before everything else (except mesh)
+//   mesh     <meshName> <path|*> <class>  one mesh+texture pair (or wildcard * for any texture on that mesh), highest priority; quote names with spaces
 //   strip    <prefix>                     a folder level to look through: "strip textures\nvdlc01" makes
 //                                         textures\nvdlc01\clutter\x.dds match as textures\clutter\x.dds
-// Order: file, final folder, keyword, folder, pathword, fallback folder, else no rule (today's look). The class "default" is no rule too.
+// Order: mesh, file, final folder, keyword, folder, pathword, fallback folder, else no rule (today's look). The class "default" is no rule too.
 namespace MaterialRules {
 
 	inline std::atomic<uint32_t> gMaterialRevision{ 1u };
@@ -40,13 +42,14 @@ namespace MaterialRules {
 	};
 
 	enum class MatchKind : int {
-		Exact = 0,     // file <path>
-		Final = 1,     // folder <prefix> <class> final
-		Keyword = 2,   // keyword <word> <class>
-		Folder = 3,    // folder <prefix> <class>
-		PathWord = 4,  // pathword <word> <class> (matches directory segments before last '\')
-		Fallback = 5,  // folder <prefix> <class> fallback (broad top-level bucket)
-		None = 6       // default (rule 0)
+		MeshExact = 0, // mesh <meshName> <path|*> <class>
+		Exact = 1,     // file <path>
+		Final = 2,     // folder <prefix> <class> final
+		Keyword = 3,   // keyword <word> <class>
+		Folder = 4,    // folder <prefix> <class>
+		PathWord = 5,  // pathword <word> <class> (matches directory segments before last '\')
+		Fallback = 6,  // folder <prefix> <class> fallback (broad top-level bucket)
+		None = 7       // default (rule 0)
 	};
 
 	struct MatchResult {
@@ -124,16 +127,84 @@ namespace MaterialRules {
 		return p;
 	}
 
+	// Normalizes a NiGeometry mesh name for case-insensitive matching ("  Receiver:0 \r\n" -> "receiver:0").
+	inline std::string NormalizeMeshName(const char* name) {
+		if (!name || !name[0]) return {};
+		std::string out;
+		out.reserve(strlen(name));
+		for (const char* p = name; *p; ++p) {
+			const unsigned char c = (unsigned char)*p;
+			out.push_back(c < 32u ? ' ' : (char)tolower(c));
+		}
+		size_t first = 0;
+		while (first < out.size() && out[first] == ' ') ++first;
+		size_t last = out.size();
+		while (last > first && out[last - 1] == ' ') --last;
+		return out.substr(first, last - first);
+	}
+
+	inline std::string MakeMeshKey(const std::string& normMesh, const std::string& normDiffuse) {
+		std::string k;
+		k.reserve(normMesh.size() + 1u + normDiffuse.size());
+		k += normMesh;
+		k.push_back('|');
+		k += normDiffuse;
+		return k;
+	}
+
+	// Quotes a token when writing materials.txt / materials.user.txt if it contains whitespace, quotes, or '#'.
+	// Uses "" for a literal quote so Windows backslashes (including trailing '\' on folder paths) are always literal.
+	inline std::string QuoteToken(const std::string& s) {
+		bool needQuote = s.empty();
+		for (unsigned char c : s) {
+			if (isspace(c) || c == '"' || c == '#') { needQuote = true; break; }
+		}
+		if (!needQuote) return s;
+		std::string out = "\"";
+		for (char c : s) {
+			if (c == '"') out += "\"\"";
+			else out.push_back(c);
+		}
+		out.push_back('"');
+		return out;
+	}
+
 	class Table {
 	public:
 		// Rule 0 is "no rule": Match returns 0 for anything the table does not cover.
-		Table() { Rules.push_back(Rule()); Rules[0].Name = "default"; BuildNameFlags(); }
+		Table() {
+			Rules.push_back(Rule());
+			Rules[0].Name = "default";
+			RuleSources.push_back(0u);
+			Sources.push_back(std::string()); // SourceId 0 = unspecified
+			BuildNameFlags();
+		}
 
 		// Returns false and fills Errors (one line each) for lines it could not read; good lines are kept.
-		bool Load(const std::string& text, std::string& errors) {
+		bool Load(const std::string& text, std::string& errors, const std::string& sourceLabel = "", int* outRulesAdded = nullptr) {
 			*this = Table();
+			return Append(text, errors, sourceLabel, outRulesAdded);
+		}
+
+		// Loads additional classes/rules on top of the current table (used for Overrides\*.txt and VegasShaders.materials.user.txt).
+		// Each Append call increments the priority layer so later files (A -> Z -> user.txt) override earlier ones cleanly.
+		bool Append(const std::string& text, std::string& errors, const std::string& sourceLabel = "", int* outRulesAdded = nullptr) {
+			const uint16_t layer = NextLayer++;
+			uint16_t srcId = 0u;
+			if (!sourceLabel.empty()) {
+				Sources.push_back(sourceLabel);
+				srcId = (uint16_t)(Sources.size() - 1u);
+			}
 			bool ok = true;
+			int added = 0;
 			size_t start = 0;
+			// Strip leading UTF-8 BOM (EF BB BF) so Notepad-saved override files parse line 1 cleanly.
+			if (text.size() >= 3 &&
+			    (unsigned char)text[0] == 0xEF &&
+			    (unsigned char)text[1] == 0xBB &&
+			    (unsigned char)text[2] == 0xBF) {
+				start = 3;
+			}
 			int lineNumber = 0;
 			while (start <= text.size()) {
 				size_t end = text.find('\n', start);
@@ -141,20 +212,29 @@ namespace MaterialRules {
 				std::string line = text.substr(start, end - start);
 				start = end + 1;
 				++lineNumber;
-				const size_t hash = line.find('#');
-				if (hash != std::string::npos) line.erase(hash);
 				std::vector<std::string> words = Split(line);
-				if (words.empty()) continue;
+				if (words.empty()) {
+					if (end == text.size()) break;
+					continue;
+				}
 				std::string error;
-				if (!ReadLine(words, error)) {
+				if (!ReadLine(words, layer, srcId, error)) {
 					ok = false;
 					char head[32];
 					snprintf(head, sizeof(head), "line %d: ", lineNumber);
 					errors += head + error + "\n";
+				} else {
+					++added;
 				}
 				if (end == text.size()) break;
 			}
-			std::stable_sort(Folders.begin(), Folders.end(), [](const Prefix& a, const Prefix& b) { return a.Path.size() > b.Path.size(); });
+			if (outRulesAdded) *outRulesAdded = added;
+			std::stable_sort(Folders.begin(), Folders.end(), [](const Prefix& a, const Prefix& b) {
+				if (a.Path.size() != b.Path.size()) return a.Path.size() > b.Path.size();
+				return a.Layer > b.Layer;
+			});
+			std::stable_sort(Keywords.begin(), Keywords.end(), [](const Word& a, const Word& b) { return a.Layer > b.Layer; });
+			std::stable_sort(PathWords.begin(), PathWords.end(), [](const Word& a, const Word& b) { return a.Layer > b.Layer; });
 			ClassGlass = FindClass("glass");
 			ClassEnvMetal = FindClass("envmetal");
 			ClassPaintedMetal = FindClass("paintedmetal");
@@ -216,6 +296,55 @@ namespace MaterialRules {
 			return MatchAfterStrips(path);
 		}
 
+		bool HasMeshRules() const { return !Meshes.empty(); }
+		size_t MeshRuleCount() const { return Meshes.size(); }
+
+		// Fast pre-check so the hot render loop avoids normalizing diffuse paths when a mesh name has no rule.
+		bool MightMatchMesh(const char* meshName) const {
+			if (Meshes.empty() || !meshName || !meshName[0]) return false;
+			const std::string normMesh = NormalizeMeshName(meshName);
+			return !normMesh.empty() && MeshRuleNames.find(normMesh) != MeshRuleNames.end();
+		}
+
+		// Highest-priority per-mesh rule match: returns true if a mesh+<path> or mesh+* rule matched (outRule may be 0 for explicit "default").
+		bool MatchMesh(const std::string& normPath, const char* meshName, int& outRule, bool* outWildcard = nullptr, uint16_t* outSourceId = nullptr) const {
+			if (Meshes.empty() || !meshName || !meshName[0]) return false;
+			const std::string normMesh = NormalizeMeshName(meshName);
+			if (normMesh.empty() || MeshRuleNames.find(normMesh) == MeshRuleNames.end()) return false;
+			if (!normPath.empty()) {
+				const std::string k = MakeMeshKey(normMesh, normPath);
+				auto it = Meshes.find(k);
+				if (it != Meshes.end()) {
+					outRule = it->second;
+					if (outWildcard) *outWildcard = false;
+					if (outSourceId) {
+						auto sit = MeshSources.find(k);
+						*outSourceId = (sit != MeshSources.end()) ? sit->second : 0u;
+					}
+					return true;
+				}
+			}
+			const std::string wk = MakeMeshKey(normMesh, "*");
+			auto anyIt = Meshes.find(wk);
+			if (anyIt != Meshes.end()) {
+				outRule = anyIt->second;
+				if (outWildcard) *outWildcard = true;
+				if (outSourceId) {
+					auto sit = MeshSources.find(wk);
+					*outSourceId = (sit != MeshSources.end()) ? sit->second : 0u;
+				}
+				return true;
+			}
+			return false;
+		}
+
+		MatchResult MatchDetailedWithMesh(const std::string& normPath, const char* meshName) const {
+			int meshRule = 0;
+			if (MatchMesh(normPath, meshName, meshRule))
+				return { meshRule, MatchKind::MeshExact };
+			return MatchDetailed(normPath);
+		}
+
 		// The rule for a normalised path (Normalize).
 		int Match(const std::string& path) const { return MatchDetailed(path).Rule; }
 
@@ -239,7 +368,7 @@ namespace MaterialRules {
 				if (reasonOut) *reasonOut = reason;
 				return rule;
 			};
-			if (base.Kind == MatchKind::Final || sig.IsFaceGen || sig.IsHair || sig.IsEyeEnv || sig.IsDecal)
+			if (base.Kind == MatchKind::MeshExact || base.Kind == MatchKind::Exact || base.Kind == MatchKind::Final || sig.IsFaceGen || sig.IsHair || sig.IsEyeEnv || sig.IsDecal)
 				return ret(base.Rule, nullptr);
 			// Only BSSP_REFRACTION identifies dedicated glass by flag alone; FNV stamps BSSP_WINDOW_ENVIRONMENT_MAPPING
 			// across entire merged building and corridor facades whose panes are masked by _m/alpha (glass textures match by name).
@@ -285,19 +414,73 @@ namespace MaterialRules {
 		}
 
 		int Resolve(const std::string& path, const MeshSignals& sig, const char** reasonOut = nullptr) const {
-			return RefineWithMesh(MatchDetailed(path), sig, reasonOut);
+			return RefineWithMesh(MatchDetailedWithMesh(path, sig.MeshName), sig, reasonOut);
+		}
+
+		const std::string& SourceName(uint16_t srcId) const {
+			static const std::string kEmpty;
+			return (srcId < Sources.size()) ? Sources[srcId] : kEmpty;
+		}
+
+		// Human-readable trace of why a surface resolved to its class (for Material Editor inspector HUD).
+		std::string DescribeMatch(const std::string& normPath, const MeshSignals& sig, int* outRule = nullptr, MatchKind* outKind = nullptr) const {
+			std::string trace;
+			MatchResult base = { 0, MatchKind::None };
+			uint16_t matchSrcId = 0u;
+			int meshRule = 0;
+			bool meshWild = false;
+			if (MatchMesh(normPath, sig.MeshName, meshRule, &meshWild, &matchSrcId)) {
+				base = { meshRule, MatchKind::MeshExact };
+				trace = meshWild ? "mesh rule (any texture)" : "mesh rule (exact mesh + texture)";
+			} else {
+				base = MatchDetailedTrace(normPath, trace, &matchSrcId);
+			}
+			const char* signalReason = nullptr;
+			const int finalRule = RefineWithMesh(base, sig, &signalReason);
+			if (outRule) *outRule = finalRule;
+			if (outKind) *outKind = base.Kind;
+
+			std::string out;
+			if (signalReason) {
+				if (trace.empty() || base.Kind == MatchKind::None) out = std::string("mesh signal (") + signalReason + ")";
+				else out = trace + " -> mesh signal (" + signalReason + ")";
+			} else {
+				out = trace.empty() ? "no rule (default)" : trace;
+			}
+
+			// Append source provenance for override/user files so multi-file conflicts are transparent in Paint Mode.
+			const std::string& mSrc = SourceName(matchSrcId);
+			if (!mSrc.empty() && mSrc != "VegasShaders.materials.txt") {
+				out += " [" + mSrc + "]";
+			}
+			if (finalRule > 0 && (size_t)finalRule < RuleSources.size()) {
+				const uint16_t cSrcId = RuleSources[(size_t)finalRule];
+				const std::string& cSrc = SourceName(cSrcId);
+				if (!cSrc.empty() && cSrc != "VegasShaders.materials.txt" && cSrc != mSrc) {
+					out += " (class: " + cSrc + ")";
+				}
+			}
+			return out;
 		}
 
 		const Rule& Get(int index) const { return Rules[index >= 0 && index < (int)Rules.size() ? index : 0]; }
+		const std::vector<Rule>& AllRules() const { return Rules; }
 		int Count() const { return (int)Rules.size(); }
-		bool Empty() const { return Files.empty() && Folders.empty() && Keywords.empty() && PathWords.empty(); }
+		bool Empty() const { return Meshes.empty() && Files.empty() && Folders.empty() && Keywords.empty() && PathWords.empty(); }
 
 	private:
-		struct Prefix { std::string Path; int RuleIndex; bool Final; bool Fallback; };
-		struct Word { std::string Text; std::vector<std::string> Not; int RuleIndex; };
+		struct Prefix { std::string Path; int RuleIndex; bool Final; bool Fallback; uint16_t Layer = 0; uint16_t SourceId = 0; };
+		struct Word { std::string Text; std::vector<std::string> Not; int RuleIndex; uint16_t Layer = 0; uint16_t SourceId = 0; };
 
+		uint16_t								NextLayer = 0u;
+		std::vector<std::string>				Sources;
 		std::vector<Rule>						Rules;
+		std::vector<uint16_t>					RuleSources;
+		std::unordered_map<std::string, int>	Meshes;
+		std::unordered_map<std::string, uint16_t> MeshSources;
+		std::unordered_set<std::string>			MeshRuleNames;
 		std::unordered_map<std::string, int>	Files;
+		std::unordered_map<std::string, uint16_t> FileSources;
 		std::vector<Prefix>						Folders;
 		std::vector<Word>						Keywords;
 		std::vector<Word>						PathWords;
@@ -319,36 +502,113 @@ namespace MaterialRules {
 		}
 		unsigned char NameFlagsOf(int index) const { return NameFlags[index >= 0 && index < (int)NameFlags.size() ? index : 0]; }
 
-		static int MatchWordList(const char* text, const std::vector<Word>& words) {
+		static int MatchWordList(const char* text, const std::vector<Word>& words, const Word** outWord = nullptr) {
 			for (const Word& k : words) {
 				if (!strstr(text, k.Text.c_str())) continue;
 				bool excluded = false;
 				for (const std::string& n : k.Not) if (strstr(text, n.c_str())) { excluded = true; break; }
-				if (!excluded) return k.RuleIndex;
+				if (!excluded) {
+					if (outWord) *outWord = &k;
+					return k.RuleIndex;
+				}
 			}
 			return 0;
 		}
 
-		MatchResult MatchStrippedDetailed(const std::string& path) const {
+		MatchResult MatchStrippedDetailed(const std::string& path, std::string* outTrace = nullptr, uint16_t* outSourceId = nullptr) const {
 			for (const Prefix& f : Folders)
-				if (f.Final && path.compare(0, f.Path.size(), f.Path) == 0) return { f.RuleIndex, MatchKind::Final };
+				if (f.Final && path.compare(0, f.Path.size(), f.Path) == 0) {
+					if (outTrace) *outTrace = "final folder (" + f.Path + ")";
+					if (outSourceId) *outSourceId = f.SourceId;
+					return { f.RuleIndex, MatchKind::Final };
+				}
 			const size_t slash = path.rfind('\\');
 			const char* name = path.c_str() + (slash == std::string::npos ? 0 : slash + 1);
-			if (const int kw = MatchWordList(name, Keywords))
+			const Word* hitWord = nullptr;
+			if (const int kw = MatchWordList(name, Keywords, &hitWord)) {
+				if (outTrace && hitWord) *outTrace = "keyword (\"" + hitWord->Text + "\")";
+				if (outSourceId && hitWord) *outSourceId = hitWord->SourceId;
 				return { kw, MatchKind::Keyword };
+			}
 			for (const Prefix& f : Folders)
-				if (!f.Final && !f.Fallback && path.compare(0, f.Path.size(), f.Path) == 0) return { f.RuleIndex, MatchKind::Folder };
+				if (!f.Final && !f.Fallback && path.compare(0, f.Path.size(), f.Path) == 0) {
+					if (outTrace) *outTrace = "folder (" + f.Path + ")";
+					if (outSourceId) *outSourceId = f.SourceId;
+					return { f.RuleIndex, MatchKind::Folder };
+				}
 			if (!PathWords.empty() && slash != std::string::npos) {
 				const size_t start = path.compare(0, 9, "textures\\") == 0 ? 9 : 0;
 				if (slash + 1 > start) {
 					const std::string dirPortion = path.substr(start, slash + 1 - start);
-					if (const int pw = MatchWordList(dirPortion.c_str(), PathWords))
+					hitWord = nullptr;
+					if (const int pw = MatchWordList(dirPortion.c_str(), PathWords, &hitWord)) {
+						if (outTrace && hitWord) *outTrace = "pathword (\"" + hitWord->Text + "\")";
+						if (outSourceId && hitWord) *outSourceId = hitWord->SourceId;
 						return { pw, MatchKind::PathWord };
+					}
 				}
 			}
 			for (const Prefix& f : Folders)
-				if (f.Fallback && path.compare(0, f.Path.size(), f.Path) == 0) return { f.RuleIndex, MatchKind::Fallback };
+				if (f.Fallback && path.compare(0, f.Path.size(), f.Path) == 0) {
+					if (outTrace) *outTrace = "fallback folder (" + f.Path + ")";
+					if (outSourceId) *outSourceId = f.SourceId;
+					return { f.RuleIndex, MatchKind::Fallback };
+				}
+			if (outTrace) *outTrace = "no rule (default)";
+			if (outSourceId) *outSourceId = 0u;
 			return { 0, MatchKind::None };
+		}
+
+		uint16_t FileSourceOf(const std::string& key) const {
+			auto it = FileSources.find(key);
+			return it != FileSources.end() ? it->second : 0u;
+		}
+
+		MatchResult MatchAfterStripsTrace(const std::string& path, std::string& outTrace, uint16_t* outSourceId = nullptr) const {
+			if (path.size() > 9 && path.compare(0, 9, "textures\\") == 0) {
+				const size_t slash1 = path.find('\\', 9);
+				if (slash1 != std::string::npos && !IsCanonicalRoot(path.data() + 9, slash1 - 9)) {
+					size_t segStart = slash1 + 1;
+					while (segStart < path.size()) {
+						const size_t segEnd = path.find('\\', segStart);
+						if (segEnd == std::string::npos) break;
+						if (IsCanonicalRoot(path.data() + segStart, segEnd - segStart)) {
+							const std::string trimmed = "textures\\" + path.substr(segStart);
+							auto exactTrimmed = Files.find(trimmed);
+							if (exactTrimmed != Files.end()) {
+								outTrace = "file rule (trimmed path)";
+								if (outSourceId) *outSourceId = FileSourceOf(trimmed);
+								return { exactTrimmed->second, MatchKind::Exact };
+							}
+							return MatchStrippedDetailed(trimmed, &outTrace, outSourceId);
+						}
+						segStart = segEnd + 1;
+					}
+				}
+			}
+			return MatchStrippedDetailed(path, &outTrace, outSourceId);
+		}
+
+		MatchResult MatchDetailedTrace(const std::string& path, std::string& outTrace, uint16_t* outSourceId = nullptr) const {
+			auto exact = Files.find(path);
+			if (exact != Files.end()) {
+				outTrace = "file rule (exact texture)";
+				if (outSourceId) *outSourceId = FileSourceOf(path);
+				return { exact->second, MatchKind::Exact };
+			}
+			for (const std::string& s : Strips) {
+				if (path.size() > s.size() && path.compare(0, s.size(), s) == 0) {
+					const std::string stripped = "textures\\" + path.substr(s.size());
+					auto exactStripped = Files.find(stripped);
+					if (exactStripped != Files.end()) {
+						outTrace = "file rule (stripped path)";
+						if (outSourceId) *outSourceId = FileSourceOf(stripped);
+						return { exactStripped->second, MatchKind::Exact };
+					}
+					return MatchAfterStripsTrace(stripped, outTrace, outSourceId);
+				}
+			}
+			return MatchAfterStripsTrace(path, outTrace, outSourceId);
 		}
 
 		static std::vector<std::string> Split(const std::string& line) {
@@ -356,10 +616,28 @@ namespace MaterialRules {
 			size_t i = 0;
 			while (i < line.size()) {
 				while (i < line.size() && isspace((unsigned char)line[i])) ++i;
-				size_t j = i;
-				while (j < line.size() && !isspace((unsigned char)line[j])) ++j;
-				if (j > i) words.push_back(line.substr(i, j - i));
-				i = j;
+				if (i >= line.size() || line[i] == '#') break;
+				if (line[i] == '"') {
+					++i;
+					std::string tok;
+					while (i < line.size()) {
+						if (line[i] == '"' && i + 1 < line.size() && line[i + 1] == '"') {
+							tok.push_back('"');
+							i += 2;
+						} else if (line[i] == '"') {
+							++i;
+							break;
+						} else {
+							tok.push_back(line[i++]);
+						}
+					}
+					words.push_back(std::move(tok));
+				} else {
+					size_t j = i;
+					while (j < line.size() && !isspace((unsigned char)line[j]) && line[j] != '#') ++j;
+					if (j > i) words.push_back(line.substr(i, j - i));
+					i = j;
+				}
 			}
 			return words;
 		}
@@ -380,13 +658,16 @@ namespace MaterialRules {
 			return end && end != s.c_str() && *end == 0;
 		}
 
-		bool ReadLine(const std::vector<std::string>& words, std::string& error) {
+		bool ReadLine(const std::vector<std::string>& words, uint16_t layer, uint16_t srcId, std::string& error) {
 			const std::string kind = Lower(words[0]);
 			if (kind == "class") {
 				if (words.size() < 2) { error = "class without a name"; return false; }
-				Rule rule;
-				rule.Name = Lower(words[1]);
-				if (rule.Name == "default") { error = "\"default\" is the built-in no-rule class"; return false; }
+				const std::string cname = Lower(words[1]);
+				if (cname == "default") { error = "\"default\" is the built-in no-rule class"; return false; }
+				// Partial class merging: redefining an existing class starts from its current properties so 1-key overrides work cleanly.
+				const int existing = Find(cname);
+				Rule rule = (existing >= 0) ? Rules[existing] : Rule();
+				rule.Name = cname;
 				bool explicitSss = false;
 				for (size_t i = 2; i < words.size(); ++i) {
 					const std::string w = Lower(words[i]);
@@ -441,17 +722,36 @@ namespace MaterialRules {
 					rule.RoughMin = std::clamp(rule.RoughMin, 0.02f, 1.0f);
 					rule.RoughMax = std::clamp(rule.RoughMax, rule.RoughMin, 1.0f);
 				}
-				if (!explicitSss) rule.Sss = InferSssFromClass(rule.Name);
-				const int existing = Find(rule.Name);
-				if (existing >= 0) Rules[existing] = rule;
-				else Rules.push_back(rule);
+				if (existing < 0 && !explicitSss) rule.Sss = InferSssFromClass(rule.Name);
+				if (existing >= 0) {
+					Rules[existing] = rule;
+					RuleSources[existing] = srcId;
+				} else {
+					Rules.push_back(rule);
+					RuleSources.push_back(srcId);
+				}
 				return true;
 			}
 			if (kind == "strip") {
 				if (words.size() != 2) { error = "strip takes one folder"; return false; }
 				std::string p = Normalize(words[1].c_str());
 				if (p.back() != '\\') p += '\\';
-				Strips.push_back(p);
+				if (std::find(Strips.begin(), Strips.end(), p) == Strips.end()) Strips.push_back(p);
+				return true;
+			}
+			if (kind == "mesh") {
+				if (words.size() != 4) { error = "mesh expects: mesh <meshName> <path|*> <class>"; return false; }
+				const std::string normMesh = NormalizeMeshName(words[1].c_str());
+				if (normMesh.empty()) { error = "mesh without a mesh name"; return false; }
+				const std::string texTok = (words[2] == "*") ? std::string("*") : Normalize(words[2].c_str());
+				const std::string className = Lower(words[3]);
+				const int rule = className == "default" ? 0 : Find(className);
+				if (rule < 0) { error = "unknown class " + className + " (define it with a class line first)"; return false; }
+				const std::string mkey = MakeMeshKey(normMesh, texTok);
+				Meshes[mkey] = rule;
+				if (srcId) MeshSources[mkey] = srcId;
+				else MeshSources.erase(mkey);
+				MeshRuleNames.insert(normMesh);
 				return true;
 			}
 			if (kind == "folder" || kind == "keyword" || kind == "pathword" || kind == "file") {
@@ -461,7 +761,10 @@ namespace MaterialRules {
 				if (rule < 0) { error = "unknown class " + className + " (define it with a class line first)"; return false; }
 				if (kind == "file") {
 					if (words.size() > 3) { error = "file takes no options"; return false; }
-					Files[Normalize(words[1].c_str())] = rule;
+					const std::string fkey = Normalize(words[1].c_str());
+					Files[fkey] = rule;
+					if (srcId) FileSources[fkey] = srcId;
+					else FileSources.erase(fkey);
 					return true;
 				}
 				if (kind == "folder") {
@@ -474,12 +777,21 @@ namespace MaterialRules {
 						else if (opt == "fallback") fallback = true;
 						else { error = "unknown folder option " + words[i]; return false; }
 					}
-					Folders.push_back({ p, rule, final, final ? false : fallback });
+					const Prefix entry = { p, rule, final, final ? false : fallback, layer, srcId };
+					for (Prefix& existing : Folders) {
+						if (existing.Path == p) {
+							existing = entry;
+							return true;
+						}
+					}
+					Folders.push_back(entry);
 					return true;
 				}
 				Word k;
 				k.Text = Lower(words[1]);
 				k.RuleIndex = rule;
+				k.Layer = layer;
+				k.SourceId = srcId;
 				for (size_t i = 3; i < words.size(); ++i) {
 					const std::string w = Lower(words[i]);
 					if (w.compare(0, 4, "not=") != 0) { error = "unknown " + kind + " option " + w; return false; }
@@ -492,8 +804,14 @@ namespace MaterialRules {
 						s = e + 1;
 					}
 				}
-				if (kind == "pathword") PathWords.push_back(std::move(k));
-				else Keywords.push_back(std::move(k));
+				auto& dstList = (kind == "pathword") ? PathWords : Keywords;
+				for (Word& existing : dstList) {
+					if (existing.Text == k.Text && (existing.Not == k.Not || k.Layer > existing.Layer)) {
+						existing = std::move(k);
+						return true;
+					}
+				}
+				dstList.push_back(std::move(k));
 				return true;
 			}
 			error = "unknown line type " + words[0];

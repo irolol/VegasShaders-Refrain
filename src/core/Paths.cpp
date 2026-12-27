@@ -68,6 +68,7 @@ namespace {
 		{ "VegasShaders.maxquality.toml", "NewVegasReloaded.dll.maxquality.toml" },
 		{ "VegasShaders.maxquality.user.toml", "NewVegasReloaded.dll.maxquality.user.toml" },
 		{ "VegasShaders.materials.txt", "NewVegasReloaded.dll.materials.txt" },
+		{ "VegasShaders.materials.user.txt", "NewVegasReloaded.dll.materials.user.txt" },
 		{ "VegasShaders.imgui.ini", "NewVegasReloaded.imgui.ini" },
 	};
 }
@@ -84,6 +85,8 @@ const std::string& GameRoot() {
 }
 
 std::string PluginsDir() { return GameRoot() + "\\Data\\NVSE\\Plugins\\"; }
+std::string OverridesDir() { return GameRoot() + "\\" + DataRoot() + "Overrides\\"; }
+std::string GameOverridesDir() { return GameRoot() + "\\VegasShaders\\Overrides\\"; }
 
 std::string ModuleDir() {
 	HMODULE self = nullptr;

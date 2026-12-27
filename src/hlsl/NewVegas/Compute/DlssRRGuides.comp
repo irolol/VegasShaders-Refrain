@@ -85,7 +85,7 @@ layout(push_constant) uniform Push {
 // Experimental fork (Wave 3): register-only 6-dot analytical fit to RayEngine's 16x16 exact split-sum GGX table
 // (replaces kReflectanceTable[512] dynamic array to eliminate local-memory spills while keeping 0.01 demodulation floor).
 vec3 EnvBRDFApprox(vec3 f0, float roughness, float NdotV) {
-    const vec2 ab = SplitSumGGX(NdotV, roughness);
+    const vec2 ab = SplitSumGGX(roughness, NdotV);
     return max(f0 * ab.x + ab.y, vec3(0.01));
 }
 

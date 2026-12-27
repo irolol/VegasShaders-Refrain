@@ -598,6 +598,10 @@ namespace ScreenshotSave {
 		WIN32_FILE_ATTRIBUTE_DATA info = {};
 		return GetFileAttributesExA(path.c_str(), GetFileExInfoStandard, &info) ? info.nFileSizeLow : 0ul;
 	}
+
+	static void ShowHudMessage(const char* msg) {
+		if (InterfaceManager) InterfaceManager->ShowMessage(msg);
+	}
 }
 
 void RenderManager::CheckAndTakeScreenShot(IDirect3DSurface9* RenderTarget, bool HDR) {
@@ -639,7 +643,7 @@ void RenderManager::CheckAndTakeScreenShot(IDirect3DSurface9* RenderTarget, bool
 		strcpy_s(LastScreenshotName, stamp + 1);
 	}
 	const char* name = stamp + 1;
-	if (!RenderTarget) { Logger::Log("[WARNING] SCREENSHOT not taken: no picture to save"); InterfaceManager->ShowMessage("Screenshot failed: see the Vegas Shaders log"); return; }
+	if (!RenderTarget) { Logger::Log("[WARNING] SCREENSHOT not taken: no picture to save"); ScreenshotSave::ShowHudMessage("Screenshot failed: see the Vegas Shaders log"); return; }
 
 	if (!HDR) {
 		std::vector<UInt32> pixels;
@@ -668,8 +672,8 @@ void RenderManager::CheckAndTakeScreenShot(IDirect3DSurface9* RenderTarget, bool
 				char message[160];
 				if (SUCCEEDED(pngHr) && pngSize > 0) {
 					Logger::Log("SCREENSHOT saved: %s (%lu bytes, own PNG writer, in %s)", png.c_str(), pngSize, place.shownAs);
-					if (p == 0) InterfaceManager->ShowMessage("Screenshot taken!");
-					else { sprintf_s(message, "Screenshot saved to %s", place.shownAs); InterfaceManager->ShowMessage(message); }
+					if (p == 0) ScreenshotSave::ShowHudMessage("Screenshot taken!");
+					else { sprintf_s(message, "Screenshot saved to %s", place.shownAs); ScreenshotSave::ShowHudMessage(message); }
 					return;
 				}
 				DeleteFileA(png.c_str());
@@ -677,7 +681,7 @@ void RenderManager::CheckAndTakeScreenShot(IDirect3DSurface9* RenderTarget, bool
 				if (ScreenshotSave::WriteBmp(bmp, w, h, pixels)) {
 					Logger::Log("SCREENSHOT saved: %s (%lu bytes, BMP fallback, in %s)", bmp.c_str(), ScreenshotSave::FileSize(bmp), place.shownAs);
 					sprintf_s(message, "Screenshot saved as .bmp to %s", place.shownAs);
-					InterfaceManager->ShowMessage(message);
+					ScreenshotSave::ShowHudMessage(message);
 					return;
 				}
 				DeleteFileA(bmp.c_str());
@@ -687,15 +691,15 @@ void RenderManager::CheckAndTakeScreenShot(IDirect3DSurface9* RenderTarget, bool
 		}
 	}
 
-	if (gamePathTooLong) { InterfaceManager->ShowMessage("Screenshot failed: see the Vegas Shaders log"); return; }
+	if (gamePathTooLong) { ScreenshotSave::ShowHudMessage("Screenshot failed: see the Vegas Shaders log"); return; }
 	const HRESULT hr = D3DXSaveSurfaceToFileA(filePath.c_str(), HDR ? D3DXIFF_HDR : D3DXIFF_PNG, RenderTarget, NULL, NULL);
 	const unsigned long size = ScreenshotSave::FileSize(filePath);
 	if (SUCCEEDED(hr) && size > 0) {
 		Logger::Log("SCREENSHOT saved: Screenshots\\%s%s (%lu bytes, D3DX writer)", name, HDR ? ".hdr" : ".png", size);
-		InterfaceManager->ShowMessage("Screenshot taken!");
+		ScreenshotSave::ShowHudMessage("Screenshot taken!");
 	} else {
 		Logger::Log("[WARNING] SCREENSHOT save failed: D3DX writer result 0x%08lX, file size %lu", (unsigned long)hr, size);
-		InterfaceManager->ShowMessage("Screenshot failed: see the Vegas Shaders log");
+		ScreenshotSave::ShowHudMessage("Screenshot failed: see the Vegas Shaders log");
 	}
 }
 

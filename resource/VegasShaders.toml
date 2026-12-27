@@ -514,6 +514,8 @@ CachedDistantShadows = true
 CheapReflections = false
 CheapUnderwaterTerrain = false
 FXAA = false
+FarActorShadowDist = 3000.0
+FarMoverShadowInterval = 2
 GodRaysLowRes = false
 LampShadowMoveTolerance = 0.0
 NearCascadeInterval = 1
@@ -552,7 +554,6 @@ RemoveUnderwater = false
 
 [_Main.Menu.Developer]
 AdvancedSettings = true
-ArtistMode = false
 DeveloperOptions = true
 InternalTools = false
 PathTracingNotes = true
@@ -640,12 +641,12 @@ Enabled = false
 
 [_Shaders.AmbientLight.Main]
 AlbedoBuffer = false
-AlbedoFallbackCap = 0.028481
-AmbientFloor = 0.085443
-AmbientFloorInterior = 0.281646
+AlbedoFallbackCap = 0.0699011
+AmbientFloor = 0.0664557
+AmbientFloorInterior = 0.287975
 AmbientFloorNight = -1.0
-AmbientReplace = 0.787342
-AmbientReplaceInterior = 0.775316
+AmbientReplace = 0.477848
+AmbientReplaceInterior = 0.825953
 AmbientReplaceNight = -1.0
 BlurRadius = 1.95836
 BrightnessFade = 0.0
@@ -655,7 +656,7 @@ ComputeGIStrength = 20.0
 ComputeGITest = 0
 ComputeGIThickness = 20.0
 ComputeGIThinOcclusion = false
-DarkestOcclusion = 0.214937
+DarkestOcclusion = 0.123392
 DebugGIExposure = 0.01
 DebugView = 0
 DrawDistance = 50000.0
@@ -664,14 +665,14 @@ ExteriorBalance = true
 GIGrassBlur = true
 GISingleHistory = true
 GridBlocking = 0.101266
-GridBounce = 6.83549
-GridCellSize = 800.0
-GridColour = 0.566791
+GridBounce = 1.51899
+GridCellSize = 600.633
+GridColour = 0.737342
 GridFine = true
-GridLamps = 9.87171
-GridScreenStrength = 10.0794
-GridSpread = 0.406593
-GridSteps = 5
+GridLamps = 11.1375
+GridScreenStrength = 10.0793
+GridSpread = 0.166133
+GridSteps = 3
 GridWallMemory = true
 HorizonBias = 1.0
 InteriorBalance = true
@@ -682,11 +683,11 @@ MinReachTexels = 1.0
 NoEdgeOutline = true
 NormalSmoothing = 36
 NormalSmoothingWorld = 0.0
-OcclusionStrength = 2.52451
+OcclusionStrength = 1.67938
 Radius = 406.813
 RoomGI = false
 SlimPrep = true
-SunGI = false
+SunGI = true
 Temporal = true
 TemporalJitterFix = true
 
@@ -759,7 +760,7 @@ GIDistance = 1500.0
 GIDistanceInterior = 3647.81
 GIGameLamps = true
 GIGrassDenoise = 3
-GIInterleave = 2
+GIInterleave = 1
 GILeafTransmission = 0.0
 GIMovingHistory = 4
 GIOffscreen = 1.0
@@ -792,7 +793,7 @@ RayCount = 2
 RoomGIGlow = 1.0
 RtFarFade = true
 SampleLockFix = true
-Sky = true
+Sky = false
 SkyDistance = 800.0
 SkyInsideFix = true
 SkyMissNightAmbient = -1.0
@@ -806,7 +807,7 @@ CleanMap = true
 DebugView = 0
 DepthNormals = false
 Distance = 800.0
-Enabled = false
+Enabled = true
 LightCap = 0.1
 MapRefresh = 60
 MinReflection = 0.1
@@ -828,13 +829,11 @@ Enabled = false
 
 [_Shaders.BloodFluid.Main]
 BMovieMode = false
-BrightnessExterior = 0.7
-BrightnessInterior = 1.0
 DebugView = 0
 DismemberBoost = 1.6
 Distance = 1800.0
 DragSmears = true
-DryTime = 180.0
+DryTime = 90.0
 Footprints = true
 GeyserStrength = 1.0
 Geysers = true
@@ -843,9 +842,6 @@ HideVanillaDecals = false
 LensSplats = true
 Meniscus = 1.0
 PoolVolume = 1.0
-Reflectivity = 1.0
-SheenExterior = 1.0
-SheenInterior = 1.0
 SpreadSpeed = 1.0
 Strength = 1.0
 Viscosity = 1.0
@@ -1305,7 +1301,7 @@ TemporalStability = 0.666367
 WeaponBlur = 0.0
 
 [_Shaders.DepthOfField.Status]
-Enabled = true
+Enabled = false
 JitterFix = true
 
 [_Shaders.DepthOfField.ThirdPersonView]
@@ -1758,9 +1754,6 @@ Enabled = false
 [_Shaders.LUT]
 
 [_Shaders.LUT.Main]
-AfterImageAdjustDay = false
-AfterImageAdjustInterior = false
-AfterImageAdjustNight = false
 DayLUT = "neutral_lut.png"
 HDRCompat = true
 InteriorLUT = "neutral_lut.png"
@@ -1769,36 +1762,6 @@ PreTonemapping = false
 Strength = 1.0
 
 [_Shaders.LUT.Status]
-Enabled = false
-
-
-[_Shaders.Lightning]
-
-[_Shaders.Lightning.Main]
-BoltBrightness = 1.5
-BoltThickness = 1.0
-Branching = 1.0
-CloudGlowRadius = 1.0
-CloudGlowStrength = 1.4
-ColorB = 1.0
-ColorG = 0.88
-ColorR = 0.78
-FarWeight = 1.0
-ForceActive = false
-Frequency = 1.0
-GroundPoolStrength = 1.35
-MidWeight = 1.0
-MultiStrikeChance = 0.3
-NearWeight = 0.45
-PlumeChance = 0.4
-RainTransitionStart = 0.05
-ReplaceWeatherFlash = true
-RestrikeChance = 0.75
-SyncToWeatherThunder = true
-TestTrigger = 0
-WorldFlashStrength = 0.85
-
-[_Shaders.Lightning.Status]
 Enabled = false
 
 
@@ -1889,13 +1852,13 @@ UpFull = 0.85
 Variation = 0.7
 
 [_Shaders.PBR.EnvMaps]
-CubeReflections = 0.921567
+CubeReflections = 0.832813
 FromGameData = false
 FromGameDataAmount = 1.0
 FromGameDataNoMask = 1.0
-Lighting = 0.666667
+Lighting = 0.773179
 Strength = 0.901961
-WithMetal = 0.617647
+WithMetal = 0.688656
 
 [_Shaders.PBR.Interiors]
 AOScale = 1.0
@@ -1948,8 +1911,7 @@ MarkShadersVanilla = 0
 MarkShadersVsFrom = 0
 MarkShadersVsTo = 0
 MetalnessScale = 1.0072
-PbrV2 = false
-PbrV3 = true
+PbrV2 = true
 ReflectivityExterior = 1.77
 ReflectivityInterior = 1.0
 Roughness = 1.0
@@ -2145,16 +2107,6 @@ Refraction = 1.0
 SkipHiddenLayers = true
 Speed = 3.0
 VerticalScale = 1.6
-WorldDensity = 1.0
-WorldDistance = 1800.0
-WorldDropSize = 1.0
-WorldOpacity = 0.52
-WorldRefraction = 1.0
-WorldSpace = true
-WorldSpeed = 1.0
-WorldSplashes = 0.55
-WorldStreakLength = 1.0
-WorldWind = 1.0
 
 [_Shaders.Precipitations.Status]
 Enabled = true
@@ -2167,29 +2119,24 @@ DebugView = 0
 LevelOverride = -1.0
 
 [_Shaders.Puddles.Main]
-BounceRadius = 1400.0
-Cavity = 0.75
-Coverage = 0.36
-Darkening = 0.9
+Cavity = 1.8284
+Coverage = 0.576927
+Darkening = 1.11834
 DryHours = 3.0
-EdgeSoftness = 0.14
+EdgeSoftness = 0.0666982
 FillHours = 0.375
 MapMode = true
 Mirror = 0.0
 NightDrying = 0.35
-ObjectPuddles = true
+ObjectPuddles = false
 Quality = 3
 ReflectionPuddles = true
-Ripples = 0.35
-Roughness = 0.025
-Size = 380.0
-SlopeFull = 0.992
-SlopeStart = 0.94
-TracedBounce = 1.0
-TracedReflections = 1.0
-TracedReflectionsDay = 0.55
-TracedReflectionsNight = 1.15
-WetRing = 0.35
+Ripples = 2.0
+Roughness = 0.0953873
+Size = 345.845
+SlopeFull = 1.0
+SlopeStart = 0.976855
+WetRing = 0.5
 
 [_Shaders.Puddles.Status]
 Enabled = true
@@ -2293,10 +2240,10 @@ Water = false
 WaterPlanarRefresh = 8
 WaterRoughness = 0.06
 WaterSkipPlanar = false
-Weapon = 1.0547
+Weapon = 0.0
 WeaponHands = false
-WeaponMetal = 0.558183
-WeaponRoughness = 0.479754
+WeaponMetal = 1.0
+WeaponRoughness = 0.02
 
 [_Shaders.Reflections.Status]
 Enabled = true
@@ -2370,10 +2317,9 @@ MatchSunDisc = false
 MicroShadow = true
 ParallaxShadow = true
 PhysicalSun = true
-PhysicalSunAmbientBalance = 0.6
+PhysicalSunAmbientBalance = 0.547785
 PhysicalSunArc = true
-PhysicalSunSaturation = 1.0
-PhysicalSunStrength = 1.0
+PhysicalSunStrength = 1.00475
 RealSunPath = 1
 Shadows = true
 SunAzimuthOffset = 0.828461
@@ -2438,7 +2384,7 @@ SunCascadeOneWalk = true
 SunCascadeSkipFlat = true
 SunCascadeStats = 0
 SunCascadeVerify = 0
-TwoSidedCasters = true
+TwoSidedCasters = false
 UsePointShadowsDay = false
 UsePointShadowsNight = true
 
@@ -2729,7 +2675,7 @@ FilterNormalPower = 32.0
 FilterStep = 2
 Flashlight = false
 FlashlightStop = 40.0
-FollowRenderScale = true
+FollowRenderScale = false
 Interleave = 1
 InvisibleLightRadius = 26.8565
 Jitter = -1
@@ -2738,15 +2684,15 @@ LampStop = 12.0
 LampsPerPixel = 2
 Live = true
 ManyLights = true
-ManyLightsHistory = 24
+ManyLightsHistory = 1
 ManyLightsMax = 254
 ManyLightsOneRay = true
 ManyLightsRays = 1
 ManyLightsRestStride = 2
 ManyLightsSampleFix = true
-ManyLightsSpatial = 2
+ManyLightsSpatial = 1
 MaxLamps = 63
-MovingCasterHistory = 4
+MovingCasterHistory = 2
 OneSided = false
 PhysicalLampMax = 62.0
 PhysicalLampMin = 2.0
@@ -2755,7 +2701,7 @@ PhysicalLampScale = 1.0
 PhysicalLampSize = true
 PhysicalLampSizeAll = false
 PhysicalLampUnknown = 0.0
-RankBy = 0
+RankBy = 1
 Rays = 1
 SameFrame = true
 ShadowDenoiser = true
@@ -3065,7 +3011,7 @@ WeaponReactive = 1.0
 
 [_Shaders.TAA.FrameWarp]
 DebugForceYawDeg = 0.0
-Enabled = true
+Enabled = false
 MaskFirstPerson = true
 MaxAngleDeg = 6.9
 
@@ -3326,8 +3272,6 @@ HideGameClouds = true
 History = 0.8
 JitterWrap = false
 MaxDistance = 80000.0
-MiddayBrightness = -1.0
-NightBrightness = -1.0
 PhysicalMoonlight = false
 PhysicalShadows = false
 PhysicalSkyLight = true
@@ -3351,7 +3295,6 @@ TowerAnvil = 1.0
 TowerHeight = 5.0
 Towering = 0.0
 Turbulence = 1.53165
-TwilightBrightness = -1.0
 WaterReflections = 1.0
 WeatherSize = 18721.5
 WeatherTint = 0.5

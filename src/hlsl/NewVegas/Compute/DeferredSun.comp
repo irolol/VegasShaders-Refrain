@@ -700,7 +700,7 @@ float EvalMicroCavity(ivec2 px, vec3 N, vec3 Nw, float camDist, float strength, 
     return cav;
 }
 vec3 EnvBRDFApprox(vec3 f0, float roughness, float NdotV) {
-    const vec2 ab = SplitSumGGX(NdotV, roughness);
+    const vec2 ab = SplitSumGGX(roughness, NdotV);
     return f0 * ab.x + ab.y;
 }
 vec3 SkinSkyReflection(vec3 V, vec3 geometricNormal, vec3 N, float skinRough, float skinSpecScale) {

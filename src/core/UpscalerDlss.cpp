@@ -788,7 +788,7 @@ namespace {
 		STARTUPINFOW si = { sizeof(si) };
 		PROCESS_INFORMATION pi = {};
 		QueryPerformanceCounter(&stepT[3]);	// the shared-memory block
-		if (!CreateProcessW(exe.c_str(), &cmdLine[0], nullptr, nullptr, FALSE, HIGH_PRIORITY_CLASS, nullptr, helperDir.c_str(), &si, &pi)) {
+		if (!CreateProcessW(exe.c_str(), &cmdLine[0], nullptr, nullptr, FALSE, CREATE_NO_WINDOW | HIGH_PRIORITY_CLASS, nullptr, helperDir.c_str(), &si, &pi)) {
 			sprintf_s(why, "NvrDlssHelper.exe could not be started (CreateProcess: Win32 error %lu)", GetLastError());
 			return TurnOff(why);
 		}
@@ -1613,7 +1613,7 @@ namespace {
 		cmdLine += helperHighPriority ? L" --gpu-priority high" : L" --gpu-priority normal";
 		STARTUPINFOW si = { sizeof(si) };
 		PROCESS_INFORMATION pi = {};
-		if (!CreateProcessW(exe.c_str(), &cmdLine[0], nullptr, nullptr, FALSE, HIGH_PRIORITY_CLASS, nullptr, helperDir.c_str(), &si, &pi)) {
+		if (!CreateProcessW(exe.c_str(), &cmdLine[0], nullptr, nullptr, FALSE, CREATE_NO_WINDOW | HIGH_PRIORITY_CLASS, nullptr, helperDir.c_str(), &si, &pi)) {
 			sprintf_s(why, "NvrDlssHelper.exe could not be started (Win32 error %lu)", GetLastError());
 			return TurnOffLatewarp(why);
 		}

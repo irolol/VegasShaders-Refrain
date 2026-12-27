@@ -429,7 +429,7 @@ static void LogReflShaderFiles() {
 	// (2026-11-24) written by tools\nvr-dxvk\refl-hashes.py, which compile-compute.sh runs after every build: by hand it went stale (1.1.3 and
 	// 1.1.4 shipped 10 of these 11 old, so every log called the build's own files OLD and Install check showed 1 to fix). Edit the names only.
 	static const Want wants[] = {
-		{ "ReflectionsComposite", 0x1F5202A8u }, { "ReflectionsRTResolve", 0x251072C6u }, { "ReflectionsRayGen", 0x7FAFCD1Au }, { "ReflectionsTemporal", 0x00E9637Au },
+		{ "ReflectionsComposite", 0x91039434u }, { "ReflectionsRTResolve", 0x6BCFEE1Du }, { "ReflectionsRayGen", 0x197CB23Au }, { "ReflectionsTemporal", 0xCA3EB46Eu },
 		{ "ReflectionsCapture", 0x3701D453u }, { "ReflectionsFilter", 0x3DB51FFEu },
 		{ "RtReflDenoiseOursReproject", 0x1819F43Bu }, { "Rt\\ReflectionsRT", 0xB6E52AFEu },
 		{ "Rt\\ReflectionsRTAlpha", 0x4A741ADAu }, { "Rt\\ReflectionsRTTex", 0xAA927340u }, { "Rt\\ReflectionsRTTexGlow", 0xA6CA75CCu },
