@@ -2236,8 +2236,8 @@ namespace {
 			if (DxvkCompute::LoadSpirv("FrameGenHudlessMerge", spirv)) {
 				NVR_EXT_BINDING_DESC bindings[3] = {
 					{ 1, 0, NVR_EXT_BIND_SAMPLED_IMAGE, 0, NVR_EXT_VIEW_2D, FALSE, 0 },
-					{ 1, 1, NVR_EXT_BIND_SAMPLED_IMAGE, 0, NVR_EXT_VIEW_2D, FALSE, 0 },
-					{ 1, 2, NVR_EXT_BIND_SAMPLED_IMAGE, 0, NVR_EXT_VIEW_2D, FALSE, 0 },
+					{ 1, 1, NVR_EXT_BIND_SAMPLED_IMAGE, 1, NVR_EXT_VIEW_2D, FALSE, 0 },
+					{ 1, 2, NVR_EXT_BIND_SAMPLED_IMAGE, 2, NVR_EXT_VIEW_2D, FALSE, 0 },
 				};
 				NVR_EXT_GRAPHICS_PIPELINE_DESC desc = {};
 				desc.pFragmentSpirv = spirv.data();

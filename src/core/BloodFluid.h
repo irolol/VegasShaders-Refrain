@@ -14,6 +14,7 @@
 #include <cmath>
 #include <cstring>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 #include "GpuProfiler.h"
 #include "CapturedNormals.h"
@@ -1106,9 +1107,18 @@ namespace BloodFluid {
 	}
 
 	struct BloodDecalSample {
+		uintptr_t ptr = 0;
 		float origin[3];
+		float normal[3];
 		float color[4];	// hue + level (CopyBloodColor)
+		bool  hasNormal = false;
+		bool  hasColor = false;
 	};
+
+	inline std::unordered_set<uintptr_t> SeenBloodDecalPtrs;
+	inline UInt32 LastDecalSpaceKey = 0;
+	inline bool   DecalTrackerPrimed = false;
+	inline bool   HideVanillaDecalsActive = false;
 
 	inline int ReadBloodDecals(BloodDecalSample* out, int maxOut) {
 		struct DecalListNode { void* Item; DecalListNode* Next; };
@@ -1148,22 +1158,40 @@ namespace BloodFluid {
 					}
 					if (cached->second[4] < 0.5f) continue;
 
-					float orig[3], tint[3];
+					float orig[3], nrm[3], tint[3];
 					memcpy(orig, e + 0x34, 12);
+					memcpy(nrm, e + 0x40, 12);
 					memcpy(tint, e + 0x134, 12);
 					if (!_finite(orig[0]) || !_finite(orig[1]) || !_finite(orig[2])) continue;
 
 					float col[4] = {};
+					bool hasCol = false;
 					if (SrgbDecalTintToBloodColor(tint[0], tint[1], tint[2], col)) {
 						// Valid chromatic/black tint: hue + the decal's own level
+						hasCol = true;
 					} else if (cached->second[4] > 1.5f) {
 						col[0] = cached->second[0]; col[1] = cached->second[1]; col[2] = cached->second[2]; col[3] = cached->second[3];
+						hasCol = true;
 					} else {
-						continue; // Skip untinted white blood decals so they never turn green creatures red
+						CopyBloodColor(col, kDefaultBloodColor);
 					}
 
 					BloodDecalSample& ds = out[n++];
+					ds.ptr = (uintptr_t)e;
 					ds.origin[0] = orig[0]; ds.origin[1] = orig[1]; ds.origin[2] = orig[2];
+					ds.hasNormal = false;
+					ds.normal[0] = 0.0f; ds.normal[1] = 0.0f; ds.normal[2] = 1.0f;
+					if (_finite(nrm[0]) && _finite(nrm[1]) && _finite(nrm[2])) {
+						const float n2 = nrm[0] * nrm[0] + nrm[1] * nrm[1] + nrm[2] * nrm[2];
+						if (n2 >= 0.64f && n2 <= 1.44f) {
+							const float invN = 1.0f / sqrtf(n2);
+							ds.normal[0] = nrm[0] * invN;
+							ds.normal[1] = nrm[1] * invN;
+							ds.normal[2] = nrm[2] * invN;
+							ds.hasNormal = true;
+						}
+					}
+					ds.hasColor = hasCol;
 					CopyBloodColor(ds.color, col);
 				}
 			} __except (EXCEPTION_EXECUTE_HANDLER) {}
@@ -1770,6 +1798,8 @@ namespace BloodFluid {
 		BloodBlobs.clear();
 		LensDrops.clear();
 		Splats.clear();
+		SeenBloodDecalPtrs.clear();
+		DecalTrackerPrimed = false;
 		Footprints.clear();
 		WetZones.clear();
 		TestPools.clear();
@@ -2835,8 +2865,8 @@ namespace BloodFluid {
 		RawActor* actors = actorsBuf.data();
 		const int count = ReadActors(actors, 160, now);
 
-		BloodDecalSample decals[256];
-		const int decalCount = (count > 0 && dt > 1e-5f) ? ReadBloodDecals(decals, 256) : 0;
+		static BloodDecalSample decals[512];
+		const int decalCount = (count > 0 && dt > 1e-5f) ? ReadBloodDecals(decals, 512) : 0;
 
 		std::unordered_map<UInt32, const RawActor*> actorById;
 		actorById.reserve((size_t)count);
@@ -2876,6 +2906,7 @@ namespace BloodFluid {
 					float bestD2 = 65.0f * 65.0f, bestRedD2 = 65.0f * 65.0f;
 					int bestDecal = -1, bestRed = -1;
 					for (int di = 0; di < decalCount; di++) {
+						if (!decals[di].hasColor) continue;
 						const float dx = decals[di].origin[0] - refPos[0];
 						const float dy = decals[di].origin[1] - refPos[1];
 						const float dz = decals[di].origin[2] - refPos[2];
@@ -3587,6 +3618,125 @@ namespace BloodFluid {
 			++it;
 		}
 
+		// UNOFFICIAL 2026-12-27: When HideVanillaDecals is on, convert newly spawned vanilla hit blood decals
+		// (e.g. blunt melee or non-gibbing hits on already-dead corpses, or non-lethal hits) into crisp,
+		// non-pooling BloodFluid splatters so hits always give visual blood feedback without creating new pools.
+		if (curSpaceKey != LastDecalSpaceKey) {
+			SeenBloodDecalPtrs.clear();
+			DecalTrackerPrimed = false;
+			LastDecalSpaceKey = curSpaceKey;
+		}
+		if (dt > 1e-5f && count > 0) {
+			std::unordered_set<uintptr_t> liveDecalPtrs;
+			liveDecalPtrs.reserve((size_t)decalCount + 8);
+			int hitSplatsSpawned = 0;
+			for (int di = 0; di < decalCount; di++) {
+				const BloodDecalSample& ds = decals[di];
+				liveDecalPtrs.insert(ds.ptr);
+				if (!DecalTrackerPrimed || !HideVanillaDecalsActive) continue;
+				if (hitSplatsSpawned >= 4) continue;
+				if (SeenBloodDecalPtrs.find(ds.ptr) != SeenBloodDecalPtrs.end()) continue;
+
+				const float dCamX = ds.origin[0] - camPos[0], dCamY = ds.origin[1] - camPos[1], dCamZ = ds.origin[2] - camPos[2];
+				if ((dCamX * dCamX + dCamY * dCamY + dCamZ * dCamZ) > spawnDistSq) continue;
+
+				// Check nearest actor: inherit species blood color and skip if covered by a recent death/gib burst
+				bool recentMajorBurst = false;
+				float bestActorD2 = 95.0f * 95.0f;
+				const RawActor* nearActor = nullptr;
+				const BodyState* nearBody = nullptr;
+				for (int ai = 0; ai < count; ai++) {
+					const RawActor& a = actors[ai];
+					const float* rp = a.hasBody ? a.spine : a.worldPos;
+					const float dx = ds.origin[0] - rp[0], dy = ds.origin[1] - rp[1], dz = ds.origin[2] - rp[2];
+					const float d2 = dx * dx + dy * dy + dz * dz;
+					if (d2 >= 95.0f * 95.0f) continue;
+					auto bit = Bodies.find(a.refID);
+					if (bit != Bodies.end()) {
+						const BodyState& bs = bit->second;
+						if (bs.deadAt > 0.0 && (now - bs.deadAt) < 0.85) { recentMajorBurst = true; break; }
+						for (int k = 0; k < 16; k++) {
+							if (bs.limbCutAt[k] > 0.0 && (now - bs.limbCutAt[k]) < 0.85) { recentMajorBurst = true; break; }
+						}
+						if (recentMajorBurst) break;
+						if (d2 < bestActorD2) { bestActorD2 = d2; nearActor = &a; nearBody = &bs; }
+					} else if (d2 < bestActorD2) {
+						bestActorD2 = d2; nearActor = &a;
+					}
+				}
+				if (recentMajorBurst) continue;
+
+				float hitCol[4];
+				if (ds.hasColor) CopyBloodColor(hitCol, ds.color);
+				else if (nearBody && nearBody->hasBloodColor) CopyBloodColor(hitCol, nearBody->bloodColor);
+				else CopyBloodColor(hitCol, kDefaultBloodColor);
+
+				const UInt32 hSeed = (UInt32)(ds.ptr ^ (UInt32)(now * 1000.0)) * 2654435761u;
+				float awayX = ds.origin[0] - playerPos[0];
+				float awayY = ds.origin[1] - playerPos[1];
+				const float awayLen = sqrtf(awayX * awayX + awayY * awayY);
+				if (awayLen > 1e-3f) { awayX /= awayLen; awayY /= awayLen; }
+				else {
+					const float ra = Hash01(hSeed + 1u) * 6.28318f;
+					awayX = cosf(ra); awayY = sinf(ra);
+				}
+
+				const bool isWallDecal = ds.hasNormal && fabsf(ds.normal[2]) < 0.45f;
+				if (isWallDecal && wallSplatsOn) {
+					SplatState ws = {};
+					ws.ownerRefID = nearActor ? nearActor->refID : 0u;
+					ws.bornAt = now;
+					ws.spaceKey = curSpaceKey;
+					ws.origin[0] = ds.origin[0] + ds.normal[0] * 10.0f;
+					ws.origin[1] = ds.origin[1] + ds.normal[1] * 10.0f;
+					ws.origin[2] = ds.origin[2] + ds.normal[2] * 10.0f;
+					ws.dir[0] = -ds.normal[0];
+					ws.dir[1] = -ds.normal[1];
+					ws.dir[2] = -ds.normal[2];
+					ws.radius = (11.0f + 7.0f * Hash01(hSeed + 2u)) * wallSplatScale * (outBMovie ? 1.18f : 1.0f);
+					ws.reach = 26.0f + 12.0f * Hash01(hSeed + 3u);
+					ws.seed = Hash01(hSeed + 4u) * 200.0f;
+					ws.strength = 0.95f + 0.25f * Hash01(hSeed + 5u);
+					ws.maxDrip = (Hash01(hSeed + 6u) > 0.45f) ? (12.0f + 14.0f * Hash01(hSeed + 7u)) : 0.0f;
+					CopyBloodColor(ws.color, hitCol);
+					PushSplat(ws);
+					hitSplatsSpawned++;
+				} else {
+					const float floorZ = (nearActor && nearActor->hasBody && fabsf(ds.origin[2] - nearActor->groundZ) < 28.0f)
+						? nearActor->groundZ : ds.origin[2];
+					SplatState fs = {};
+					fs.ownerRefID = nearActor ? nearActor->refID : 0u;
+					fs.bornAt = now;
+					fs.spaceKey = curSpaceKey;
+					fs.origin[0] = ds.origin[0];
+					fs.origin[1] = ds.origin[1];
+					fs.origin[2] = floorZ;
+					fs.dir[0] = awayX; fs.dir[1] = awayY; fs.dir[2] = 0.0f;
+					fs.radius = (13.0f + 8.0f * Hash01(hSeed + 2u)) * (outBMovie ? 1.20f : 1.0f);
+					fs.reach = 1.25f + 0.55f * Hash01(hSeed + 3u);
+					fs.seed = Hash01(hSeed + 4u) * 200.0f;
+					fs.strength = 1.05f + 0.25f * Hash01(hSeed + 5u);
+					fs.maxDrip = -1.0f; // crisp non-pooling floor spatter
+					CopyBloodColor(fs.color, hitCol);
+					PushSplat(fs);
+
+					SplatState mist = fs;
+					mist.origin[0] = ds.origin[0] + awayX * (6.0f + 8.0f * Hash01(hSeed + 6u));
+					mist.origin[1] = ds.origin[1] + awayY * (6.0f + 8.0f * Hash01(hSeed + 6u));
+					mist.radius = (19.0f + 10.0f * Hash01(hSeed + 7u)) * (outBMovie ? 1.18f : 1.0f);
+					mist.reach = 1.15f + 0.40f * Hash01(hSeed + 8u);
+					mist.seed = fs.seed + 41.3f;
+					mist.strength = 0.78f + 0.20f * Hash01(hSeed + 9u);
+					mist.maxDrip = -2.0f; // fine satellite droplet mist
+					PushSplat(mist);
+					hitSplatsSpawned++;
+				}
+			}
+			if (decalCount < 512) SeenBloodDecalPtrs = std::move(liveDecalPtrs);
+			else for (uintptr_t p : liveDecalPtrs) SeenBloodDecalPtrs.insert(p);
+			DecalTrackerPrimed = true;
+		}
+
 		for (auto it = Splats.begin(); it != Splats.end();) {
 			const bool isFloorSplat = it->maxDrip < -0.5f;
 			if (!isFloorSplat && !wallSplatsOn) {
@@ -3862,8 +4012,6 @@ namespace BloodFluid {
 		} __except (EXCEPTION_EXECUTE_HANDLER) {}
 		return sgtm;
 	}
-
-	inline bool HideVanillaDecalsActive = false;
 
 	inline void SyncHideVanillaDecals() {
 		HideVanillaDecalsActive = TheSettingManager &&
