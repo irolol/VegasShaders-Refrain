@@ -96,12 +96,14 @@ namespace SkinBodyMatch {
 		for (DWORD lv = 0; lv < levels; ++lv) {
 			D3DSURFACE_DESC d = {};
 			if (FAILED(tex->GetLevelDesc(lv, &d))) continue;
-			if (d.Pool != D3DPOOL_MANAGED) { tex->Release(); return out; }
+			const bool cpuLockable = (d.Pool == D3DPOOL_MANAGED || d.Pool == D3DPOOL_SYSTEMMEM ||
+				(d.Pool == D3DPOOL_DEFAULT && (d.Usage & D3DUSAGE_DYNAMIC) != 0u));
+			if (!cpuLockable) { tex->Release(); return out; }
 			bestLevel = lv;
 			bestDesc = d;
 			if (d.Width <= 32 && d.Height <= 32) break;
 		}
-		if (bestDesc.Pool != D3DPOOL_MANAGED || bestDesc.Width == 0 || bestDesc.Height == 0) {
+		if (bestDesc.Width == 0 || bestDesc.Height == 0) {
 			tex->Release();
 			return out;
 		}
@@ -157,8 +159,13 @@ namespace SkinBodyMatch {
 						accum(0.5f * (c0[0] + c1[0]), 0.5f * (c0[1] + c1[1]), 0.5f * (c0[2] + c1[2]));
 					}
 				}
-			} else if (bestDesc.Format == D3DFMT_A8R8G8B8 || bestDesc.Format == D3DFMT_X8R8G8B8 || bestDesc.Format == D3DFMT_R8G8B8) {
-				const UINT bpp = (bestDesc.Format == D3DFMT_R8G8B8) ? 3u : 4u;
+			} else if (bestDesc.Format == D3DFMT_A8R8G8B8 || bestDesc.Format == D3DFMT_X8R8G8B8 ||
+				bestDesc.Format == D3DFMT_A8B8G8R8 || bestDesc.Format == D3DFMT_X8B8G8R8 ||
+				bestDesc.Format == D3DFMT_R8G8B8 || bestDesc.Format == D3DFMT_R5G6B5 ||
+				bestDesc.Format == D3DFMT_A1R5G5B5 || bestDesc.Format == D3DFMT_X1R5G5B5) {
+				const bool rgbaOrder = (bestDesc.Format == D3DFMT_A8B8G8R8 || bestDesc.Format == D3DFMT_X8B8G8R8);
+				const bool is16 = (bestDesc.Format == D3DFMT_R5G6B5 || bestDesc.Format == D3DFMT_A1R5G5B5 || bestDesc.Format == D3DFMT_X1R5G5B5);
+				const UINT bpp = is16 ? 2u : (bestDesc.Format == D3DFMT_R8G8B8 ? 3u : 4u);
 				const UINT x0 = (!skinFilter && w >= 8u) ? (w / 4u) : 0u;
 				const UINT x1 = (!skinFilter && w >= 8u) ? (w - w / 4u) : w;
 				const UINT y0 = (!skinFilter && h >= 8u) ? (h / 4u) : 0u;
@@ -167,7 +174,18 @@ namespace SkinBodyMatch {
 					const uint8_t* row = bits + (size_t)y * (size_t)locked.Pitch;
 					for (UINT x = x0; x < x1; ++x) {
 						const uint8_t* px = row + (size_t)x * bpp;
-						accum(px[2] / 255.0f, px[1] / 255.0f, px[0] / 255.0f);
+						if (bestDesc.Format == D3DFMT_R5G6B5) {
+							uint16_t raw = 0; memcpy(&raw, px, 2);
+							float c[3]; from565(raw, c);
+							accum(c[0], c[1], c[2]);
+						} else if (is16) {
+							uint16_t raw = 0; memcpy(&raw, px, 2);
+							accum(((raw >> 10) & 31u) / 31.0f, ((raw >> 5) & 31u) / 31.0f, (raw & 31u) / 31.0f);
+						} else if (rgbaOrder) {
+							accum(px[0] / 255.0f, px[1] / 255.0f, px[2] / 255.0f);
+						} else {
+							accum(px[2] / 255.0f, px[1] / 255.0f, px[0] / 255.0f);
+						}
 					}
 				}
 			}
@@ -201,6 +219,50 @@ namespace SkinBodyMatch {
 		if (it != sTexCache.end()) return it->second;
 		if (sTexCache.size() > 4096u) sTexCache.clear();
 		return sTexCache.emplace(key, SampleTextureSrgbSeh(d3d, skinFilter)).first->second;
+	}
+
+	inline bool ComputeAverageFromBgra(const uint8_t* bits, UINT pitch, UINT w, UINT h, bool skinFilter, float outSrgb[3]) {
+		if (!bits || w == 0u || h == 0u) return false;
+		double filtSum[3] = { 0.0, 0.0, 0.0 }, allSum[3] = { 0.0, 0.0, 0.0 };
+		uint32_t filtCnt = 0, allCnt = 0;
+		const UINT x0 = (!skinFilter && w >= 8u) ? (w / 4u) : 0u;
+		const UINT x1 = (!skinFilter && w >= 8u) ? (w - w / 4u) : w;
+		const UINT y0 = (!skinFilter && h >= 8u) ? (h / 4u) : 0u;
+		const UINT y1 = (!skinFilter && h >= 8u) ? (h - h / 4u) : h;
+		for (UINT y = y0; y < y1; ++y) {
+			const uint8_t* row = bits + (size_t)y * (size_t)pitch;
+			for (UINT x = x0; x < x1; ++x) {
+				const uint8_t* px = row + (size_t)x * 4u;
+				const float r = px[2] / 255.0f, g = px[1] / 255.0f, b = px[0] / 255.0f;
+				allSum[0] += r; allSum[1] += g; allSum[2] += b; allCnt++;
+				if (skinFilter) {
+					const float lum = 0.2126f * r + 0.7152f * g + 0.0722f * b;
+					if (lum >= 0.10f && lum <= 0.94f && r >= b * 0.80f && !(g > r * 1.15f && g > b * 1.15f)) {
+						filtSum[0] += r; filtSum[1] += g; filtSum[2] += b; filtCnt++;
+					}
+				} else {
+					filtSum[0] += r; filtSum[1] += g; filtSum[2] += b; filtCnt++;
+				}
+			}
+		}
+		if (filtCnt >= (allCnt / 10u) && filtCnt > 0u) {
+			for (int i = 0; i < 3; ++i) outSrgb[i] = (float)(filtSum[i] / (double)filtCnt);
+			return true;
+		}
+		if (allCnt > 0u) {
+			for (int i = 0; i < 3; ++i) outSrgb[i] = (float)(allSum[i] / (double)allCnt);
+			return true;
+		}
+		return false;
+	}
+
+	inline void StoreTextureSrgb(const void* d3d, bool skinFilter, const float srgb[3]) {
+		if (!d3d) return;
+		if (sTexCache.size() > 4096u) sTexCache.clear();
+		SrgbAvg avg = {};
+		avg.rgb[0] = srgb[0]; avg.rgb[1] = srgb[1]; avg.rgb[2] = srgb[2];
+		avg.valid = true;
+		sTexCache[{ d3d, skinFilter }] = avg;
 	}
 
 	inline IDirect3DBaseTexture9* PropTexD3D(const BSShaderPPLightingProperty* pp, int set, int idx) {

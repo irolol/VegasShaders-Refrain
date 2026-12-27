@@ -432,8 +432,8 @@ static void LogReflShaderFiles() {
 		{ "ReflectionsComposite", 0x91039434u }, { "ReflectionsRTResolve", 0x6BCFEE1Du }, { "ReflectionsRayGen", 0x197CB23Au }, { "ReflectionsTemporal", 0xCA3EB46Eu },
 		{ "ReflectionsCapture", 0x3701D453u }, { "ReflectionsFilter", 0x3DB51FFEu },
 		{ "RtReflDenoiseOursReproject", 0x1819F43Bu }, { "Rt\\ReflectionsRT", 0xB6E52AFEu },
-		{ "Rt\\ReflectionsRTAlpha", 0x4A741ADAu }, { "Rt\\ReflectionsRTTex", 0xAA927340u }, { "Rt\\ReflectionsRTTexGlow", 0xA6CA75CCu },
-		{ "Rt\\ReflectionsRTAlphaTex", 0x14A34B85u }, { "Rt\\ReflectionsRTAlphaTexGlow", 0x5B4527FEu },
+		{ "Rt\\ReflectionsRTAlpha", 0x4A741ADAu }, { "Rt\\ReflectionsRTTex", 0x71F08972u }, { "Rt\\ReflectionsRTTexGlow", 0x3F58C542u },
+		{ "Rt\\ReflectionsRTAlphaTex", 0xEA21A3D5u }, { "Rt\\ReflectionsRTAlphaTexGlow", 0xB66130B3u },
 	};
 	char line[1024];
 	int n = sprintf_s(line, "UNOFFICIAL Reflections shader files (perf-reflfix4: silver mirror F0, rough metal's 5 x 5 tent, MirrorJitter; 2026-11-09: weapon mask):");
