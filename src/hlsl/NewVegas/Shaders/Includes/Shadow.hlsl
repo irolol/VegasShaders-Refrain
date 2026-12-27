@@ -1236,9 +1236,20 @@ float GetSunShadowMaps(float3 P, float3 Nw) {
     // CharacterShadowReach (see ShadowSlackCap): the normal offset capped at the reach, in world units on Near and growing with
     // the map's texel on the coarser cascades; the depth slacks capped at the reach along the sun's ray (reach / N.L) in Near's
     // depth units (the same on every cascade, which is that same growth). Off (0): no cap, the texel slack alone.
+    // UNOFFICIAL 2026-12-27: On NPC skin outside CharacterShadowMap, floor reach at 0.90 * Near texel so curved faces don't
+    // self-shadow in coarse MapNear texels.
     [flatten] if (SHADOW_CHARACTER_REACH > 0.0f) {
-        offD = min(offD, SHADOW_CHARACTER_REACH * rad / max(rad.x, 0.001f));
-        ShadowSlackCap = SHADOW_CHARACTER_REACH / (2.0f * max(rad.x, 0.001f) * ((SHADOW_REACH_ALONG_RAY) ? max(nDL, 0.2f) : 1.0f));
+        float effReach = SHADOW_CHARACTER_REACH;
+#if defined(SHADOW_SKIN_SOFTNESS) && SHADOW_SKIN_SOFTNESS
+#if SHADOW_CHARACTER_MAP
+        const bool inCharBox = (TESR_CharShadowData.w > 0.0f) && (length(P - TESR_CharShadowCenter.xyz) < TESR_CharShadowCenter.w);
+        if (!inCharBox) effReach = max(effReach, 0.90f * tw.x);
+#else
+        effReach = max(effReach, 0.90f * tw.x);
+#endif
+#endif
+        offD = min(offD, effReach * rad / max(rad.x, 0.001f));
+        ShadowSlackCap = effReach / (2.0f * max(rad.x, 0.001f) * ((SHADOW_REACH_ALONG_RAY) ? max(nDL, 0.2f) : 1.0f));
     }
 #endif
 #endif
@@ -1443,8 +1454,10 @@ float GetSunShadowMaps(float3 P, float3 Nw) {
 
 // UNOFFICIAL 2026-11-13 RT sun shadows' ForwardLookup (see RT_SUN_FORWARD near the top): the traced visibility where last frame's trace
 // saw this point, the cascades elsewhere. Without it: the cascades' lookup, as it always was.
+// UNOFFICIAL 2026-12-27: Skip TESR_RtSunForward on forward skin shaders (SHADOW_SKIN_SOFTNESS), matching DeferredSun.comp's actorPx rule,
+// so animated/FaceGen heads never pick up lagged or self-intersecting RT face masks.
 float GetSunShadow(float3 P, float3 Nw) {
-#if RT_SUN_LOOKUP
+#if RT_SUN_LOOKUP && !(defined(SHADOW_SKIN_SOFTNESS) && SHADOW_SKIN_SOFTNESS)
     // The cascades first, the traced lookup after them: nothing of the lookup is alive across the cascades' code, so it adds nothing to
     // the most temp registers a shader needs (the 5-layer land with lamps is at ps_3_0's 32 already; wrapped round the cascades the
     // lookup took it over, X4505). The price: the cascades are looked up even where the traced shadow replaces them.

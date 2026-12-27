@@ -31,6 +31,8 @@ namespace NvrFsrFg {
 
 		ffxContext				ctx = nullptr;
 		uint32_t				ctxKey[6] = {}; // dispW, dispH, maxRenW, maxRenH, bbFmt, hlFmt
+		uint32_t				hiRenW = 0;     // monotonic render-res high-water mark (avoids 4K scratch when RenderScale < 1)
+		uint32_t				hiRenH = 0;
 		uint64_t				frameId = 0;    // strictly monotonic (+1 per FSR FG dispatch)
 		std::string				providerVersion;
 		LogFn					logFn = nullptr;
@@ -87,6 +89,8 @@ namespace NvrFsrFg {
 			s.ctx = nullptr;
 		}
 		memset(s.ctxKey, 0, sizeof(s.ctxKey));
+		s.hiRenW = 0;
+		s.hiRenH = 0;
 		s.frameId = 0;
 	}
 
@@ -229,13 +233,19 @@ namespace NvrFsrFg {
 		uint32_t activeMvW, uint32_t activeMvH,
 		const NvrDlssFgParams& fp, float frameTimeMs, bool forceReset, std::string& outWhy)
 	{
-		const uint32_t maxRenW = depthW ? depthW : bbW;
-		const uint32_t maxRenH = depthH ? depthH : bbH;
+		const uint32_t rawRenW = activeMvW ? activeMvW : (depthW ? depthW : bbW);
+		const uint32_t rawRenH = activeMvH ? activeMvH : (depthH ? depthH : bbH);
+		const uint32_t renW = (rawRenW <= bbW) ? rawRenW : bbW;
+		const uint32_t renH = (rawRenH <= bbH) ? rawRenH : bbH;
+		// Size FSR internal optical-flow/dilation surfaces to actual render res (2.25x smaller at RenderScale 0.67);
+		// grow monotonically if RenderScale increases so context recreation never thrashes.
+		if (renW > s.hiRenW) s.hiRenW = renW;
+		if (renH > s.hiRenH) s.hiRenH = renH;
+		const uint32_t maxRenW = s.hiRenW ? s.hiRenW : renW;
+		const uint32_t maxRenH = s.hiRenH ? s.hiRenH : renH;
 		if (!EnsureContext(s, instance, device, physical, bbW, bbH, maxRenW, maxRenH, bbFmt, useHudless ? hlFmt : bbFmt, outWhy))
 			return false;
 
-		const uint32_t renW = (activeMvW && activeMvW <= maxRenW) ? activeMvW : maxRenW;
-		const uint32_t renH = (activeMvH && activeMvH <= maxRenH) ? activeMvH : maxRenH;
 		const uint64_t fid = ++s.frameId;
 		const bool reset = forceReset || (fp.reset != 0) || (fid == 1);
 
@@ -246,7 +256,7 @@ namespace NvrFsrFg {
 			auto addPre = [&](VkImage img, VkAccessFlags dstAcc) {
 				VkImageMemoryBarrier& b = pre[n++];
 				b.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
-				b.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT | VK_ACCESS_MEMORY_READ_BIT;
+				b.srcAccessMask = 0;
 				b.dstAccessMask = dstAcc;
 				b.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
 				b.newLayout = VK_IMAGE_LAYOUT_GENERAL;
@@ -259,7 +269,7 @@ namespace NvrFsrFg {
 			addPre(depthImg, VK_ACCESS_SHADER_READ_BIT);
 			addPre(mvImg, VK_ACCESS_SHADER_READ_BIT);
 			addPre(outImg, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
-			vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+			vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
 				0, 0, nullptr, 0, nullptr, n, pre);
 		}
 
@@ -359,13 +369,13 @@ namespace NvrFsrFg {
 		// Ensure compute writes to outImg are visible to subsequent bundle copy / D3D9 CopyFromShared.
 		VkImageMemoryBarrier post = { VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER };
 		post.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
-		post.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+		post.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_MEMORY_READ_BIT;
 		post.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
 		post.newLayout = VK_IMAGE_LAYOUT_GENERAL;
 		post.srcQueueFamilyIndex = post.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
 		post.image = outImg;
 		post.subresourceRange = range;
-		vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+		vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
 			0, 0, nullptr, 0, nullptr, 1, &post);
 		return true;
 	}

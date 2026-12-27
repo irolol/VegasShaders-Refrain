@@ -26,6 +26,7 @@
 #include "PlantWind.h"
 #include "RenderRect.h"
 #include "SkinBones.h"
+#include "SkinBodyMatch.h"
 #include "NewGrass.h"
 #include "GrassShadows.h"
 #include "GrassWind.h"
@@ -5086,6 +5087,26 @@ namespace {
 		} else {
 			inst.matParams2[1] = packedMatIdx;
 			inst.matParams2[2] = packedShine;
+		}
+		if (isSkinShader) {
+			// UNOFFICIAL 2026-12-27: Automatic per-actor Head-to-Body Skin Color Matching (GpuWorld.frag isSkin reads matParams.zw + matParams2.x).
+			float bodyMatch[3] = { 1.0f, 1.0f, 1.0f };
+			if (!ce.hasOuterRef) {
+				ce.outerRefFid = SafeResolveGeometryRefFid(g);
+				ce.hasOuterRef = true;
+			}
+			if (ce.outerRefFid != 0u) {
+				if (SkinBodyMatch::IsHeadGeometry(g, pp)) {
+					SkinBodyMatch::ObserveHead(ce.outerRefFid, pp);
+				} else {
+					const SkinShaders* skinSh = TheShaderManager ? TheShaderManager->Shaders.Skin : nullptr;
+					const float strength = skinSh ? skinSh->MatchBodyToHead : 0.85f;
+					SkinBodyMatch::ComputeBodyTint(ce.outerRefFid, pp, strength, bodyMatch);
+				}
+			}
+			inst.matParams[2]  = bodyMatch[0];
+			inst.matParams[3]  = bodyMatch[1];
+			inst.matParams2[0] = bodyMatch[2];
 		}
 		inst.matParams2[3] = matInfo.roughMax;
 
@@ -10207,6 +10228,7 @@ void OnFrameEnd() {
 }
 
 void ReleaseResources() {
+	SkinBodyMatch::Clear();
 	StripCoalesce::ReleaseResources();
 	Active = false;
 	sPendingPayload = {};
@@ -10498,6 +10520,7 @@ void ForgetRawTexture(IDirect3DTexture9* tex) {
 
 void ForgetSourceTexture(IDirect3DBaseTexture9* dTex) {
 	if (!dTex) return;
+	SkinBodyMatch::ForgetTexture(dTex);
 	sFrameTexCache.Clear();
 	sFrameRawTexCache.Clear();
 	sSteadyTexSlots.erase(dTex);

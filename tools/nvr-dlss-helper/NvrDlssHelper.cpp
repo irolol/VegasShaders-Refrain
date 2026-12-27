@@ -899,7 +899,7 @@ namespace {
 		uint32_t		fgMultiFrameMax = 0;
 		NVSDK_NGX_Parameter* fgParams = nullptr;
 		NVSDK_NGX_Handle* fgHandle = nullptr;
-		uint32_t		fgKey[3] = {};	// width, height, format
+		uint32_t		fgKey[5] = {};	// width, height, format, renderW, renderH
 #endif
 	};
 
@@ -2177,9 +2177,11 @@ namespace {
 	}
 
 	// UNOFFICIAL 2026-12-26 protocol 6: DLSS 4 Frame Generation (DLSS-G / Multi-Frame Gen) creation and evaluation.
-	bool EnsureFg(Helper& h, VkCommandBuffer cmd) {
+	bool EnsureFg(Helper& h, VkCommandBuffer cmd, uint32_t renW, uint32_t renH) {
 		const uint32_t w = h.fgBackbuffer.width, ht = h.fgBackbuffer.height, fmt = (uint32_t)h.fgBackbuffer.format;
-		const uint32_t key[3] = { w, ht, fmt };
+		if (!renW || renW > w) renW = h.images[NVR_DLSS_IMAGE_DEPTH].width ? h.images[NVR_DLSS_IMAGE_DEPTH].width : w;
+		if (!renH || renH > ht) renH = h.images[NVR_DLSS_IMAGE_DEPTH].height ? h.images[NVR_DLSS_IMAGE_DEPTH].height : ht;
+		const uint32_t key[5] = { w, ht, fmt, renW, renH };
 		if (h.fgHandle && !memcmp(key, h.fgKey, sizeof(key))) return true;
 		if (h.fgHandle) {
 			vkDeviceWaitIdle(h.vk.device);
@@ -2190,32 +2192,32 @@ namespace {
 		cp.Width = w;
 		cp.Height = ht;
 		cp.NativeBackbufferFormat = fmt;
-		cp.RenderWidth = h.images[NVR_DLSS_IMAGE_DEPTH].width ? h.images[NVR_DLSS_IMAGE_DEPTH].width : w;
-		cp.RenderHeight = h.images[NVR_DLSS_IMAGE_DEPTH].height ? h.images[NVR_DLSS_IMAGE_DEPTH].height : ht;
-		cp.DynamicResolutionScaling = true;
+		cp.RenderWidth = renW;
+		cp.RenderHeight = renH;
+		cp.DynamicResolutionScaling = (renW != w || renH != ht);
 		NVSDK_NGX_Parameter_SetUI(h.fgParams, NVSDK_NGX_DLSSG_Parameter_Width, w);
 		NVSDK_NGX_Parameter_SetUI(h.fgParams, NVSDK_NGX_DLSSG_Parameter_Height, ht);
-		NVSDK_NGX_Parameter_SetUI(h.fgParams, NVSDK_NGX_DLSSG_Parameter_DynamicResolution, 1u);
+		NVSDK_NGX_Parameter_SetUI(h.fgParams, NVSDK_NGX_DLSSG_Parameter_DynamicResolution, cp.DynamicResolutionScaling ? 1u : 0u);
 		NVSDK_NGX_Result r = NGX_VK_CREATE_DLSSG(cmd, 1u, 1u, &h.fgHandle, h.fgParams, &cp);
 		if (g_shared) g_shared->fgResult = (int32_t)r;
 		if (NVSDK_NGX_FAILED(r) || !h.fgHandle) {
-			Status("NGX: DLSS-G CreateFeature(%ux%u, fmt %u) failed: %s", w, ht, fmt, NgxResultString(r).c_str());
+			Status("NGX: DLSS-G CreateFeature(%ux%u, render %ux%u, fmt %u) failed: %s", w, ht, renW, renH, fmt, NgxResultString(r).c_str());
 			h.fgHandle = nullptr;
 			return false;
 		}
 		memcpy(h.fgKey, key, sizeof(key));
-		Log("NGX: DLSS 4 Frame Generation feature created (%ux%u, fmt %u, max MFG %u)", w, ht, fmt, h.fgMultiFrameMax);
+		Log("NGX: DLSS 4 Frame Generation feature created (%ux%u, render %ux%u, fmt %u, max MFG %u)", w, ht, renW, renH, fmt, h.fgMultiFrameMax);
 		return true;
 	}
 
 	bool RecordFg(Helper& h, VkCommandBuffer cmd, uint32_t slot, uint64_t frame, const NvrDlssFrame& f, const NvrDlssFgParams& fp) {
-		if (!h.fgResReady || !h.fgParams || !EnsureFg(h, cmd)) return false;
+		const uint32_t mvW = fp.mvecWidth ? fp.mvecWidth : h.images[NVR_DLSS_IMAGE_MOTION].width;
+		const uint32_t mvH = fp.mvecHeight ? fp.mvecHeight : h.images[NVR_DLSS_IMAGE_MOTION].height;
+		if (!h.fgResReady || !h.fgParams || !EnsureFg(h, cmd, mvW, mvH)) return false;
 		const uint32_t w = h.fgBackbuffer.width, ht = h.fgBackbuffer.height;
 		const uint32_t maxSupported = std::min(std::max(h.fgMultiFrameMax, 1u), (uint32_t)NVR_DLSS_FG_MAX_OUTPUTS);
 		const uint32_t count = std::clamp(fp.multiFrameCount ? fp.multiFrameCount : 1u, 1u, maxSupported);
 		const bool useHudless = (f.flags & NVR_DLSS_FRAME_FG_HUDLESS) != 0 && h.fgHudless.view != VK_NULL_HANDLE;
-		const uint32_t mvW = fp.mvecWidth ? fp.mvecWidth : h.images[NVR_DLSS_IMAGE_MOTION].width;
-		const uint32_t mvH = fp.mvecHeight ? fp.mvecHeight : h.images[NVR_DLSS_IMAGE_MOTION].height;
 
 		if (h.fgDisableMapped[slot]) memset(h.fgDisableMapped[slot], 0, 16);
 
@@ -2239,14 +2241,14 @@ namespace {
 		rDisable.Resource.BufferInfo.Buffer = h.fgDisableBuf[slot];
 		rDisable.Resource.BufferInfo.SizeInBytes = 16;
 
-		// Batch pre-DLSSG barriers for inputs and output slots.
+		// Batch pre-DLSSG barriers for inputs and output slots (inputs are already synced by the timeline semaphore).
 		{
 			VkImageMemoryBarrier pre[4 + NVR_DLSS_FG_MAX_OUTPUTS] = {};
 			uint32_t preCount = 0;
 			auto addPre = [&](VkImage img, VkAccessFlags dstAcc) {
 				VkImageMemoryBarrier& b = pre[preCount++];
 				b.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
-				b.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT | VK_ACCESS_MEMORY_READ_BIT;
+				b.srcAccessMask = 0;
 				b.dstAccessMask = dstAcc;
 				b.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
 				b.newLayout = VK_IMAGE_LAYOUT_GENERAL;
@@ -2259,7 +2261,7 @@ namespace {
 			addPre(h.images[NVR_DLSS_IMAGE_DEPTH].image, VK_ACCESS_SHADER_READ_BIT);
 			addPre(h.images[NVR_DLSS_IMAGE_MOTION].image, VK_ACCESS_SHADER_READ_BIT);
 			for (uint32_t i = 0; i < count; ++i) addPre(h.fgOutputs[i].image, VK_ACCESS_SHADER_WRITE_BIT);
-			vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, nullptr, 0, nullptr, preCount, pre);
+			vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, nullptr, 0, nullptr, preCount, pre);
 		}
 
 		NVSDK_NGX_DLSSG_Opt_Eval_Params op = {};
@@ -2329,7 +2331,7 @@ namespace {
 			for (uint32_t i = 0; i < count; ++i) {
 				post[i].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
 				post[i].srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
-				post[i].dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+				post[i].dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_MEMORY_READ_BIT;
 				post[i].oldLayout = VK_IMAGE_LAYOUT_GENERAL;
 				post[i].newLayout = VK_IMAGE_LAYOUT_GENERAL;
 				post[i].srcQueueFamilyIndex = post[i].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
@@ -2342,7 +2344,7 @@ namespace {
 			bb.srcQueueFamilyIndex = bb.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
 			bb.buffer = h.fgDisableBuf[slot];
 			bb.size = 16;
-			vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_HOST_BIT,
+			vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_HOST_BIT,
 				0, 0, nullptr, 1, &bb, count, post);
 		}
 		return true;
@@ -2789,7 +2791,7 @@ namespace {
 		timeline.pWaitSemaphoreValues = gpuWait ? &waitValue : nullptr;
 		timeline.signalSemaphoreValueCount = 1;
 		timeline.pSignalSemaphoreValues = &signalValue;
-		const VkPipelineStageFlags waitStage = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+		const VkPipelineStageFlags waitStage = fgFrame ? VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT : VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
 		VkSubmitInfo submit = { VK_STRUCTURE_TYPE_SUBMIT_INFO, &timeline };
 		submit.waitSemaphoreCount = gpuWait ? 1 : 0;
 		submit.pWaitSemaphores = gpuWait ? &h.inputsReady : nullptr;

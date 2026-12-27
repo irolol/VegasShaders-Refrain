@@ -2859,6 +2859,7 @@ SkyReflection = 1.08029
 SpecularStrength = 2.0
 Translucency = 2.0
 VanillaMatchedHighlights = 1.0
+MatchBodyToHead = 0.85
 
 [_Shaders.Skin.SSS]
 AlbedoDetail = 1.0

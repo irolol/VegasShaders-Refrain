@@ -471,6 +471,7 @@ PS_OUTPUT main(PS_INPUT pin) {
     #endif
 
     // --- the material
+    const float3 bodyMatchTint = NVR_SkinBodyMatch.w > 0.5f ? NVR_SkinBodyMatch.rgb : 1.0f.xxx;
     #ifdef DIFFUSE
         float4 texColor = 1.0f;
         const float3 adAlbedo = 1.0f;   // no texture to divide by
@@ -484,6 +485,7 @@ PS_OUTPUT main(PS_INPUT pin) {
         const float2 uvDy = ddy(pin.uv.xy);
         [branch] if (NVR_SkinDraw.y > 0.0f)
             adAlbedo = 2.0f * ((expand(tex2Dgrad(FaceGenMap0, uv, uvDx, uvDy).rgb) + texColor.rgb) * (2.0f * tex2Dgrad(FaceGenMap1, uv, uvDx, uvDy).rgb));
+        adAlbedo = clamp(adAlbedo * bodyMatchTint, 0.0f, 1.5f);
         texColor.rgb = 1.0f;
     #else
         const float4 baseTexture = HUD_RAIN_TEX(BaseMap, pin.uv.xy);
@@ -492,6 +494,7 @@ PS_OUTPUT main(PS_INPUT pin) {
         const float3 faceGenVar = HUD_RAIN_TEX(FaceGenMap0, pin.uv.xy).rgb;
         const float3 faceGenBlend = HUD_RAIN_TEX(FaceGenMap1, pin.uv.xy).rgb;
         float4 texColor = float4(2.0f * ((expand(faceGenVar) + baseTexture.rgb) * (2.0f * faceGenBlend)), baseTexture.a);
+        texColor.rgb = clamp(texColor.rgb * bodyMatchTint, 0.0f, 1.5f);
         texColor.rgb = Toggles.x <= 0.0f ? texColor.rgb : texColor.rgb * pin.color.rgb;
         const float3 adAlbedo = 1.0f;
     #endif

@@ -438,7 +438,9 @@ namespace FrameGen {
 		in.UseHudless = detail::sUseHudless;
 		in.DepthInverted = false;	// NVR_DLSS_IMAGE_DEPTH is always 0 near .. 1 far (matches P above)
 		in.ColorBuffersHdr = false;
-		in.MenuDetection = true;
+		// UNOFFICIAL 2026-12-27: FrameGen.h already tracks FNV menus/VATS/Pip-Boy/pause/ReShade overlay natively;
+		// NVIDIA's heuristic menuDetection falsely triggered dis>0 suppressions during gameplay (micro-hitches on DLSS-G).
+		in.MenuDetection = false;
 		memcpy(in.CameraPos, camPos, sizeof(camPos));
 		memcpy(in.CameraRight, camRight, sizeof(camRight));
 		memcpy(in.CameraUp, camUp, sizeof(camUp));

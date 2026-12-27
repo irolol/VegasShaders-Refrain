@@ -968,6 +968,11 @@ float GetOldSunShadowPass(vec3 P, vec3 Nw, bool skinPx, out float covered) {
     vec4 offD = offS * 1.5 * grazeBoost * tw;
     float slopeBias = 2.0 * cb.shadowBlur.x * min(sqrt(saturate(1.0 - nDL * nDL)) / max(nDL, 0.035), 14.0);
     float charReach = (HasFlag(kFlagSlackCapAll) ? cb.shadowBlur.w : (HasFlag(kFlagSkinEnabled) && skinPx ? cb.shadowBlur.w : 0.0));
+    if (skinPx && charReach > 0.0) {
+        const bool inCharBox = HasFlag(kFlagCharShadowMap) && cb.charShadowData.w > 0.0 &&
+            length(P - cb.charShadowCenter.xyz) < cb.charShadowCenter.w;
+        if (!inCharBox) charReach = max(charReach, 0.90 * tw.x);
+    }
     bool useCap = charReach > 0.0;
     float slackCap = 1.0e9;
     if (useCap) {
@@ -1065,6 +1070,11 @@ float GetSunShadowMaps(vec3 P, vec3 Nw, bool skinPx) {
     vec4 offD = offS * 1.5 * grazeBoost * tw;
     float slopeBias = 2.0 * cb.shadowBlur.x * min(sqrt(saturate(1.0 - nDL * nDL)) / max(nDL, 0.035), 14.0);
     float charReach = (HasFlag(kFlagSlackCapAll) ? cb.shadowBlur.w : (HasFlag(kFlagSkinEnabled) && skinPx ? cb.shadowBlur.w : 0.0));
+    if (skinPx && charReach > 0.0) {
+        const bool inCharBox = HasFlag(kFlagCharShadowMap) && cb.charShadowData.w > 0.0 &&
+            length(P - cb.charShadowCenter.xyz) < cb.charShadowCenter.w;
+        if (!inCharBox) charReach = max(charReach, 0.90 * tw.x);
+    }
     bool useCap = charReach > 0.0;
     float slackCap = 1.0e9;
     if (useCap) {
@@ -1455,8 +1465,11 @@ void main() {
             }
             if (HasFlag(kFlagSSShadows) && dot(N, L) >= 0.0) {
                 const float sss = texelFetch(t_sssMask, px, 0).r;
+                // UNOFFICIAL 2026-12-27: Bend SSS at ShadowContrast 4.0 casts hard black brow/cheek masks across sunlit NPC faces;
+                // keep soft skin crevice grounding without blacking out eye sockets and lower faces.
+                const float sssEff = skinPx ? mix(1.0, sss, 0.35) : sss;
                 const float sssFade = max(saturate(cb.shadowFade.x), 1.0 - smoothstep(0.06, 0.18, cb.smoothedSunDir.z));
-                shadow *= mix(sss, 1.0, sssFade);
+                shadow *= mix(sssEff, 1.0, sssFade);
             }
         }
         if (HasFlag(kFlagTerrainShadow)) {
@@ -1560,28 +1573,12 @@ void main() {
         // UNOFFICIAL 2026-12-15: Distinguish local self-shadowing on sunlit skin (terminators / backlit fingers)
         // from macro world occlusion (cliff overhangs, roofs, buildings, terrain/cloud shadows) by probing
         // 12 game units (~17 cm) toward the sun.
+        // UNOFFICIAL 2026-12-27: Use same-frame GetSunShadowMaps (matching actorPx in GetSunShadow) instead of
+        // lagged TESR_RtSunForward so RT head self-intersection never zeroes skinMacroShadow and kills wrapped SSS/bounce.
         float skinMacroShadow = shadow;
         if (shadow < 0.99 && cb.dsCtrl.z > 0.5) {
             const vec3 probeP = P + L * 12.0;
-            // UNOFFICIAL 2026-12-18: probe RT sun forward visibility first when active so coarse cascade shadow-map blocks
-            // do not project red SSS stipple onto sunlit 3rd-person arms/forearms.
-            float mSh = 1.0;
-            bool mGotRt = false;
-            if (HasFlag(kFlagRtSunLookup) && cb.rtSunData.x > 0.0 && cb.shadowForwardData.x == 0.0 && cb.rtSunData.y >= 0.0) {
-                float mTracedVis, mWeight; bool mRawSeen;
-                RtSunForwardLookup(probeP, px, mTracedVis, mWeight, mRawSeen);
-                if (HasFlag(kFlagRtSunFirst) && mWeight >= 1.0) {
-                    mSh = mix(mTracedVis, 1.0, saturate(cb.shadowFade.x));
-                    mGotRt = true;
-                } else {
-                    mSh = GetSunShadowMaps(probeP, L, false);
-                    mSh = mix(mSh, mix(mTracedVis, 1.0, saturate(cb.shadowFade.x)), mWeight);
-                    mGotRt = true;
-                }
-            }
-            if (!mGotRt) {
-                mSh = GetSunShadowMaps(probeP, L, false);
-            }
+            float mSh = GetSunShadowMaps(probeP, L, false);
             if (HasFlag(kFlagCloudSample) && cb.cloudSun.w > 0.0) {
                 mSh *= DSCloudSunAt(probeP, cb.cloudSun.w);
             }
