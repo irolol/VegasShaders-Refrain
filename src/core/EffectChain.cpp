@@ -316,6 +316,14 @@ void ShaderManager::PreStep_ShadowPlan(ChainContext& ctx) {
 	// soft and darker, flipping as an NPC or the weapon came into view). Off: as before.
 	const bool forwardInterior = !GameState.isExterior && Effects.ShadowsInteriors->Enabled && PointShadowForward::Active &&
 		(PointShadowForward::BoundThisFrame || DeferredLamps::LampShadowsDrawn()) && Shaders.PBR && Shaders.PBR->Enabled;
+	// UNOFFICIAL 2026-12-24 FIX: Dispatch fast Vulkan compute KeepDarkening here (post-blended, post-decal, post-CombineDepth)
+	// so alpha-blended concrete edges and decals darken consistently without paying for D3D9 PointShadows.fx + ShadowsInteriorsApply.
+	if (forwardInterior && Effects.ShadowsExteriors->Settings.Interiors.Forward.KeepDarkening &&
+		!Effects.ShadowsExteriors->Settings.Interiors.Forward.DarkeningBlur && !TAAEffect::UpscaledBeforeEffects()) {
+		IDirect3DTexture9* combinedDepth = (Effects.CombineDepth && Effects.CombineDepth->Textures.CombinedDepthTexture)
+			? Effects.CombineDepth->Textures.CombinedDepthTexture : nullptr;
+		DeferredLamps::ApplyKeepDarkeningPost(ctx.Device, ctx.RenderTarget, combinedDepth, TheRenderManager->CameraData.y);
+	}
 	const bool keepDarkening = !forwardInterior || (Effects.ShadowsExteriors->Settings.Interiors.Forward.KeepDarkening && !DeferredLamps::ConsumeKeepDarkeningFold());
 	ctx.forwardInterior = forwardInterior;
 	DeferredLamps::NoteScreenShadows(!GameState.isExterior, PointShadowForward::BoundThisFrame, !forwardInterior);	// UNOFFICIAL 2026-11-16 fd-batchA item 2 diagnostic (F10 profile only)

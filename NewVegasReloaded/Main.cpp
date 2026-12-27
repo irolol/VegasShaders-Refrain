@@ -12,6 +12,7 @@ void HdrOutputNoteDesktop();	// in Render.cpp (UNOFFICIAL 2026-10-29)
 #include "../src/core/SessionLog.h"	// UNOFFICIAL 2026-11-01: session header, game events, exit summary
 #include "../src/core/IOWorker2.h"	// UNOFFICIAL 2026-10-20 (EXPERIMENTAL, off by default): a second loading thread for model / texture tasks
 #include "../src/core/DxvkLoader.h"	// UNOFFICIAL 2026-11-04: the DXVK fork's d3d9.dll from a mod manager's mod
+#include "../src/core/NvrVkSwapProxy.h"	// UNOFFICIAL 2026-12-26: single-swapchain Vulkan ICD G-SYNC proxy for DLSS 4 FG
 #include "../src/core/LampFixtures.h"	// 2026-12-09: a load lists the lamp fixtures again
 #include "../src/core/RtCore.h"	// UNOFFICIAL 2026-11-07 (rt-shutdown): RtCore::Shutdown at the game's exit
 #include "../src/core/GunFX.h"	// UNOFFICIAL 2026-11-28: G-buffer Vulkan Compute GunFX
@@ -320,6 +321,12 @@ extern "C" {
 			DxvkLoader::CapCompilerThreads(TheSettingManager->Config.FillNode(&node, "Main.Main.Misc", "DxvkCompilerThreads") ? node.IntValue : 3);
 			// UNOFFICIAL 2026-11-27 (DxvkLoader.h): optional d3d9.presentInterval override (-1 leaves to game/dxvk.conf)
 			DxvkLoader::SetPresentInterval(TheSettingManager->Config.FillNode(&node, "Main.Main.Misc", "DxvkPresentInterval") ? node.IntValue : -1);
+			// UNOFFICIAL 2026-12-26 (DxvkLoader.h): allow NVIDIA "Prefer layered on DXGI Swapchain" + G-SYNC on DXVK
+			DxvkLoader::VkEngineBypass::Install();
+			// UNOFFICIAL 2026-12-26 (NvrVkSwapProxy.h): hook NVIDIA 32-bit ICD below ReShade/RTSS/Steam for single-swapchain G-SYNC FG
+			const int fgPm = TheSettingManager->Config.FillNode(&node, "Shaders.TAA.FrameGen", "PresentMode") ? node.IntValue : 2;
+			NvrVkSwapProxy::SetPreferredPresentMode((uint32_t)std::clamp(fgPm, 0, 2));
+			NvrVkSwapProxy::InstallIcdHook();
 		}
 		LoadStep = "reading the presets";
 		PresetManager::Initialize();

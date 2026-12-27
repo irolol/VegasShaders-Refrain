@@ -11,6 +11,7 @@
 #include "RtShadowDenoise.h"	// UNOFFICIAL 2026-11-07 ShadowDenoiser (docs/next/RT-DENOISER.md)
 #include "RtPathTrace.h"		// UNOFFICIAL 2026-11-20 PTStandDownRT: stand down when path tracing replaces the scene
 #include "SunFadeDeferred.h"	// UNOFFICIAL 2026-11-15 fd-smoothsun (ForwardCrossFade)
+#include "DeferredDepth.h"		// UNOFFICIAL 2026-12-24 (Refrain 2): world-only linear depth behind 1st-person viewmodel
 
 namespace {
 	const char* const kSection = "Shaders.ShadowsExteriors.RT";
@@ -119,6 +120,15 @@ namespace {
 	ID3D9NvrExtPipeline* forwardPipeline = nullptr;
 	bool		forwardTried = false;
 	UInt32		forwardPacks = 0, forwardReads = 0;	// frames packed / frames the constants were live (the log, StatusText)
+	// UNOFFICIAL 2026-12-24 (Refrain 2): world-only depth/normals behind 1st-person weapon for ForwardLookup (RtSunWorldPrep.frag)
+	IDirect3DTexture9*	worldDepthTexture = nullptr;
+	IDirect3DSurface9*	worldDepthSurface = nullptr;
+	IDirect3DTexture9*	worldNormalsTexture = nullptr;
+	IDirect3DSurface9*	worldNormalsSurface = nullptr;
+	UINT				worldPrepW = 0, worldPrepH = 0;
+	ID3D9NvrExtPipeline* worldPrepPipeline = nullptr;
+	bool				worldPrepTried = false;
+	bool				worldPrepValidThisFrame = false;
 
 	bool ForwardShadowsSetting() {
 		ShadowsExteriorEffect* shadows = TheShaderManager->Effects.ShadowsExteriors;
@@ -240,6 +250,7 @@ namespace {
 		const D3DXVECTOR4* cameraData = Constant("TESR_CameraData");
 		ShadowsExteriorEffect* shadows = TheShaderManager->Effects.ShadowsExteriors;
 		if (!depth || !normals || !cameraData || !shadows) return;
+		worldPrepValidThisFrame = false;
 
 		const D3DXMATRIX& view = TheRenderManager->viewMatrix;
 		const D3DXMATRIX& proj = TheRenderManager->projMatrix;
@@ -302,7 +313,69 @@ namespace {
 		c.range[0] = S.range; c.range[1] = 0.15f * S.range; c.range[2] = 255.0f; c.range[3] = S.debugView == 3 ? 1.0f : S.debugView == 5 ? 2.0f : S.debugView == 6 ? 3.0f :
 			S.debugView == 9 ? 5.0f : S.debugView == 10 ? 6.0f : 0.0f;	// 9, 10 (2026-10-30): CloudShadows checks
 
-		if (!RtCore::CopyIn(imageDepth, depth) || !RtCore::CopyIn(imageNormals, normals)) return;
+		// UNOFFICIAL 2026-12-24 (Refrain 2): for ForwardLookup, replace 1st-person viewmodel pixels in depth/normals
+		// with the true world surface behind the weapon (TESR_DeferredDepthLinear + geometric view normal) so
+		// TESR_RtSunForward never has a moving gun-shaped disocclusion cutout over shadowed ground.
+		IDirect3DBaseTexture9* traceDepth = depth;
+		IDirect3DBaseTexture9* traceNormals = normals;
+		if (forward && DeferredDepth::LinearReady() && DeferredDepth::LinearTexture &&
+			TheTextureManager && TheTextureManager->DepthTextureViewModel && DxvkCompute::Extension()) {
+			if (!worldPrepPipeline && !worldPrepTried) {
+				worldPrepTried = true;
+				static const NVR_EXT_BINDING_DESC wpBindings[4] = {
+					{ 1, 0, NVR_EXT_BIND_SAMPLED_IMAGE, 0, NVR_EXT_VIEW_2D, FALSE, 0 },
+					{ 1, 1, NVR_EXT_BIND_SAMPLED_IMAGE, 1, NVR_EXT_VIEW_2D, FALSE, 0 },
+					{ 1, 2, NVR_EXT_BIND_SAMPLED_IMAGE, 2, NVR_EXT_VIEW_2D, FALSE, 0 },
+					{ 1, 3, NVR_EXT_BIND_SAMPLED_IMAGE, 3, NVR_EXT_VIEW_2D, FALSE, 0 },
+				};
+				worldPrepPipeline = DxvkCompute::CreateGraphicsPipeline("RtSunWorldPrep", wpBindings, 4, 32, false, 2);
+				if (!worldPrepPipeline)
+					Logger::Log("[WARNING] UNOFFICIAL Vegas Shaders DXVK: RtSunWorldPrep.spv unavailable; falling back to combined depth");
+			}
+			if (worldPrepPipeline) {
+				if (!worldDepthTexture || !worldNormalsTexture || worldPrepW != fw || worldPrepH != fh) {
+					DxvkCompute::Drop(worldDepthSurface); DxvkCompute::Drop(worldDepthTexture);
+					DxvkCompute::Drop(worldNormalsSurface); DxvkCompute::Drop(worldNormalsTexture);
+					worldPrepW = fw; worldPrepH = fh;
+					if (SUCCEEDED(Device->CreateTexture(fw, fh, 1, D3DUSAGE_RENDERTARGET, D3DFMT_R32F, D3DPOOL_DEFAULT, &worldDepthTexture, nullptr)) && worldDepthTexture)
+						worldDepthTexture->GetSurfaceLevel(0, &worldDepthSurface);
+					if (SUCCEEDED(Device->CreateTexture(fw, fh, 1, D3DUSAGE_RENDERTARGET, D3DFMT_A16B16G16R16F, D3DPOOL_DEFAULT, &worldNormalsTexture, nullptr)) && worldNormalsTexture)
+						worldNormalsTexture->GetSurfaceLevel(0, &worldNormalsSurface);
+				}
+				if (worldDepthSurface && worldNormalsSurface) {
+					static GpuTimer wpTimer("  RT sun world depth prep");
+					GpuProfileScope gpu(wpTimer, Device);
+					const bool reversedZ = NiDX9Renderer::GetSingleton() && NiDX9Renderer::GetSingleton()->m_fZClear < 1.0f;
+					struct { float params[4], rect[4]; } wpPush = {
+						{ cameraData->y, proj._11 != 0.0f ? 1.0f / proj._11 : 1.0f, proj._22 != 0.0f ? 1.0f / proj._22 : 1.0f, reversedZ ? 1.0f : 0.0f },
+						{ (float)rw, (float)rh, 1.0f / (float)(std::max)(rw, 1u), 1.0f / (float)(std::max)(rh, 1u) }
+					};
+					NVR_EXT_RESOURCE_BINDING wpB[4] = {};
+					IUnknown* wpSrc[4] = { depth, normals, DeferredDepth::LinearTexture, TheTextureManager->DepthTextureViewModel };
+					for (UINT i = 0; i < 4; i++) { wpB[i].Slot = i; wpB[i].Type = NVR_EXT_BIND_SAMPLED_IMAGE; wpB[i].pResource = wpSrc[i]; }
+					NVR_EXT_DRAW_DESC wpDraw = {};
+					wpDraw.pPipeline = worldPrepPipeline;
+					wpDraw.TargetCount = 2;
+					wpDraw.Targets[0].pResource = worldDepthSurface;
+					wpDraw.Targets[1].pResource = worldNormalsSurface;
+					wpDraw.BindingCount = 4;
+					wpDraw.pBindings = wpB;
+					wpDraw.pPushData = &wpPush;
+					wpDraw.PushDataSize = sizeof(wpPush);
+					if (rw < fw || rh < fh) {
+						wpDraw.ViewportX = 0; wpDraw.ViewportY = 0; wpDraw.ViewportWidth = rw; wpDraw.ViewportHeight = rh;
+					}
+					DxvkCompute::PreLoad(wpB, 4);
+					if (SUCCEEDED(DxvkCompute::Extension()->Draw(&wpDraw))) {
+						traceDepth = worldDepthTexture;
+						traceNormals = worldNormalsTexture;
+						worldPrepValidThisFrame = true;
+					}
+				}
+			}
+		}
+
+		if (!RtCore::CopyIn(imageDepth, traceDepth) || !RtCore::CopyIn(imageNormals, traceNormals)) return;
 		// 2026-10-30 CloudShadows: the clouds' shadow map as last drawn (it is drawn later in the frame: last frame's, with its own centre)
 		cloudsInTrace = false;
 		VolumetricCloudsEffect* clouds = TheShaderManager->Effects.VolumetricClouds;
@@ -702,7 +775,10 @@ namespace RtSunShadows {
 			const UInt32 frameNow = TheFrameRateManager ? TheFrameRateManager->FrameNumber : 0;
 			const bool outputsLate = RtCore::OutputsLate();
 			const bool usePrev = outputsLate && prevDepthValid && prevDepthTexture && forwardPrev.valid && (frameNow - forwardPrev.frame <= 2u);
-			if (traced && signalTexture && PackForward(Device, signalTexture, usePrev ? static_cast<IDirect3DBaseTexture9*>(prevDepthTexture) : nullptr)) {
+			IDirect3DBaseTexture9* curWorldDepth = (worldPrepValidThisFrame && worldDepthTexture)
+				? static_cast<IDirect3DBaseTexture9*>(worldDepthTexture)
+				: Texture("TESR_DepthBuffer");
+			if (traced && signalTexture && PackForward(Device, signalTexture, usePrev ? static_cast<IDirect3DBaseTexture9*>(prevDepthTexture) : curWorldDepth)) {
 				if (usePrev) {
 					forwardTraced = forwardPrev;
 				} else {
@@ -714,8 +790,8 @@ namespace RtSunShadows {
 						"for the next frame's draws (%.0f%% x %.0f%% of %ux%u, depth tolerance %.3f); the deferred apply keeps the contact shadows only.",
 						100.0f * forwardTraced.sx, 100.0f * forwardTraced.sy, TheRenderManager->width, TheRenderManager->height, S.forwardTolerance);
 			}
-			// Snapshot this frame's depth + camera for next frame in case OverlapExchange leaves next frame's exchange open.
-			IDirect3DBaseTexture9* curDepthBase = Texture("TESR_DepthBuffer");
+			// Snapshot this frame's world-only depth + camera for next frame in case OverlapExchange leaves next frame's exchange open.
+			IDirect3DBaseTexture9* curDepthBase = curWorldDepth;
 			if (curDepthBase && curDepthBase->GetType() == D3DRTYPE_TEXTURE) {
 				IDirect3DTexture9* curDepth = static_cast<IDirect3DTexture9*>(curDepthBase);
 				D3DSURFACE_DESC dd = {};
@@ -937,6 +1013,14 @@ namespace RtSunShadows {
 		DxvkCompute::Drop(penumbraTexture);
 		DxvkCompute::Drop(penumbraPipeline);
 		penumbraTried = false;
+		DxvkCompute::Drop(worldDepthSurface);
+		DxvkCompute::Drop(worldDepthTexture);
+		DxvkCompute::Drop(worldNormalsSurface);
+		DxvkCompute::Drop(worldNormalsTexture);
+		DxvkCompute::Drop(worldPrepPipeline);
+		worldPrepW = worldPrepH = 0;
+		worldPrepTried = false;
+		worldPrepValidThisFrame = false;
 		RtDenoise::Release(denoiser);
 	}
 

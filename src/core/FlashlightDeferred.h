@@ -138,25 +138,17 @@ namespace FlashlightDeferred {
 			out = FrameState{};
 			return false;
 		}
-		static UInt32 sCachedFrame = 0xFFFFFFFFu;
-		static const NiSpotLight* sCachedLight = nullptr;
-		static FrameState sCachedState = {};
-		const UInt32 curFrame = TheFrameRateManager ? (UInt32)TheFrameRateManager->FrameNumber : 0xFFFFFFFEu;
-		if (curFrame == sCachedFrame && sCachedLight == f->SpotLight) {
-			out = sCachedState;
-			return out.valid;
-		}
+		// UNOFFICIAL 2026-12-24 FIX: Do not cache FrameState across the whole frame.
+		// Callers run at different pipeline stages (before ShadowManager::RenderShadowSpotlight, before
+		// LinearScene::BeginSpan in ManyLamps/GrassShadows, inside LinearSpan in Apply, and after LinearSpan
+		// in ApplyBeam). Caching sceneIsLinear=false from a pre-span caller caused FlashlightDeferred::Apply
+		// to gamma-encode into a linear RT0, which LinearScene::EndSpan then encoded a second time (turning
+		// the entire flashlight cone chalky white depending on draw order / viewing angle).
 		out = FrameState{};
-		if (!Usable()) {
-			sCachedFrame = curFrame; sCachedLight = f->SpotLight; sCachedState = out;
-			return false;
-		}
+		if (!Usable()) return false;
 		const NiSpotLight& light = *f->SpotLight;
 		const float reach = light.Spec.r;
-		if (!(reach > 1.0f)) {
-			sCachedFrame = curFrame; sCachedLight = f->SpotLight; sCachedState = out;
-			return false;
-		}
+		if (!(reach > 1.0f)) return false;
 
 		const D3DXVECTOR4& cam = TheRenderManager->CameraPosition;
 		const NiPoint3& lp = light.m_worldTransform.pos;
@@ -188,19 +180,22 @@ namespace FlashlightDeferred {
 		out.shadowMap = ShadowMap();
 		out.shadowed = out.shadowMap != nullptr;
 		if (out.shadowed) {
-			D3DSURFACE_DESC mapDesc = {};
-			out.shadowMap->GetLevelDesc(0, &mapDesc);
-			out.mapSize = mapDesc.Width;
+			static IDirect3DTexture9* sLastShadowMap = nullptr;
+			static UINT sLastMapSize = 0;
+			if (out.shadowMap != sLastShadowMap || sLastMapSize == 0) {
+				D3DSURFACE_DESC mapDesc = {};
+				out.shadowMap->GetLevelDesc(0, &mapDesc);
+				sLastShadowMap = out.shadowMap;
+				sLastMapSize = mapDesc.Width;
+			}
+			out.mapSize = sLastMapSize;
 			out.shadowBias = f->Deferred.ShadowBias;
-			out.softnessTexels = SoftnessTexels(mapDesc.Width);
+			out.softnessTexels = SoftnessTexels(out.mapSize);
 		}
 		memcpy(out.lightViewProj, &TheShaderManager->SpotLightWorldToLightMatrix[0], sizeof(out.lightViewProj));
 
 		out.sceneIsLinear = LinearScene::Linear;
 		out.valid = true;
-		sCachedFrame = curFrame;
-		sCachedLight = f->SpotLight;
-		sCachedState = out;
 		return true;
 	}
 
@@ -369,6 +364,16 @@ namespace FlashlightDeferred {
 		return true;
 	}
 
+	// UNOFFICIAL 2026-12-25: Pre-warm the Vulkan compute pipeline, DFG LUT UBO, and lens cookie texture at startup
+	// so the very first flashlight toggle after boot never micro-freezes on SPIR-V pipeline creation or PNG decode.
+	inline void Prewarm(IDirect3DDevice9* d) {
+		if (!d || !TheShaderManager) return;
+		const FlashlightEffect* f = TheShaderManager->Effects.Flashlight;
+		if (!f || !f->Enabled) return;
+		EnsureComputeResources(d);
+		if (f->Deferred.Cookie > 0.0f) CookieTexture();
+	}
+
 	inline bool TryApplyCompute(IDirect3DDevice9* d, IDirect3DSurface9* target, const D3DSURFACE_DESC& t, const FrameState& fs) {
 		if (t.Format != D3DFMT_A16B16G16R16F || t.MultiSampleType != D3DMULTISAMPLE_NONE || !EnsureComputeResources(d)) return false;
 		const bool depthIsLinear = !Vm.on && DeferredDepth::LinearReady();
@@ -385,7 +390,7 @@ namespace FlashlightDeferred {
 		const bool shadowed = !Vm.on && fs.shadowed;
 		IDirect3DBaseTexture9* cookieTexture = Vm.on ? nullptr : fs.cookieTex;
 		const float cookieStrength = cookieTexture ? fs.cookieStrength : 0.0f;
-		const bool sceneIsLinear = Vm.on || fs.sceneIsLinear;
+		const bool sceneIsLinear = Vm.on || LinearScene::Linear;
 
 		const float gamma = LinearScene::Gamma > 1.0f ? LinearScene::Gamma : 2.2f;
 		const D3DXMATRIX& iv = TheRenderManager->InvViewMatrix;

@@ -32,8 +32,8 @@ layout(set = 2, binding = 0, std140) uniform SimUBO {
     vec4 simParams2;  // x = pinStrength, y = heightScale, z = activeCount, w = emitterCount
     vec4 simParams3;  // x = wakeCount, y = bMovieMode, z = 0, w = 0
     PatchInfo patches[64];
-    Emitter emitters[48];
-    Wake wakes[8];
+    Emitter emitters[96];
+    Wake wakes[16];
 } cb;
 
 float Hash21(ivec2 p) {
@@ -138,7 +138,7 @@ void main() {
 
     const PatchInfo p = cb.patches[activeIdx];
     const int slot = int(p.meta.w + 0.5);
-    const ivec2 base = ivec2((slot & 7) * 128, (slot >> 3) * 128);
+    const ivec2 base = ivec2((slot & 15) * 128, (slot >> 4) * 128);
     const ivec2 ac = base + ivec2(tx, ty);
 
     const float ts = p.origin.w;
@@ -295,10 +295,14 @@ void main() {
     }
 
     float hNew = max(fC.r + netFlux + deposit, 0.0);
-    // Soft organic rim absorption in outer 4 texels so blood never builds a square box wall
-    const int edgeDist = min(min(tx, 127 - tx), min(ty, 127 - ty));
-    if (edgeDist <= 3) {
-        const float rimDamp = mix(4.5, 0.8, float(edgeDist) / 3.0);
+    // UNOFFICIAL 2026-12-25: Noise-warped circular radial rim absorption replaces square box edge damping so spreading
+    // pools terminate in soft organic lobes and can NEVER hit a 90-degree straight square tile corner!
+    const float radFromCenter = length(vec2(float(tx) - 63.5, float(ty) - 63.5));
+    const float radNoise = (MicroRough(wC * 0.14) - 0.5) * 11.0 + (MicroRough(wC * 0.35) - 0.5) * 5.0;
+    const float edgeClearance = (60.5 - radFromCenter) + radNoise;
+    if (edgeClearance < 11.0) {
+        const float rimT = clamp(edgeClearance / 11.0, 0.0, 1.0);
+        const float rimDamp = mix(14.0, 0.40, rimT * rimT);
         hNew *= exp(-rimDamp * cb.simParams.x);
     }
 

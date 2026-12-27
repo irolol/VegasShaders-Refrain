@@ -32,6 +32,7 @@
 #include "DeferredWetness.h"	// UNOFFICIAL 2026-11-19 DeferredWetness: the land's water layer, drawn inside Apply; the film's sun highlight
 #include "VmCoat.h"
 #include "RainState.h"
+#include "ObjectMotion.h"
 #include <unordered_set>
 
 namespace DeferredSun {
@@ -754,7 +755,7 @@ namespace DeferredSun {
 		IDirect3DBaseTexture9* atlasTex = namedTex("TESR_ShadowAtlas");
 		IDirect3DBaseTexture9* charTex = CharMapCompiled ? namedTex("TESR_CharShadowMap") : nullptr;
 		IDirect3DBaseTexture9* cloudTex = (ForwardShadowsCompiled && ForwardCloudShadows::Active) ? namedTex("TESR_CloudShadow") : nullptr;
-		IDirect3DBaseTexture9* rtSunTex = RtSunCompiled ? namedTex("TESR_RtSunForward") : nullptr;
+		IDirect3DBaseTexture9* rtSunTex = (!Vm.on && RtSunCompiled) ? namedTex("TESR_RtSunForward") : nullptr;
 		IDirect3DBaseTexture9* oldAtlasTex = SunFadeDeferred::Fading ? namedTex("TESR_ShadowAtlasOld") : nullptr;
 		IDirect3DBaseTexture9* dynTex = SunFadeDeferred::Fading ? namedTex("TESR_ShadowDynamic") : nullptr;
 		const bool crossFadeActive = SunFadeDeferred::Fading && ForwardShadowsCompiled && oldAtlasTex != nullptr;
@@ -873,15 +874,13 @@ namespace DeferredSun {
 		// (Power Armor, NPCs) sample their own previous-frame RT shadow texels instead of lagging or smearing.
 		UINT flags2 = 0u;
 		if (TheSettingManager->GetSettingI("Shaders.PBR.Main", "PbrV3") != 0) flags2 |= 1u << 1u;	// kFlag2PbrV3
-		IDirect3DBaseTexture9* objMotionTex = (!Vm.on && RtSunCompiled && rtSunTex) ? namedTex("TESR_ObjectMotionBuffer") : nullptr;
+		// UNOFFICIAL 2026-12-25: Only bind TESR_ObjectMotionBuffer when ObjectMotion::Ready() (made THIS frame);
+		// DeferredSun runs before EffectChain's ObjectMotion::Render, so binding last frame's stale motion buffer
+		// smeared moving 3rd-person character shadows across wrong pixels.
+		IDirect3DBaseTexture9* objMotionTex = (!Vm.on && RtSunCompiled && rtSunTex && ObjectMotion::Ready()) ? namedTex("TESR_ObjectMotionBuffer") : nullptr;
 		if (objMotionTex) {
-			auto md = TheShaderManager->FindConstant("TESR_ObjectMotionData");
-			if (md != TheShaderManager->ConstantsTable.end() && md->second && md->second->x > 0.0f) {
-				flags |= 1u << 31u;	// kFlagObjectMotion
-				if (RtSunShadows::ForwardAge() >= 2u) flags2 |= 1u;	// kFlag2RtSunAge2
-			} else {
-				objMotionTex = nullptr;
-			}
+			flags |= 1u << 31u;	// kFlagObjectMotion
+			if (RtSunShadows::ForwardAge() >= 2u) flags2 |= 1u;	// kFlag2RtSunAge2
 		}
 		// UNOFFICIAL 2026-11-28 mountain shadows on the sunlight (core/TerrainShadowBridge.h): outdoors, the map live and published this frame,
 		// and SunFar's Vulkan pass running (only it can leave the land's part out on the pixels lit here). The first person too: its

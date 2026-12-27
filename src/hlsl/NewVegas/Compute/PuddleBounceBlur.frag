@@ -24,15 +24,15 @@ void main() {
     vec3 centerN = SmoothViewNormal(pixelUV);
 
     vec2 axis = (pc.pass == 0u) ? vec2(LowTexel.x, 0.0) : vec2(0.0, LowTexel.y);
-    // Widen slightly near camera where puddles occupy more pixels, tighten cleanly at distance.
-    float stride = mix(2.2, 1.2, smoothstep(120.0, 1400.0, centerZ));
+    // 7-tap separable bilateral with matching spatial footprint (25% fewer normal/depth fetches per pass).
+    float stride = mix(2.75, 1.5, smoothstep(120.0, 1400.0, centerZ));
     float zTol = centerZ * 0.028 + 3.5;
 
-    const float kG[5] = float[5](1.0, 0.88, 0.64, 0.38, 0.18);
+    const float kG[4] = float[4](1.0, 0.84, 0.56, 0.26);
     vec3 sumCol = center.rgb * kG[0];
     float sumW = kG[0];
 
-    for (int i = -4; i <= 4; i++) {
+    for (int i = -3; i <= 3; i++) {
         if (i == 0) continue;
         vec2 tapUV = clamp(centerUV + axis * (float(i) * stride), 0.5 * LowTexel, maxHalfUV);
         vec4 tap = textureLod(sampler2D(t_puddleBounceIn, POINT_S), tapUV, 0.0);

@@ -41,7 +41,7 @@ void PuddleWetMask(vec2 pixelUV, float depth, vec3 worldN, out float wetMask, ou
 vec3 TraceWetBounceRay(vec3 startV, vec3 dirV, float maxDist, float stepJitter, float dayAtten) {
     float prevT = 0.0;
     float prevZ = startV.z;
-    const int kSteps = 10;
+    const int kSteps = 8;
     vec3 hitCol = vec3(0.0);
     float hitConf = 0.0;
 
@@ -67,7 +67,7 @@ vec3 TraceWetBounceRay(vec3 startV, vec3 dirV, float maxDist, float stepJitter, 
             if (behind > 0.0 && behind < thick) {
                 float lo = prevT;
                 float hi = t;
-                for (int r = 0; r < 3; r++) {
+                for (int r = 0; r < 2; r++) {
                     float mid = 0.5 * (lo + hi);
                     float mz = startV.z + dirV.z * mid;
                     vec2 muv = (sXY + dXY * mid) / mz + uvBias;
@@ -154,56 +154,51 @@ void main() {
     float dayAtten = mix(0.95, 0.35, smoothstep(0.08, 0.55, cb.sunAmount.x));
     vec3 startV = P + Ns * (1.2 + depth * 0.003);
 
-    // 1) 8 stratified cosine-weighted hemisphere rays for wide indirect neon & wall bounce light.
-    // Wave 3: precomputed (sinT, cosT) pairs + incremental 45-degree rotation recurrence (1 sin/cos vs 8).
+    // 1) 4 stratified cosine-weighted hemisphere rays (90-deg apart, IGN-rotated; bilateral filter integrates ~300+ rays).
     vec3 diffuseSum = vec3(0.0);
-    const vec2 kElevSC[8] = vec2[8](
-        vec2(0.32, 0.9474175), vec2(0.68, 0.7332121), vec2(0.44, 0.8979978), vec2(0.82, 0.5723635),
-        vec2(0.38, 0.9249865), vec2(0.74, 0.6726069), vec2(0.54, 0.8416650), vec2(0.88, 0.4749737)
+    const vec2 kElevSC[4] = vec2[4](
+        vec2(0.35, 0.9367497), vec2(0.72, 0.6939741),
+        vec2(0.48, 0.8772685), vec2(0.85, 0.5267827)
     );
-    const float phi0 = ign0 * 0.78539816;
+    const float phi0 = ign0 * 1.57079633;
     float cPhi = cos(phi0), sPhi = sin(phi0);
-    const float kInvSqrt2 = 0.70710678;
-    for (int i = 0; i < 8; i++) {
+    for (int i = 0; i < 4; i++) {
         const float sinT = kElevSC[i].x;
         const float cosT = kElevSC[i].y;
         vec3 dirV = normalize((T * cPhi + B * sPhi) * sinT + Ns * cosT);
         float j = fract(ign1 + float(i) * 0.38196601);
         diffuseSum += TraceWetBounceRay(startV, dirV, maxDist, j, dayAtten) * cosT;
-        const float nc = (cPhi - sPhi) * kInvSqrt2;
-        const float ns = (cPhi + sPhi) * kInvSqrt2;
-        cPhi = nc; sPhi = ns;
+        // 90-degree rotation recurrence: (c, s) -> (-s, c)
+        const float nc = -sPhi;
+        sPhi = cPhi;
+        cPhi = nc;
     }
-    diffuseSum *= (1.0 / 4.2);
+    diffuseSum *= (1.0 / 2.13);
 
-    // 2) 4 broad glossy-lobe rays clustered around stretched reflection direction R for lush wet-asphalt colored sheen.
+    // 2) 2 broad glossy-lobe rays clustered symmetrically around stretched reflection direction R.
     vec3 R = reflect(V, Ns);
     if (dot(R, Ns) < 0.04) R = normalize(R + Ns * (0.04 - dot(R, Ns)));
-    // Align vertical stretch toward Ns so reflections stretch along the wet road toward the viewer.
     vec3 upInR = normalize(Ns - R * dot(Ns, R) + vec3(1.0e-4));
     vec3 sideInR = normalize(cross(R, upInR));
 
     vec3 glossySum = vec3(0.0);
     float spreadBase = mix(0.28, 0.14, standing);
-    const vec2 kLobe[4] = vec2[4](
-        vec2(-0.55, -0.35),
-        vec2( 0.55, -0.35),
-        vec2(-0.35,  0.65),
-        vec2( 0.35,  0.65)
+    const vec2 kLobe[2] = vec2[2](
+        vec2(-0.50, -0.32),
+        vec2( 0.50,  0.52)
     );
-    const float ang = (ign0 - 0.5) * 0.65;
+    const float ang = (ign0 - 0.5) * 1.15;
     const float ca = cos(ang), sa = sin(ang);
     const vec3 sideScaled = sideInR * (spreadBase * 0.85);
     const vec3 upScaled = upInR * (spreadBase * 1.65);
-    for (int i = 0; i < 4; i++) {
+    for (int i = 0; i < 2; i++) {
         vec2 o = vec2(kLobe[i].x * ca - kLobe[i].y * sa, kLobe[i].x * sa + kLobe[i].y * ca);
-        // Anisotropic stretch: taller along upInR (vertical wet-road streak), tighter horizontally.
         vec3 dirV = normalize(R + sideScaled * o.x + upScaled * o.y);
         if (dot(dirV, Ns) < 0.02) dirV = normalize(dirV + Ns * (0.02 - dot(dirV, Ns)));
-        float j = fract(ign1 + float(i + 8) * 0.38196601);
+        float j = fract(ign1 + float(i + 4) * 0.38196601);
         glossySum += TraceWetBounceRay(startV, dirV, maxDist * 1.35, j, dayAtten);
     }
-    glossySum *= 0.25;
+    glossySum *= 0.5;
 
     // Combine wide diffuse bounce + broad glossy wet sheen (puddles favor crisp reflection in Composite; soaked rims/asphalt take full bounce).
     float glossyShare = mix(0.85, 0.45, standing);

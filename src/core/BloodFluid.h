@@ -24,23 +24,26 @@
 #include "ManyLamps.h"
 #include "RenderRect.h"
 #include "RtLightUnits.h"
+#include "../effects/Puddles/PuddleMap.h"
 
 namespace BloodFluid {
 
-	inline constexpr int kMaxPatches = 64;
-	inline constexpr int kMaxEmitters = 48;
-	inline constexpr int kMaxWakes = 8;
+	inline constexpr int kMaxPatches = 256;          // 16x16 grid of 128x128 tiles in 2048x2048 persistent world atlas
+	inline constexpr int kMaxGpuPatches = 64;        // Nearest/active in-frustum patches uploaded to GPU UBOs per frame
+	inline constexpr int kMaxEmitters = 96;
+	inline constexpr int kMaxWakes = 16;
 	inline constexpr int kMaxGeysers = 16;
 	inline constexpr int kMaxJetLamps = 8;
-	inline constexpr int kMaxBursts = 16;
+	inline constexpr int kMaxBursts = 24;
+	inline constexpr int kMaxMicroSplashes = 16;
 	inline constexpr int kMaxSplats = 256;
 	inline constexpr int kMaxFootprints = 64;
-	inline constexpr int kMaxStoredSplats = 256;
-	inline constexpr int kMaxStoredFootprints = 256;
+	inline constexpr int kMaxStoredSplats = 512;
+	inline constexpr int kMaxStoredFootprints = 512;
 	inline constexpr int kMaxLensDrops = 24;
 	inline constexpr int kMaxGibChunks = 48;
 	inline constexpr int kTileSize = 128;
-	inline constexpr int kAtlasDim = 1024; // 8x8 grid of 128x128 tiles
+	inline constexpr int kAtlasDim = 2048; // 16x16 grid of 128x128 tiles
 	inline constexpr float kTexelSize = 1.75f; // ~224x224 world units per patch
 	inline constexpr float kGravityZ = -386.0f;
 	inline constexpr UInt32 kProcessListsAddr = 0x011E0E80;
@@ -133,6 +136,14 @@ namespace BloodFluid {
 	};
 	static_assert(sizeof(GpuGibChunk) == 80, "GpuGibChunk std140 mismatch");
 
+	struct GpuMicroSplash {
+		float originAge[4]; // xyz = foot impact world pos, w = age (s)
+		float dirPower[4];  // xy = walker horizontal vel dir, z = launch speed scale, w = signed strength (>0 water, <0 blood)
+		float color[4];     // rgb = blood hue (or water tint), w = decal level
+		float meta[4];      // x = duration (s), y = seed, z = radial crown mode (0=step, 1=landing), w = 0
+	};
+	static_assert(sizeof(GpuMicroSplash) == 64, "GpuMicroSplash std140 mismatch");
+
 	struct CapturePush {
 		UINT pointSampler;
 		UINT pad0, pad1, pad2;
@@ -143,9 +154,9 @@ namespace BloodFluid {
 		float cam[6][4];
 		float world[4];  // xyz = camPos, w = depthMode
 		float simDt[4];  // x = dt, y = poolVol, z = 0, w = 0
-		GpuPatchInfo patches[kMaxPatches];
+		GpuPatchInfo patches[kMaxGpuPatches];
 		GpuGeyser    geysers[kMaxGeysers];
-		float        patchColor[kMaxPatches][4];
+		float        patchColor[kMaxGpuPatches][4];
 		float        geyserColor[kMaxGeysers][4];
 	};
 	static_assert(sizeof(CaptureConstants) == 4256, "CaptureConstants layout mismatch");
@@ -154,11 +165,11 @@ namespace BloodFluid {
 		float simParams[4];  // dtSub, spreadSpeed, viscosity, dryTime
 		float simParams2[4]; // pinStrength, heightScale, activeCount, emitterCount
 		float simParams3[4]; // wakeCount, bMovieMode, 0, 0
-		GpuPatchInfo patches[kMaxPatches];
+		GpuPatchInfo patches[kMaxGpuPatches];
 		GpuEmitter emitters[kMaxEmitters];
 		GpuWake wakes[kMaxWakes];
 	};
-	static_assert(sizeof(SimConstants) == 3888, "SimConstants layout mismatch");
+	static_assert(sizeof(SimConstants) == 5680, "SimConstants layout mismatch");
 
 	struct ApplyPush {
 		UINT pointSampler;
@@ -177,10 +188,10 @@ namespace BloodFluid {
 		float gamma[4];    // gamma, 1/gamma, isLinear, depthMode
 		float ambient[4];
 		float skySH[9][4];
-		GpuPatchInfo patches[kMaxPatches];
+		GpuPatchInfo patches[kMaxGpuPatches];
 		GpuSplat     splats[kMaxSplats];
 		GpuFootprint footprints[kMaxFootprints];
-		float        patchColor[kMaxPatches][4];
+		float        patchColor[kMaxGpuPatches][4];
 		// (2026-12-09, pool sheen) the sun glint on pools, with the jets' sun shadow (same sources as JetsConstants)
 		float sunDir[4];             // toSun.xyz, w = sun valid (exterior)
 		float sunColor[4];           // linear sun radiance
@@ -223,7 +234,7 @@ namespace BloodFluid {
 		GpuLensDrop lensDrops[kMaxLensDrops];
 		GpuGibChunk gibChunks[kMaxGibChunks];
 		float       geyserColor[kMaxGeysers][4];
-		int         lampCounts[4];              // x = lampCount (0..8), yzw = 0
+		int         lampCounts[4];              // x = lampCount (0..8), y = microSplashCount (0..16), zw = 0
 		float       lampPosRad[kMaxJetLamps][4]; // xyz = world pos, w = radius (reach)
 		float       lampCol[kMaxJetLamps][4];    // rgb = linear light color (scaled by linearScales.x), w = 0
 		float       fogNear[4];                  // x = effOpacity, y = startDist, z = invRange, w = heightFalloff
@@ -236,8 +247,9 @@ namespace BloodFluid {
 		float       fogVol[4];                   // x = nvrBase (BaseDensity*tod*night), y = nvrExtra (sunsetBump + weatherImpact*vanillaStr), z = fogStartDistance, w = volFogPower
 		float       fogVol2[4];                  // x = nightExt, y = nightIns, z = 0, w = 0
 		float       fogShape[4];                 // x = (-1/LayerThickness if HeightLayer else nightHeightFalloff), y = (layerBase if HeightLayer else nightMaxHeight), z = HeightInfluence, w = MinDensityFloor
+		GpuMicroSplash microSplashes[kMaxMicroSplashes];
 	};
-	static_assert(sizeof(JetsConstants) == 8048, "JetsConstants layout mismatch");
+	static_assert(sizeof(JetsConstants) == 9584, "JetsConstants layout mismatch");
 
 	// UNOFFICIAL 2026-12-09 (decal colour): every blood colour is 4 floats. rgb = the hue, scaled so its brightest channel is about
 	// 0.68 (the CPU merge/compare thresholds and BloodJets expect that scale); [3] = the LEVEL: the linear albedo of the brightest
@@ -393,8 +405,16 @@ namespace BloodFluid {
 		float  wetness = 0.0f;
 		float  side = 1.0f;
 		float  scale = 1.0f;
+		int    style = 0; // 0=CombatBoot, 1=PowerArmor, 2=Dress/Cowboy, 3=Barefoot, 4=CreaturePaw
 		float  color[4] = { 0.68f, 0.02f, 0.015f, kDefaultBloodLevel };
 	};
+
+	struct FootwearCacheEntry {
+		int    style = 0;
+		float  scaleMul = 1.0f;
+		double checkedAt = -1e9;
+	};
+	inline std::unordered_map<UInt32, FootwearCacheEntry> FootwearCache;
 
 	struct WetZone {
 		float  x = 0.0f, y = 0.0f, z = 0.0f;
@@ -413,6 +433,21 @@ namespace BloodFluid {
 		float  stepAccum = 0.0f;
 		float  nextSide = 1.0f;
 		float  lastYaw = 0.0f;
+		float  lastVz = 0.0f;
+		bool   wasFalling = false;
+		double lastAudioAt = -10.0;
+		float  color[4] = { 0.68f, 0.02f, 0.015f, kDefaultBloodLevel };
+	};
+
+	struct MicroSplashState {
+		double startAt = 0.0;
+		double duration = 0.48;
+		float  origin[3] = {};
+		float  dir[2] = {};
+		float  speedScale = 1.0f;
+		float  signedStrength = 1.0f; // >0 = clear water puddle, <0 = wet blood pool
+		float  radialMode = 0.0f;     // 0 = directional footstep kick, 1 = 360 jump landing
+		float  seed = 0.0f;
 		float  color[4] = { 0.68f, 0.02f, 0.015f, kDefaultBloodLevel };
 	};
 
@@ -424,6 +459,8 @@ namespace BloodFluid {
 		UInt32 criticalStage = 0;
 		UInt8  creatureType = 0xFF;
 		UInt32 materialType = 6;
+		int    footStyle = 0;
+		float  footScale = 1.0f;
 		bool   bleeds = false;
 		bool   disintegrated = false;
 		bool   isGlowing = false;
@@ -491,6 +528,7 @@ namespace BloodFluid {
 	inline std::unordered_map<void*, std::array<float, 5>> BloodTexSetCache;	// hue + level, [4] = 0 not blood, 1 blood, 2 blood with a path colour
 	inline std::vector<GeyserState> Geysers;
 	inline std::vector<BurstState> Bursts;
+	inline std::vector<MicroSplashState> MicroSplashes;
 	inline std::vector<GibChunkState> GibChunks;
 	inline std::vector<BloodBlobState> BloodBlobs;
 	inline std::vector<LensDropState> LensDrops;
@@ -501,6 +539,7 @@ namespace BloodFluid {
 	inline size_t FootprintWriteCursor = 0;
 	inline size_t LensWriteCursor = 0;
 	inline size_t GibWriteCursor = 0;
+	inline size_t SplashWriteCursor = 0;
 
 	// Per-frame handoff from Apply() (pre-lighting) to ApplyJets() (pre/post-tonemap)
 	struct PendingJetsFrame {
@@ -535,6 +574,7 @@ namespace BloodFluid {
 		std::vector<GpuGeyser>             geysers;
 		std::vector<std::array<float, 4>>  geyserColors;
 		std::vector<GpuBurst>              bursts;
+		std::vector<GpuMicroSplash>        microSplashes;
 		std::vector<GpuGibChunk>           gibChunks;
 		std::vector<GpuLensDrop>           lensDrops;
 	};
@@ -1386,6 +1426,8 @@ namespace BloodFluid {
 		return nodes ? seen : 0;
 	}
 
+	inline void DetectFootwearStyle(Actor* actor, UInt8 creatureType, UInt32 refID, double now, int& outStyle, float& outScaleMul);
+
 	inline int ReadActors(RawActor* out, int maxActors, double now) {
 		WalkClock = now;
 		if (now - LastPruneClock > 10.0) {
@@ -1396,6 +1438,10 @@ namespace BloodFluid {
 			}
 			for (auto it = LimbRests.begin(); it != LimbRests.end();) {
 				if (now - it->second.time > 60.0) it = LimbRests.erase(it);
+				else ++it;
+			}
+			for (auto it = FootwearCache.begin(); it != FootwearCache.end();) {
+				if (now - it->second.checkedAt > 30.0) it = FootwearCache.erase(it);
 				else ++it;
 			}
 		}
@@ -1521,6 +1567,9 @@ namespace BloodFluid {
 								RecordLimbRestWalk(root, a.refID, rawCut);
 							}
 						}
+						if (!WetZones.empty()) {
+							DetectFootwearStyle(actor, a.creatureType, a.refID, now, a.footStyle, a.footScale);
+						}
 					}
 					n++;
 				}
@@ -1529,13 +1578,104 @@ namespace BloodFluid {
 		return n;
 	}
 
-	inline bool ReadPlayerPos(float* outPos, float& outYaw) {
+	inline void DetectFootwearStyle(Actor* actor, UInt8 creatureType, UInt32 refID, double now, int& outStyle, float& outScaleMul) {
+		outStyle = 0;
+		outScaleMul = 1.0f;
+		if (!actor) return;
+		auto it = FootwearCache.find(refID);
+		if (it != FootwearCache.end() && (now - it->second.checkedAt) < 2.0) {
+			outStyle = it->second.style;
+			outScaleMul = it->second.scaleMul;
+			return;
+		}
+		int style = 0;
+		float scaleMul = 1.0f;
+		if (creatureType != 0xFF && creatureType != 3) {
+			// Non-humanoid beasts/animals/ghouls/insects
+			if (creatureType == 4) { style = 3; scaleMul = 0.94f; } // feral ghoul -> barefoot
+			else { style = 4; scaleMul = 1.05f; } // creature paw/claw
+		} else {
+			bool hasPowerArmor = false, hasCombatBoot = false, hasDress = false, hasBarefoot = false, hasPaw = false, hasOutfit = false, hasSuperMutant = false;
+			auto inspectStr = [&](const char* s) {
+				if (!s || !s[0]) return;
+				if (ContainsLowerSubstr(s, "powerarmor") || ContainsLowerSubstr(s, "t45") || ContainsLowerSubstr(s, "t51") ||
+					ContainsLowerSubstr(s, "enclave") || ContainsLowerSubstr(s, "remnant") || ContainsLowerSubstr(s, "hellfire") ||
+					ContainsLowerSubstr(s, "tesla") || ContainsLowerSubstr(s, "scorchedsierra") || ContainsLowerSubstr(s, "gannon") ||
+					ContainsLowerSubstr(s, "salvagedpa")) {
+					hasPowerArmor = true; hasOutfit = true;
+				} else if (ContainsLowerSubstr(s, "combatarmor") || ContainsLowerSubstr(s, "ranger") || ContainsLowerSubstr(s, "riot") ||
+					ContainsLowerSubstr(s, "recon") || ContainsLowerSubstr(s, "leather") || ContainsLowerSubstr(s, "metalarmor") ||
+					ContainsLowerSubstr(s, "raider") || ContainsLowerSubstr(s, "merc") || ContainsLowerSubstr(s, "vault") ||
+					ContainsLowerSubstr(s, "ncrtrooper") || ContainsLowerSubstr(s, "legion") || ContainsLowerSubstr(s, "boot") ||
+					ContainsLowerSubstr(s, "armor") || ContainsLowerSubstr(s, "stealth")) {
+					hasCombatBoot = true; hasOutfit = true;
+				} else if (ContainsLowerSubstr(s, "suit") || ContainsLowerSubstr(s, "formal") || ContainsLowerSubstr(s, "dress") ||
+					ContainsLowerSubstr(s, "prewar") || ContainsLowerSubstr(s, "duster") || ContainsLowerSubstr(s, "gambler") ||
+					ContainsLowerSubstr(s, "benny") || ContainsLowerSubstr(s, "king") || ContainsLowerSubstr(s, "tux") ||
+					ContainsLowerSubstr(s, "cowboy") || ContainsLowerSubstr(s, "settler") || ContainsLowerSubstr(s, "wanderer") ||
+					ContainsLowerSubstr(s, "sheriff") || ContainsLowerSubstr(s, "sleepwear") || ContainsLowerSubstr(s, "robe") ||
+					ContainsLowerSubstr(s, "shoe") || ContainsLowerSubstr(s, "outfit")) {
+					hasDress = true; hasOutfit = true;
+				} else if (ContainsLowerSubstr(s, "supermutant") || ContainsLowerSubstr(s, "nightkin")) {
+					hasSuperMutant = true; hasOutfit = true;
+				} else if (ContainsLowerSubstr(s, "feral") || ContainsLowerSubstr(s, "barefoot") || ContainsLowerSubstr(s, "tribal") ||
+					ContainsLowerSubstr(s, "whitelegs") || ContainsLowerSubstr(s, "sorrows") || ContainsLowerSubstr(s, "deadhorses")) {
+					hasBarefoot = true;
+				} else if (ContainsLowerSubstr(s, "dog") || ContainsLowerSubstr(s, "coyote") || ContainsLowerSubstr(s, "deathclaw") ||
+					ContainsLowerSubstr(s, "gecko") || ContainsLowerSubstr(s, "yaoguai") || ContainsLowerSubstr(s, "molerat") ||
+					ContainsLowerSubstr(s, "nightstalker")) {
+					hasPaw = true;
+				}
+			};
+			NiNode* root = actor->GetNode();
+			if (root) {
+				NiAVObject* stack[128];
+				int top = 0, seen = 0;
+				stack[top++] = root;
+				while (top > 0 && seen < 256) {
+					NiAVObject* obj = stack[--top];
+					if (!obj) continue;
+					seen++;
+					inspectStr(obj->m_pcName);
+					if (NiNode* node = obj->IsNiNode()) {
+						for (UInt32 ci = 0; ci < node->m_children.end && top < 128; ci++) {
+							if (node->m_children.data[ci]) stack[top++] = node->m_children.data[ci];
+						}
+					} else if (NiGeometry* geo = (NiGeometry*)obj) {
+						BSShaderProperty* prop = (BSShaderProperty*)geo->GetProperty(NiProperty::PropertyType::kType_Shade);
+						if (prop) {
+							const UInt32 vt = *(UInt32*)prop;
+							if (vt == 0x10AE0D0u || vt == 0x10B9910u) {
+								BSShaderPPLightingProperty* lp = (BSShaderPPLightingProperty*)prop;
+								const NiSourceTexture* diff = lp->ppTextures[0] ? lp->ppTextures[0][0] : nullptr;
+								if (diff && diff->ddsPath1) inspectStr(diff->ddsPath1);
+							}
+						}
+					}
+				}
+			}
+			if (hasPaw) { style = 4; scaleMul = 1.05f; }
+			else if (hasPowerArmor) { style = 1; scaleMul = 1.32f; }
+			else if (hasSuperMutant) { style = 1; scaleMul = 1.38f; }
+			else if (hasCombatBoot) { style = 0; scaleMul = 1.0f; }
+			else if (hasDress) { style = 2; scaleMul = 0.94f; }
+			else if (hasBarefoot || !hasOutfit) { style = 3; scaleMul = 0.92f; }
+		}
+		FootwearCache[refID] = { style, scaleMul, now };
+		outStyle = style;
+		outScaleMul = scaleMul;
+	}
+
+	inline bool ReadPlayerPos(float* outPos, float& outYaw, int& outFootStyle, float& outFootScale, double now) {
+		outFootStyle = 0;
+		outFootScale = 1.0f;
 		__try {
 			if (Player) {
 				outPos[0] = Player->pos.x;
 				outPos[1] = Player->pos.y;
 				outPos[2] = Player->pos.z;
 				outYaw = -Player->rot.z;
+				DetectFootwearStyle((Actor*)Player, 0xFF, 0x14u, now, outFootStyle, outFootScale);
 				return true;
 			}
 		} __except (EXCEPTION_EXECUTE_HANDLER) {}
@@ -1608,6 +1748,7 @@ namespace BloodFluid {
 		LimbRests.clear();
 		Geysers.clear();
 		Bursts.clear();
+		MicroSplashes.clear();
 		GibChunks.clear();
 		BloodBlobs.clear();
 		LensDrops.clear();
@@ -1624,6 +1765,7 @@ namespace BloodFluid {
 		SpeciesBloodColor.clear();
 		Geysers.clear();
 		Bursts.clear();
+		MicroSplashes.clear();
 		GibChunks.clear();
 		BloodBlobs.clear();
 		LensDrops.clear();
@@ -1637,7 +1779,9 @@ namespace BloodFluid {
 		FootprintWriteCursor = 0;
 		LensWriteCursor = 0;
 		GibWriteCursor = 0;
+		SplashWriteCursor = 0;
 		PendingJets.valid = false;
+		PuddleMap::ResetStepRipples();
 		LastGameDays = -1.0;
 		ClockCheckGameHour = -1.0f;
 		ClockCheckGameDays = -1.0;
@@ -1722,7 +1866,7 @@ namespace BloodFluid {
 				return;
 			}
 		}
-		if (WetZones.size() >= 96) {
+		if (WetZones.size() >= 256) {
 			size_t oldest = 0;
 			for (size_t i = 1; i < WetZones.size(); i++) if (WetZones[i].expireAt < WetZones[oldest].expireAt) oldest = i;
 			WetZones.erase(WetZones.begin() + (ptrdiff_t)oldest);
@@ -1772,6 +1916,64 @@ namespace BloodFluid {
 			GibWriteCursor++;
 		}
 	}
+
+	inline void PushMicroSplash(const MicroSplashState& ms) {
+		if (MicroSplashes.size() < (size_t)kMaxMicroSplashes) {
+			MicroSplashes.push_back(ms);
+		} else {
+			MicroSplashes[SplashWriteCursor % kMaxMicroSplashes] = ms;
+			SplashWriteCursor++;
+		}
+	}
+
+	// UNOFFICIAL 2026-12-25 Native FNV 3D Sound Playback via BSAudioManager (verified against FNV 1.4.0.525 / JIP LN):
+	// Vanilla FalloutNV.esm SOUN FormIDs:
+	//   FSTWaterSneakL = 0x00020617, FSTWaterSneakR = 0x00020618
+	//   FSTWaterWalkL  = 0x00020615, FSTWaterWalkR  = 0x00020616
+	//   FSTWaterRunL   = 0x00027051, FSTWaterRunR   = 0x00027052
+	//   FSTWaterLand   = 0x00020619
+	struct FnvSoundHandle {
+		UInt32 id;
+		UInt8  byte04;
+		UInt8  pad[3];
+		UInt32 unk08;
+	};
+	static_assert(sizeof(FnvSoundHandle) == 12, "FnvSoundHandle size mismatch");
+
+	inline void PlayFnvSound3D(UInt32 formID, float x, float y, float z) {
+		if (formID == 0 || !TheSettingManager || TheSettingManager->GameLoading) return;
+		__try {
+			TESForm* form = CdeclCall<TESForm*>(0x004839C0u, formID);
+			if (!form) return;
+			FnvSoundHandle snd = { 0xFFFFFFFFu, 0, { 0, 0, 0 }, 0 };
+			using InitSoundFn = void(__thiscall*)(void*, FnvSoundHandle*, UInt32, UInt32);
+			using SetPosFn    = void(__thiscall*)(FnvSoundHandle*, float, float, float);
+			using PlayFn      = void(__thiscall*)(FnvSoundHandle*, UInt32);
+			((InitSoundFn)0x00AE5870u)((void*)0x011F6EF0u, &snd, formID, 0x00000102u);
+			if (snd.id != 0xFFFFFFFFu) {
+				((SetPosFn)0x00AD8B60u)(&snd, x, y, z);
+				((PlayFn)0x00AD8830u)(&snd, 0u);
+			}
+		} __except (EXCEPTION_EXECUTE_HANDLER) {}
+	}
+
+	struct PuddleStepContext {
+		bool  active = false;
+		bool  visuals = false;
+		bool  audio = false;
+		float strength = 1.0f;
+		float level = 0.0f;
+		float coverage = 0.0f;
+		float edgeSoftness = 0.1f;
+		float invSize = 1.0f / 250.0f;
+		float quality = 0.0f;
+	};
+
+	struct BloodStepContext {
+		bool footprints = true;
+		bool splashVisuals = true;
+		bool splashAudio = true;
+	};
 
 	inline void SpawnLensDroplets(const float* origin, const float* playerPos, UInt32 seedBase, int dropCount, bool bMovie, double now, const float* bloodCol = nullptr, UInt32 ownerRefID = 0) {
 		const float* col = bloodCol ? bloodCol : kDefaultBloodColor;
@@ -1827,13 +2029,16 @@ namespace BloodFluid {
 			Bursts.push_back(bs);
 		}
 
-		// Extra crisp decal-style ground spatters thrown around regular combat dismemberments/kills
-		if (burstsOn) {
-			const int floorSpats = dismembered ? (bMovie ? 3 : 2) : 1;
-			for (int i = 0; i < floorSpats; i++) {
+		// Directional ballistic floor spatter fan + surrounding micro-droplet spray ring
+		// Radiates outward past the pool shoreline so kills have crisp gritty splatter on dirt/concrete even with HideVanillaDecals=true
+		{
+			const float baseAng = atan2f(awayY, awayX);
+			const int fanSpats = dismembered ? (bMovie ? 5 : 4) : (bMovie ? 4 : 3);
+			for (int i = 0; i < fanSpats; i++) {
 				const UInt32 h = seedBase * 67u + (UInt32)i * 157u;
-				const float ang = Hash01(h + 1u) * 6.28318f;
-				const float rOff = 14.0f + 34.0f * Hash01(h + 2u);
+				const float spread = (Hash01(h + 1u) - 0.5f) * (i < 2 ? 1.25f : 3.20f);
+				const float ang = baseAng + spread;
+				const float rOff = (i < 2 ? 24.0f : 36.0f) + 52.0f * Hash01(h + 2u);
 				SplatState fs = {};
 				fs.ownerRefID = ownerRefID;
 				fs.bornAt = now;
@@ -1842,11 +2047,33 @@ namespace BloodFluid {
 				fs.origin[1] = origin[1] + sinf(ang) * rOff;
 				fs.origin[2] = groundZ + slopeX * (fs.origin[0] - origin[0]) + slopeY * (fs.origin[1] - origin[1]);
 				fs.dir[0] = cosf(ang); fs.dir[1] = sinf(ang); fs.dir[2] = 0.0f;
-				fs.radius = (11.0f + 14.0f * Hash01(h + 3u)) * (bMovie ? 1.25f : 1.0f);
-				fs.reach = 1.25f + 0.95f * Hash01(h + 4u);
+				fs.radius = (22.0f + 24.0f * Hash01(h + 3u)) * (dismembered ? 1.18f : 1.0f) * (bMovie ? 1.25f : 1.0f);
+				fs.reach = 1.45f + 1.05f * Hash01(h + 4u);
 				fs.seed = Hash01(h + 5u) * 200.0f;
-				fs.strength = 1.05f + 0.35f * Hash01(h + 6u);
+				fs.strength = 1.10f + 0.35f * Hash01(h + 6u);
 				fs.maxDrip = -1.0f; // floor spatter sentinel
+				CopyBloodColor(fs.color, col);
+				PushSplat(fs);
+			}
+			// Wide surrounding spray-mist / satellite droplet halo around the body
+			const int ringSpats = dismembered ? 3 : 2;
+			for (int i = 0; i < ringSpats; i++) {
+				const UInt32 h = seedBase * 109u + (UInt32)i * 223u;
+				const float ang = baseAng + ((float)i - 0.5f * (float)(ringSpats - 1)) * 2.1f + (Hash01(h + 1u) - 0.5f) * 0.9f;
+				const float rOff = 18.0f + 42.0f * Hash01(h + 2u);
+				SplatState fs = {};
+				fs.ownerRefID = ownerRefID;
+				fs.bornAt = now;
+				fs.spaceKey = spaceKey;
+				fs.origin[0] = origin[0] + cosf(ang) * rOff;
+				fs.origin[1] = origin[1] + sinf(ang) * rOff;
+				fs.origin[2] = groundZ + slopeX * (fs.origin[0] - origin[0]) + slopeY * (fs.origin[1] - origin[1]);
+				fs.dir[0] = cosf(ang); fs.dir[1] = sinf(ang); fs.dir[2] = 0.0f;
+				fs.radius = (34.0f + 26.0f * Hash01(h + 3u)) * (bMovie ? 1.20f : 1.0f);
+				fs.reach = 1.20f + 0.65f * Hash01(h + 4u);
+				fs.seed = Hash01(h + 5u) * 200.0f + 37.0f;
+				fs.strength = 0.85f + 0.25f * Hash01(h + 6u);
+				fs.maxDrip = -2.0f; // fine micro-spray halo sentinel (< -1.5)
 				CopyBloodColor(fs.color, col);
 				PushSplat(fs);
 			}
@@ -1936,7 +2163,17 @@ namespace BloodFluid {
 			s.reach = (135.0f + 65.0f * Hash01(seedBase + i * 23u)) * sizeScale * (0.90f + 0.30f * bMovieScale);
 			s.seed = Hash01(seedBase + i * 113u) * 100.0f;
 			s.strength = strength * (i == 0 ? 1.15f : 0.92f) * (0.95f + 0.25f * bMovieScale);
-			s.maxDrip = (64.0f + 66.0f * Hash01(seedBase + i * 53u)) * sizeScale * bMovieScale;
+			// Logical drip probability: heavy/primary blasts almost always carry enough pooled mass to drip (~86%),
+			// while lighter/secondary spray hits drip ~68% of the time (~32% cling cleanly without dripping).
+			const float dripChance = (dismembered && i == 0) ? 0.88f : (dismembered ? 0.72f : 0.65f);
+			const float dripRoll = Hash01(seedBase + i * 67u + 17u);
+			if (dripRoll < dripChance) {
+				const float dripU = Hash01(seedBase + i * 53u);
+				// Organic distribution from short sluggish runs to heavy arterial streaks
+				s.maxDrip = (34.0f + 68.0f * powf(dripU, 1.25f)) * sizeScale * bMovieScale;
+			} else {
+				s.maxDrip = 0.0f;
+			}
 			CopyBloodColor(s.color, col);
 			PushSplat(s);
 		}
@@ -2014,7 +2251,7 @@ namespace BloodFluid {
 			// Ballistic blood blobs tracked on CPU: skewed 3-tier sizes landing as crisp ground spatters & irregular pools
 			const int blobCount = bMovie ? 34 : 22;
 			for (int i = 0; i < blobCount; i++) {
-				if (BloodBlobs.size() >= 128) BloodBlobs.erase(BloodBlobs.begin());
+				if (BloodBlobs.size() >= 256) BloodBlobs.erase(BloodBlobs.begin());
 				const UInt32 h = seedBase * 137u + (UInt32)i * 251u;
 				const float ang = ((float)i + 0.85f * Hash01(h + 1u)) * (6.28318f / (float)blobCount);
 				const float szU = Hash01(h + 5u);
@@ -2092,7 +2329,13 @@ namespace BloodFluid {
 				s.reach = (145.0f + 70.0f * Hash01(h + 5u)) * wallSplatScale * (0.90f + 0.30f * bMovieScale);
 				s.seed = Hash01(h + 6u) * 100.0f;
 				s.strength = 1.22f * (0.95f + 0.25f * bMovieScale);
-				s.maxDrip = (68.0f + 68.0f * Hash01(h + 7u)) * wallSplatScale * bMovieScale;
+				// ~76% of omnidirectional gib wall hits drip with varied lengths; ~24% cling cleanly as non-dripping spray
+				if (Hash01(h + 9u) < 0.76f) {
+					const float dripU = Hash01(h + 7u);
+					s.maxDrip = (36.0f + 70.0f * powf(dripU, 1.25f)) * wallSplatScale * bMovieScale;
+				} else {
+					s.maxDrip = 0.0f;
+				}
 				CopyBloodColor(s.color, col);
 				PushSplat(s);
 			}
@@ -2106,7 +2349,8 @@ namespace BloodFluid {
 	inline uint32_t PlayerPrintSeq = 0;	// UNOFFICIAL 2026-12-09 Footprints: the last foot event the blood took
 
 	inline void TrackWalker(UInt32 refID, const float* pos, float defaultYaw, float walkScale, float maxDistSq, const float* camPos,
-		UInt32 spaceKey, double now, float dt, float dryTime, bool bMovie, std::vector<GpuWake>& outWakes, bool enableFootprints) {
+		UInt32 spaceKey, double now, float dt, float dryTime, bool bMovie, std::vector<GpuWake>& outWakes,
+		const BloodStepContext& bloodCtx, const PuddleStepContext& puddleCtx, int footStyle = 0) {
 
 		const float cdx = pos[0] - camPos[0], cdy = pos[1] - camPos[1], cdz = pos[2] - camPos[2];
 		if ((cdx * cdx + cdy * cdy + cdz * cdz) > maxDistSq) return;
@@ -2119,21 +2363,35 @@ namespace BloodFluid {
 			return;
 		}
 
-		float distXY = 0.0f, yaw = defaultYaw, vx = 0.0f, vy = 0.0f;
+		float distXY = 0.0f, yaw = defaultYaw, vx = 0.0f, vy = 0.0f, vz = 0.0f;
+		bool landedHard = false;
 		if (w.hasLast) {
 			const float dx = pos[0] - w.lastPos[0], dy = pos[1] - w.lastPos[1], dz = pos[2] - w.lastPos[2];
 			distXY = sqrtf(dx * dx + dy * dy);
-			if (distXY > 80.0f || fabsf(dz) > 64.0f) {
+			if (distXY > 80.0f || fabsf(dz) > 96.0f) {
 				w.lastPos[0] = pos[0]; w.lastPos[1] = pos[1]; w.lastPos[2] = pos[2];
+				w.wasFalling = false;
+				w.lastVz = 0.0f;
 				return;
 			}
+			if (dt > 1e-4f) {
+				vx = dx / dt;
+				vy = dy / dt;
+				vz = dz / dt;
+			}
+			if (vz < -95.0f) {
+				w.wasFalling = true;
+			} else if (w.wasFalling && fabsf(vz) < 28.0f) {
+				landedHard = true;
+				w.wasFalling = false;
+			} else if (vz > 20.0f) {
+				w.wasFalling = false;
+			}
+			w.lastVz = vz;
+
 			if (distXY > 0.35f) {
 				yaw = atan2f(dy, dx);
 				w.lastYaw = yaw;
-				if (dt > 1e-4f) {
-					vx = dx / dt;
-					vy = dy / dt;
-				}
 			} else {
 				yaw = w.lastYaw;
 			}
@@ -2142,6 +2400,10 @@ namespace BloodFluid {
 		}
 		w.lastPos[0] = pos[0]; w.lastPos[1] = pos[1]; w.lastPos[2] = pos[2];
 		w.hasLast = true;
+
+		const float speedXY = sqrtf(vx * vx + vy * vy);
+		const float dirX = speedXY > 1.0f ? (vx / speedXY) : cosf(yaw);
+		const float dirY = speedXY > 1.0f ? (vy / speedXY) : sinf(yaw);
 
 		int inPatchSlot = -1;
 		bool inWetBlood = false;
@@ -2161,43 +2423,129 @@ namespace BloodFluid {
 			w.wetBoots = 1.0f;
 			if (wetCol) CopyBloodColor(w.color, wetCol);
 			if (inPatchSlot >= 0 && Patches[inPatchSlot].active && Patches[inPatchSlot].spaceKey == spaceKey &&
-				distXY > 0.5f && (int)outWakes.size() < kMaxWakes) {
+				(distXY > 0.5f || landedHard) && (int)outWakes.size() < kMaxWakes) {
 				GpuWake wk = {};
 				wk.posRad[0] = pos[0];
 				wk.posRad[1] = pos[1];
 				wk.posRad[2] = pos[2];
-				wk.posRad[3] = 16.0f * walkScale;
+				wk.posRad[3] = (landedHard ? 24.0f : 16.0f) * walkScale;
 				wk.velStr[0] = std::clamp(vx * 0.25f, -24.0f, 24.0f);
 				wk.velStr[1] = std::clamp(vy * 0.25f, -24.0f, 24.0f);
-				wk.velStr[2] = std::clamp(distXY / (std::max)(dt * 120.0f, 1.0f), 0.35f, 1.6f);
+				wk.velStr[2] = landedHard ? 1.85f : std::clamp(distXY / (std::max)(dt * 120.0f, 1.0f), 0.35f, 1.6f);
 				wk.velStr[3] = (float)inPatchSlot;
 				outWakes.push_back(wk);
 			}
 		}
 
-		if (!enableFootprints || w.wetBoots <= 0.08f) return;
+		// Helper to emit a puddle or blood microsplash + expanding puddle ripple + FNV 3D water audio
+		auto emitStepSplash = [&](float fx, float fy, float fz, bool isLanding, bool isRightFoot, UInt32 seedVal) {
+			const bool nearCam = (cdx * cdx + cdy * cdy + cdz * cdz) < (1400.0f * 1400.0f);
+			if (!nearCam) return;
+
+			const float gaitScale = isLanding
+				? 1.45f
+				: std::clamp(0.58f + (speedXY / 230.0f) * 0.72f, 0.55f, 1.45f);
+
+			if (inWetBlood) {
+				if (bloodCtx.splashVisuals) {
+					MicroSplashState ms = {};
+					ms.startAt = now;
+					ms.duration = isLanding ? 0.54 : 0.44;
+					ms.origin[0] = fx; ms.origin[1] = fy; ms.origin[2] = fz;
+					ms.dir[0] = dirX; ms.dir[1] = dirY;
+					ms.speedScale = gaitScale * (bMovie ? 1.22f : 0.95f);
+					ms.signedStrength = -(gaitScale * (bMovie ? 1.25f : 0.95f)); // negative => wet blood liquid
+					ms.radialMode = isLanding ? 1.0f : 0.0f;
+					ms.seed = Hash01(seedVal) * 200.0f;
+					CopyBloodColor(ms.color, w.color);
+					PushMicroSplash(ms);
+				}
+				if (bloodCtx.splashAudio && (now - w.lastAudioAt) >= 0.16) {
+					w.lastAudioAt = now;
+					// Subtle shallow squelch/splash using vanilla FSTWaterSneak (walk) / FSTWaterWalk (run) / FSTWaterLand (landing)
+					UInt32 fid = 0x00020617u;
+					if (isLanding) fid = 0x00020619u;
+					else if (speedXY > 210.0f) fid = isRightFoot ? 0x00020616u : 0x00020615u;
+					else fid = isRightFoot ? 0x00020618u : 0x00020617u;
+					PlayFnvSound3D(fid, fx, fy, fz);
+				}
+				return;
+			}
+
+			if (puddleCtx.active) {
+				const float standing = PuddleMap::SampleStandingWater(fx, fy, fz, puddleCtx.level, puddleCtx.coverage, puddleCtx.edgeSoftness, puddleCtx.invSize, puddleCtx.quality);
+				if (standing > 0.18f) {
+					const float depthScale = std::clamp(0.55f + standing * 0.65f, 0.55f, 1.20f);
+					const float str = gaitScale * depthScale * puddleCtx.strength;
+					if (puddleCtx.visuals && str > 0.05f) {
+						PuddleMap::PushStepRipple(fx, fy, now, str * (isLanding ? 1.35f : 0.95f));
+						MicroSplashState ms = {};
+						ms.startAt = now;
+						ms.duration = isLanding ? 0.56 : 0.44;
+						ms.origin[0] = fx; ms.origin[1] = fy; ms.origin[2] = fz;
+						ms.dir[0] = dirX; ms.dir[1] = dirY;
+						ms.speedScale = gaitScale * (0.85f + 0.30f * standing);
+						ms.signedStrength = str; // positive => clear rainwater droplet
+						ms.radialMode = isLanding ? 1.0f : 0.0f;
+						ms.seed = Hash01(seedVal ^ 0x5A3C91u) * 200.0f;
+						ms.color[0] = 0.85f; ms.color[1] = 0.92f; ms.color[2] = 1.0f; ms.color[3] = standing;
+						PushMicroSplash(ms);
+					}
+					if (puddleCtx.audio && (now - w.lastAudioAt) >= 0.16) {
+						w.lastAudioAt = now;
+						UInt32 fid = 0x00020615u;
+						if (isLanding) fid = 0x00020619u; // FSTWaterLand
+						else if (speedXY > 210.0f) fid = isRightFoot ? 0x00027052u : 0x00027051u; // FSTWaterRunR/L
+						else if (speedXY > 105.0f) fid = isRightFoot ? 0x00020616u : 0x00020615u; // FSTWaterWalkR/L
+						else fid = isRightFoot ? 0x00020618u : 0x00020617u; // FSTWaterSneakR/L
+						PlayFnvSound3D(fid, fx, fy, fz);
+					}
+				}
+			}
+		};
+
+		if (landedHard) {
+			emitStepSplash(pos[0], pos[1], pos[2], true, false, refID * 73u + (UInt32)(now * 100.0));
+		}
+
+		const bool needStepTrack = (bloodCtx.footprints && w.wetBoots > 0.08f) || inWetBlood || puddleCtx.active;
+		if (!needStepTrack) return;
 
 		w.stepAccum += distXY;
-		const float stepLen = 44.0f * walkScale;
+		const float stepLen = 40.0f * walkScale;
 		if (w.stepAccum >= stepLen) {
 			w.stepAccum = fmodf(w.stepAccum, stepLen);
 			const float rightX = sinf(yaw);
 			const float rightY = -cosf(yaw);
-			FootprintState fp = {};
-			fp.bornAt = now;
-			fp.spaceKey = spaceKey;
-			fp.pos[0] = pos[0] + rightX * (w.nextSide * 7.2f * walkScale);
-			fp.pos[1] = pos[1] + rightY * (w.nextSide * 7.2f * walkScale);
-			fp.pos[2] = pos[2];
-			fp.yaw = yaw;
-			fp.wetness = w.wetBoots;
-			fp.side = w.nextSide;
-			fp.scale = walkScale;
-			CopyBloodColor(fp.color, w.color);
-			PushFootprint(fp);
+			const bool isRight = w.nextSide >= 0.0f;
+			const UInt32 stepSeed = refID * 37u + (UInt32)(now * 100.0) + (isRight ? 13u : 71u);
+			// Natural slight outward toe splay (~4.5 deg) + tiny human step jitter so prints never look machine-stamped
+			const float splay = w.nextSide * (0.075f + 0.035f * (Hash01(stepSeed) - 0.5f));
+			const float latOff = w.nextSide * (6.6f + 0.9f * (Hash01(stepSeed + 3u) - 0.5f)) * walkScale;
+			const float footX = pos[0] + rightX * latOff;
+			const float footY = pos[1] + rightY * latOff;
+			const float footZ = pos[2];
+
+			emitStepSplash(footX, footY, footZ, false, isRight, stepSeed);
+
+			if (bloodCtx.footprints && w.wetBoots > 0.08f) {
+				FootprintState fp = {};
+				fp.bornAt = now;
+				fp.spaceKey = spaceKey;
+				fp.pos[0] = footX;
+				fp.pos[1] = footY;
+				fp.pos[2] = footZ;
+				fp.yaw = yaw + splay;
+				fp.wetness = w.wetBoots;
+				fp.side = w.nextSide;
+				fp.scale = walkScale;
+				fp.style = footStyle;
+				CopyBloodColor(fp.color, w.color);
+				PushFootprint(fp);
+			}
 
 			w.nextSide = -w.nextSide;
-			if (!inWetBlood) w.wetBoots *= (bMovie ? 0.90f : 0.84f);
+			if (!inWetBlood) w.wetBoots *= (bMovie ? 0.87f : 0.80f);
 		}
 	}
 
@@ -2255,9 +2603,10 @@ namespace BloodFluid {
 	}
 
 	inline void UpdateSimulation(double now, float dt, const float* camPos, const float* camFwd, bool isExterior, float maxDist,
+		bool bloodEnabled, const PuddleStepContext& puddleCtx,
 		std::vector<int>& outActiveSlots, std::vector<GpuEmitter>& outEmitters, std::vector<GpuWake>& outWakes,
 		std::vector<GpuGeyser>& outGeysers, std::vector<std::array<float, 4>>& outGeyserColors,
-		std::vector<GpuBurst>& outBursts, std::vector<GpuSplat>& outSplats,
+		std::vector<GpuBurst>& outBursts, std::vector<GpuMicroSplash>& outMicroSplashes, std::vector<GpuSplat>& outSplats,
 		std::vector<GpuFootprint>& outFootprints, std::vector<GpuLensDrop>& outLensDrops,
 		std::vector<GpuGibChunk>& outGibChunks, bool& outBMovie, float& outPoolVol) {
 
@@ -2267,6 +2616,7 @@ namespace BloodFluid {
 		outGeysers.clear();
 		outGeyserColors.clear();
 		outBursts.clear();
+		outMicroSplashes.clear();
 		outSplats.clear();
 		outFootprints.clear();
 		outLensDrops.clear();
@@ -2294,17 +2644,22 @@ namespace BloodFluid {
 		LastCamPos[0] = camPos[0]; LastCamPos[1] = camPos[1]; LastCamPos[2] = camPos[2];
 		HasLastCam = true;
 
-		outBMovie = TheSettingManager->GetSettingI("Shaders.BloodFluid.Main", "BMovieMode") != 0;
-		{	// (2026-12-09, round 7, owner: brighter outside than inside, wants separate sliders and lower) brightness and sheen, each
-			// with its own exterior and interior value; a missing key (an older toml) is 1
-			auto readF = [](const char* key, float lo, float hi) {
-				SettingManager::Configuration::ConfigNode node;
-				return TheSettingManager->Config.FillNode(&node, "Shaders.BloodFluid.Main", key) ?
-					std::clamp(TheSettingManager->GetSettingF("Shaders.BloodFluid.Main", key), lo, hi) : 1.0f;
-			};
-			LevelScale = readF(isExterior ? "BrightnessExterior" : "BrightnessInterior", 0.0f, 4.0f);
-			SheenScale = readF(isExterior ? "SheenExterior" : "SheenInterior", 0.0f, 4.0f);
-			ReflectivityScale = readF("Reflectivity", 0.0f, 2.0f);
+		auto readOptF = [](const char* section, const char* key, float def, float lo, float hi) {
+			SettingManager::Configuration::ConfigNode node;
+			return TheSettingManager->Config.FillNode(&node, section, key)
+				? std::clamp(node.FloatValue, lo, hi) : def;
+		};
+		auto readOptB = [](const char* section, const char* key, bool def) {
+			SettingManager::Configuration::ConfigNode node;
+			return TheSettingManager->Config.FillNode(&node, section, key)
+				? node.BoolValue : def;
+		};
+
+		outBMovie = bloodEnabled && TheSettingManager->GetSettingI("Shaders.BloodFluid.Main", "BMovieMode") != 0;
+		{
+			LevelScale = readOptF("Shaders.BloodFluid.Main", isExterior ? "BrightnessExterior" : "BrightnessInterior", 1.0f, 0.0f, 4.0f);
+			SheenScale = readOptF("Shaders.BloodFluid.Main", isExterior ? "SheenExterior" : "SheenInterior", 1.0f, 0.0f, 4.0f);
+			ReflectivityScale = readOptF("Shaders.BloodFluid.Main", "Reflectivity", 1.0f, 0.0f, 2.0f);
 		}
 		const float bMovieMult = outBMovie ? 1.85f : 1.0f;
 
@@ -2318,13 +2673,58 @@ namespace BloodFluid {
 		const float geyserStr = std::clamp(TheSettingManager->GetSettingF("Shaders.BloodFluid.Main", "GeyserStrength"), 0.0f, 3.0f) * (outBMovie ? 1.45f : 1.0f);
 		const bool wallSplatsOn = TheSettingManager->GetSettingI("Shaders.BloodFluid.Main", "WallSplats") != 0;
 		const float wallSplatScale = std::clamp(TheSettingManager->GetSettingF("Shaders.BloodFluid.Main", "WallSplatSize"), 0.2f, 3.0f);
-		const bool footprintsOn = TheSettingManager->GetSettingI("Shaders.BloodFluid.Main", "Footprints") != 0;
+		const bool footprintsOn = bloodEnabled && (TheSettingManager->GetSettingI("Shaders.BloodFluid.Main", "Footprints") != 0);
 		const bool gibBurstsOn = TheSettingManager->GetSettingI("Shaders.BloodFluid.Main", "GibBursts") != 0;
 		const bool lensSplatsOn = TheSettingManager->GetSettingI("Shaders.BloodFluid.Main", "LensSplats") != 0;
+		const float spawnDist = (std::max)(maxDist, readOptF("Shaders.BloodFluid.Main", "SpawnDistance", 6000.0f, 1000.0f, 12000.0f));
+		BloodStepContext bloodStepCtx = {};
+		bloodStepCtx.footprints = footprintsOn;
+		bloodStepCtx.splashVisuals = bloodEnabled && readOptB("Shaders.BloodFluid.Main", "SplashEffects", true);
+		bloodStepCtx.splashAudio = bloodEnabled && readOptB("Shaders.BloodFluid.Main", "SplashAudio", true);
 
 		float playerPos[3] = { camPos[0], camPos[1], camPos[2] };
 		float playerYaw = 0.0f;
-		const bool havePlayer = ReadPlayerPos(playerPos, playerYaw);
+		int playerFootStyle = 0;
+		float playerFootScale = 1.0f;
+		const bool havePlayer = ReadPlayerPos(playerPos, playerYaw, playerFootStyle, playerFootScale, now);
+
+		// Fast path when BloodFluid is disabled and only Puddle footstep microsplashes/ripples/audio are running
+		if (!bloodEnabled) {
+			if (puddleCtx.active) {
+				RawActor walkActors[64];
+				const int walkCount = ReadActors(walkActors, 64, now);
+				const float puddleRangeSq = 1500.0f * 1500.0f;
+				for (int i = 0; i < walkCount; i++) {
+					if (walkActors[i].lifeState == 0) {
+						TrackWalker(walkActors[i].refID, walkActors[i].worldPos, 0.0f, 0.95f * walkActors[i].footScale, puddleRangeSq, camPos, curSpaceKey, now, dt, 600.0f, false, outWakes, bloodStepCtx, puddleCtx, walkActors[i].footStyle);
+					}
+				}
+				if (havePlayer) {
+					TrackWalker(0x14u, playerPos, playerYaw, playerFootScale, puddleRangeSq, camPos, curSpaceKey, now, dt, 600.0f, false, outWakes, bloodStepCtx, puddleCtx, playerFootStyle);
+				}
+			}
+			for (auto it = MicroSplashes.begin(); it != MicroSplashes.end();) {
+				const float age = (float)(now - it->startAt);
+				if (age < 0.0f || age >= (float)it->duration) {
+					it = MicroSplashes.erase(it);
+					continue;
+				}
+				if ((int)outMicroSplashes.size() < kMaxMicroSplashes) {
+					GpuMicroSplash gm = {};
+					gm.originAge[0] = it->origin[0]; gm.originAge[1] = it->origin[1]; gm.originAge[2] = it->origin[2]; gm.originAge[3] = age;
+					gm.dirPower[0] = it->dir[0]; gm.dirPower[1] = it->dir[1]; gm.dirPower[2] = it->speedScale; gm.dirPower[3] = it->signedStrength;
+					gm.color[0] = it->color[0]; gm.color[1] = it->color[1]; gm.color[2] = it->color[2]; gm.color[3] = it->color[3];
+					gm.meta[0] = (float)it->duration; gm.meta[1] = it->seed; gm.meta[2] = it->radialMode; gm.meta[3] = 0.0f;
+					outMicroSplashes.push_back(gm);
+				}
+				++it;
+			}
+			for (auto it = Walkers.begin(); it != Walkers.end();) {
+				if (now - it->second.seenAt > 30.0) it = Walkers.erase(it);
+				else ++it;
+			}
+			return;
+		}
 
 		// Live tuning tools: Re-wet All & Spawn Test Pool
 		TestPoolPulseFrame = false;
@@ -2430,8 +2830,10 @@ namespace BloodFluid {
 			++it;
 		}
 
-		RawActor actors[96];
-		const int count = ReadActors(actors, 96, now);
+		static std::vector<RawActor> actorsBuf;
+		actorsBuf.resize(160);
+		RawActor* actors = actorsBuf.data();
+		const int count = ReadActors(actors, 160, now);
 
 		BloodDecalSample decals[256];
 		const int decalCount = (count > 0 && dt > 1e-5f) ? ReadBloodDecals(decals, 256) : 0;
@@ -2441,6 +2843,7 @@ namespace BloodFluid {
 		for (int i = 0; i < count; i++) actorById[actors[i].refID] = &actors[i];
 
 		const float maxDistSq = maxDist * maxDist;
+		const float spawnDistSq = spawnDist * spawnDist;
 
 		for (int i = 0; i < count; i++) {
 			const RawActor& a = actors[i];
@@ -2550,8 +2953,8 @@ namespace BloodFluid {
 				b.patchSlot = -1;
 				b.dismemberMask = CanonicalDismemberMask(a.dismembered);
 
-				if (!WetZones.empty()) {
-					TrackWalker(a.refID, a.worldPos, 0.0f, 0.95f, maxDistSq, camPos, curSpaceKey, now, dt, dryTime > 0.5f ? dryTime : 600.0f, outBMovie, outWakes, footprintsOn);
+				if (!WetZones.empty() || puddleCtx.active) {
+					TrackWalker(a.refID, a.worldPos, 0.0f, 0.95f * a.footScale, maxDistSq, camPos, curSpaceKey, now, dt, dryTime > 0.5f ? dryTime : 600.0f, outBMovie, outWakes, bloodStepCtx, puddleCtx, a.footStyle);
 				}
 				continue;
 			}
@@ -2654,7 +3057,7 @@ namespace BloodFluid {
 			}
 
 			const float cx = a.spine[0] - camPos[0], cy = a.spine[1] - camPos[1], cz = a.spine[2] - camPos[2];
-			if ((cx * cx + cy * cy + cz * cz) > maxDistSq) continue;
+			if ((cx * cx + cy * cy + cz * cz) > spawnDistSq) continue;
 
 			float speedXY = 0.0f, dirX = 0.0f, dirY = 0.0f;
 			if (b.hasLastPos && dt > 1e-4f && dt < 0.5f) {
@@ -2669,6 +3072,13 @@ namespace BloodFluid {
 			b.lastPos[0] = a.spine[0]; b.lastPos[1] = a.spine[1]; b.lastPos[2] = a.spine[2];
 			b.hasLastPos = true;
 
+			// UNOFFICIAL 2026-12-25: Scale blood pool volume, emitter size, bleed duration, and wet zone by creature size
+			// (a small Bark Scorpion or Giant Mantis at boundRadius ~20..28 bleeds ~40-55% of a 48u human so pools stay
+			// clearly visible without flooding the ground like a human corpse).
+			const float sizeNorm = std::clamp(a.boundRadius / 48.0f, 0.38f, 1.45f);
+			const float volScale = std::clamp(powf(sizeNorm, 1.25f), 0.38f, 1.45f);
+			const float bleedDur = 34.0f * std::clamp(sizeNorm, 0.58f, 1.15f);
+
 			bool anyLimbBleeding = false;
 			if (dismemberBoost > 0.01f && !totalGib) {
 				for (int k = 0; k < 16; k++) {
@@ -2678,38 +3088,40 @@ namespace BloodFluid {
 					}
 				}
 			}
-			const bool bodyBleeding = b.seenAlive && (deadAge < 34.0f);
+			const bool bodyBleeding = b.seenAlive && (deadAge < bleedDur);
 			if (!bodyBleeding && !anyLimbBleeding) continue;
 
 			bool needNewPatch = (b.patchSlot < 0 || !Patches[b.patchSlot].active || Patches[b.patchSlot].spaceKey != curSpaceKey ||
 				ColorDiffL1(Patches[b.patchSlot].color, b.bloodColor) >= 0.25f);
 			if (!needNewPatch) {
 				const PatchSlot& cur = Patches[b.patchSlot];
-				if (!PointInsidePatchSafe(cur, a.spine[0], a.spine[1], 18.0f) || fabsf(a.groundZ - cur.originZ) > 58.0f) {
+				if (!PointInsidePatchSafe(cur, a.spine[0], a.spine[1], 24.0f) || fabsf(a.groundZ - cur.originZ) > 58.0f) {
 					needNewPatch = true;
 				}
 			}
 			if (needNewPatch) {
-				b.patchSlot = AllocatePatch(a.spine[0], a.spine[1], a.groundZ, a.groundSlope[0], a.groundSlope[1], curSpaceKey, now, camPos, camFwd, true, b.bloodColor);
+				// Share an existing compatible 224x224 patch only when corpse lands near its interior (44-texel margin),
+				// so piled-up explosions merge cleanly without ever pinning a new corpse into a tile's corner!
+				b.patchSlot = FindOrAllocPatchAt(a.spine[0], a.spine[1], a.groundZ, a.groundSlope[0], a.groundSlope[1], 44.0f, curSpaceKey, now, camPos, camFwd, true, b.bloodColor);
 			}
 			if (b.patchSlot < 0) continue;
 
 			Patches[b.patchSlot].lastEmitAt = now;
 			if (deadAge < 3.5f) Patches[b.patchSlot].wetSince = now;
-			AddWetZone(a.spine[0], a.spine[1], a.groundZ, outBMovie ? 46.0f : 34.0f, now + wetZoneDur, b.patchSlot, curSpaceKey, b.bloodColor);
+			AddWetZone(a.spine[0], a.spine[1], a.groundZ, (outBMovie ? 46.0f : 34.0f) * std::clamp(sizeNorm, 0.55f, 1.35f), now + wetZoneDur, b.patchSlot, curSpaceKey, b.bloodColor);
 
 			const float heightAboveFloor = (std::max)(0.0f, a.spine[2] - a.groundZ);
 			const float groundProx = std::clamp(1.0f - (std::max)(0.0f, heightAboveFloor - 20.0f) / 36.0f, 0.08f, 1.0f);
 
 			if (bodyBleeding && (int)outEmitters.size() < kMaxEmitters) {
 				const float curve = 0.65f * expf(-deadAge / 4.8f) + 0.20f * expf(-deadAge / 19.0f);
-				const float bodyRate = 0.68f * poolVol * curve * groundProx;
+				const float bodyRate = 0.68f * poolVol * volScale * curve * groundProx;
 				if (bodyRate > 0.002f) {
 					GpuEmitter e = {};
 					e.posRad[0] = a.spine[0];
 					e.posRad[1] = a.spine[1];
 					e.posRad[2] = a.groundZ;
-					e.posRad[3] = 7.6f * std::clamp(a.boundRadius / 48.0f, 0.8f, 1.5f);
+					e.posRad[3] = 7.6f * std::clamp(sizeNorm, 0.52f, 1.45f);
 					e.velRate[2] = bodyRate;
 					e.velRate[3] = (float)b.patchSlot;
 					outEmitters.push_back(e);
@@ -2718,12 +3130,12 @@ namespace BloodFluid {
 				if (dragSmears && speedXY > 12.0f && heightAboveFloor < 34.0f && (int)outEmitters.size() < kMaxEmitters) {
 					const float clampedSpd = (std::min)(speedXY, 140.0f);
 					const float dragVelMag = (std::min)(clampedSpd * 0.25f, 20.0f);
-					const float smearRate = (0.34f + 0.30f * (clampedSpd / 140.0f)) * poolVol * expf(-deadAge / 22.0f);
+					const float smearRate = (0.34f + 0.30f * (clampedSpd / 140.0f)) * poolVol * volScale * expf(-deadAge / 22.0f);
 					GpuEmitter e = {};
 					e.posRad[0] = a.spine[0];
 					e.posRad[1] = a.spine[1];
 					e.posRad[2] = a.groundZ;
-					e.posRad[3] = 5.2f;
+					e.posRad[3] = 5.2f * std::clamp(sizeNorm, 0.55f, 1.35f);
 					e.velRate[0] = dirX * dragVelMag;
 					e.velRate[1] = dirY * dragVelMag;
 					e.velRate[2] = smearRate;
@@ -2741,7 +3153,7 @@ namespace BloodFluid {
 					const float sx = a.partPos[k][0], sy = a.partPos[k][1], sz = a.partPos[k][2];
 					const float stumpAbove = (std::max)(0.0f, sz - a.groundZ);
 					const float stumpProx = std::clamp(1.0f - (std::max)(0.0f, stumpAbove - 18.0f) / 34.0f, 0.12f, 1.0f);
-					const float stumpRate = 0.48f * dismemberBoost * poolVol * expf(-cutAge / 7.2f) * stumpProx;
+					const float stumpRate = 0.48f * dismemberBoost * poolVol * volScale * expf(-cutAge / 7.2f) * stumpProx;
 					if (stumpRate <= 0.002f) continue;
 
 					int targetSlot = b.patchSlot;
@@ -2768,8 +3180,8 @@ namespace BloodFluid {
 			}
 		}
 
-		if (havePlayer && (!WetZones.empty() || Walkers.count(0x14))) {
-			TrackWalker(0x14u, playerPos, playerYaw, 1.0f, maxDistSq, camPos, curSpaceKey, now, dt, dryTime, outBMovie, outWakes, footprintsOn);
+		if (havePlayer && (!WetZones.empty() || Walkers.count(0x14) || puddleCtx.active)) {
+			TrackWalker(0x14u, playerPos, playerYaw, playerFootScale, (std::max)(maxDistSq, 1600.0f * 1600.0f), camPos, curSpaceKey, now, dt, dryTime, outBMovie, outWakes, bloodStepCtx, puddleCtx, playerFootStyle);
 		}
 
 		// Update active 3D pulsing arterial geysers & feed floor landing patches
@@ -2805,7 +3217,7 @@ namespace BloodFluid {
 				it->dir[2] = nz * invD;
 			}
 
-			const float sway = sinf(age * 4.5f + it->phase) * 0.14f;
+			const float sway = sinf(age * 5.2f + it->phase) * 0.045f + sinf(age * 11.7f + it->phase * 2.1f) * 0.025f;
 			const float curSpeed = it->launchSpeed * (0.45f + 0.55f * pressDecay);
 			const float vx = (it->dir[0] + sway * it->dir[1]) * curSpeed;
 			const float vy = (it->dir[1] - sway * it->dir[0]) * curSpeed;
@@ -2821,7 +3233,7 @@ namespace BloodFluid {
 			gg.velPress[2] = vz;
 			gg.velPress[3] = (0.38f + 0.62f * pressDecay) * geyserStr;
 			gg.meta[0] = kGravityZ;
-			gg.meta[1] = (it->isHead ? 1.95f : 1.40f) * (outBMovie ? 1.35f : 1.0f);
+			gg.meta[1] = (it->isHead ? 1.15f : 0.85f) * (outBMovie ? 1.25f : 1.0f);
 			gg.meta[2] = it->phase;
 			gg.meta[3] = (float)it->duration;
 			if ((int)outGeysers.size() < kMaxGeysers) {
@@ -3177,7 +3589,7 @@ namespace BloodFluid {
 
 		for (auto it = Splats.begin(); it != Splats.end();) {
 			const bool isFloorSplat = it->maxDrip < -0.5f;
-			if (isFloorSplat ? !gibBurstsOn : !wallSplatsOn) {
+			if (!isFloorSplat && !wallSplatsOn) {
 				it = Splats.erase(it);
 				continue;
 			}
@@ -3206,7 +3618,9 @@ namespace BloodFluid {
 				if ((dx * dx + dy * dy) <= (maxDist + 260.0f) * (maxDist + 260.0f)) {
 					GpuFootprint gf = {};
 					gf.posYaw[0] = it->pos[0]; gf.posYaw[1] = it->pos[1]; gf.posYaw[2] = it->pos[2]; gf.posYaw[3] = it->yaw;
-					gf.meta[0] = it->wetness; gf.meta[1] = (float)(now - it->bornAt); gf.meta[2] = it->side; gf.meta[3] = it->scale;
+					// Encode footwear style (1..5) in magnitude of meta.z, left/right in sign
+					const float sideSign = it->side >= 0.0f ? 1.0f : -1.0f;
+					gf.meta[0] = it->wetness; gf.meta[1] = (float)(now - it->bornAt); gf.meta[2] = sideSign * (float)(it->style + 1); gf.meta[3] = it->scale;
 					gf.color[0] = it->color[0]; gf.color[1] = it->color[1]; gf.color[2] = it->color[2]; gf.color[3] = it->color[3] * LevelScale;
 					outFootprints.push_back(gf);
 				}
@@ -3214,22 +3628,75 @@ namespace BloodFluid {
 			++it;
 		}
 
-		for (int i = 0; i < kMaxPatches; i++) {
-			PatchSlot& p = Patches[i];
-			if (!p.active || p.spaceKey != curSpaceKey) continue;
-			const float cx = p.ox + 0.5f * kTileSize * kTexelSize;
-			const float cy = p.oy + 0.5f * kTileSize * kTexelSize;
-			const float dx = cx - camPos[0], dy = cy - camPos[1];
-			if ((dx * dx + dy * dy) > (maxDist + 260.0f) * (maxDist + 260.0f)) continue;
-			p.lastSeenAt = now;
-			outActiveSlots.push_back(i);
+		// Update active 3D footstep/landing microsplashes (water puddles & wet blood pools)
+		for (auto it = MicroSplashes.begin(); it != MicroSplashes.end();) {
+			const float age = (float)(now - it->startAt);
+			if (age < 0.0f || age >= (float)it->duration) {
+				it = MicroSplashes.erase(it);
+				continue;
+			}
+			if ((int)outMicroSplashes.size() < kMaxMicroSplashes) {
+				GpuMicroSplash gm = {};
+				gm.originAge[0] = it->origin[0]; gm.originAge[1] = it->origin[1]; gm.originAge[2] = it->origin[2]; gm.originAge[3] = age;
+				gm.dirPower[0] = it->dir[0]; gm.dirPower[1] = it->dir[1]; gm.dirPower[2] = it->speedScale; gm.dirPower[3] = it->signedStrength;
+				gm.color[0] = it->color[0]; gm.color[1] = it->color[1]; gm.color[2] = it->color[2];
+				gm.color[3] = (it->signedStrength < 0.0f) ? (it->color[3] * LevelScale) : it->color[3];
+				gm.meta[0] = (float)it->duration; gm.meta[1] = it->seed; gm.meta[2] = it->radialMode; gm.meta[3] = 0.0f;
+				outMicroSplashes.push_back(gm);
+			}
+			++it;
+		}
+
+		// Prioritize up to kMaxGpuPatches (64) slots from the 256-slot persistent atlas:
+		// 1) Actively simulating / freshly allocated patches (even at distant SpawnDistance so distant kills finish pooling before sleeping)
+		// 2) Nearest in-frustum settled patches within render Distance (offscreen settled pools cost 0 GPU time!)
+		{
+			const float renderLimSq = (maxDist + 260.0f) * (maxDist + 260.0f);
+			const float spawnLimSq = (spawnDist + 260.0f) * (spawnDist + 260.0f);
+			const float fLen = camFwd ? sqrtf(camFwd[0] * camFwd[0] + camFwd[1] * camFwd[1]) : 0.0f;
+			const float fx = fLen > 1e-4f ? (camFwd[0] / fLen) : 0.0f;
+			const float fy = fLen > 1e-4f ? (camFwd[1] / fLen) : 0.0f;
+
+			struct CandPatch { int slot; bool activeSim; float distSq; };
+			std::vector<CandPatch> cands;
+			cands.reserve(kMaxPatches);
+			for (int i = 0; i < kMaxPatches; i++) {
+				PatchSlot& p = Patches[i];
+				if (!p.active || p.spaceKey != curSpaceKey) continue;
+				const float cx = p.ox + 0.5f * kTileSize * kTexelSize;
+				const float cy = p.oy + 0.5f * kTileSize * kTexelSize;
+				const float dx = cx - camPos[0], dy = cy - camPos[1];
+				const float dSq = dx * dx + dy * dy;
+				const bool activeSim = p.needsClear || (now - p.lastEmitAt) < 22.0;
+				if (!activeSim) {
+					if (dSq > renderLimSq) continue;
+					// Frustum/behind-camera cull settled pools beyond close proximity (keeps 224u patch radius margin)
+					if (fLen > 1e-4f && dSq > 320.0f * 320.0f) {
+						const float fwdProj = dx * fx + dy * fy;
+						if (fwdProj < -240.0f) continue;
+					}
+				} else {
+					if (dSq > spawnLimSq) continue;
+				}
+				cands.push_back({ i, activeSim, dSq });
+			}
+			std::sort(cands.begin(), cands.end(), [](const CandPatch& a, const CandPatch& b) {
+				if (a.activeSim != b.activeSim) return a.activeSim > b.activeSim;
+				return a.distSq < b.distSq;
+			});
+			const size_t keep = (std::min)(cands.size(), (size_t)kMaxGpuPatches);
+			outActiveSlots.reserve(keep);
+			for (size_t k = 0; k < keep; k++) {
+				Patches[cands[k].slot].lastSeenAt = now;
+				outActiveSlots.push_back(cands[k].slot);
+			}
 		}
 
 		for (auto it = WetZones.begin(); it != WetZones.end();) {
 			if (it->spaceKey == curSpaceKey && now >= it->expireAt) it = WetZones.erase(it);
 			else ++it;
 		}
-		while (Bodies.size() > 256) {
+		while (Bodies.size() > 512) {
 			auto oldest = Bodies.begin();
 			for (auto it = Bodies.begin(); it != Bodies.end(); ++it) {
 				if (it->second.seenAt < oldest->second.seenAt) oldest = it;
@@ -3559,11 +4026,43 @@ namespace BloodFluid {
 		if (!CapturedNormals::AlbedoTexture || !CapturedNormals::AlbedoSurface ||
 			!CapturedNormals::MaterialTexture || !CapturedNormals::MaterialSurface || !CapturedNormals::Texture) return;
 		if (!TheShaderManager || !TheRenderManager) return;
-		if (TheSettingManager->GetSettingI("Shaders.BloodFluid.Status", "Enabled") == 0) return;
+		const bool bloodEnabled = TheSettingManager->GetSettingI("Shaders.BloodFluid.Status", "Enabled") != 0;
+		const float strength = bloodEnabled ? (std::max)(0.0f, TheSettingManager->GetSettingF("Shaders.BloodFluid.Main", "Strength")) : 1.0f;
+		const int debugView = bloodEnabled ? TheSettingManager->GetSettingI("Shaders.BloodFluid.Main", "DebugView") : 0;
 
-		const float strength = (std::max)(0.0f, TheSettingManager->GetSettingF("Shaders.BloodFluid.Main", "Strength"));
-		const int debugView = TheSettingManager->GetSettingI("Shaders.BloodFluid.Main", "DebugView");
-		if (strength <= 1.0e-4f && debugView == 0) return;
+		// Check whether Puddle footstep microsplashes / ripples / audio are active this frame
+		PuddleStepContext puddleCtx = {};
+		{
+			const auto& gsCheck = TheShaderManager->GameState;
+			if (gsCheck.isExterior && !gsCheck.isUnderwater &&
+				TheSettingManager->GetSettingI("Shaders.Puddles.Status", "Enabled") != 0) {
+				auto pDataIt = TheShaderManager->FindConstant("TESR_PuddleData");
+				auto pLookIt = TheShaderManager->FindConstant("TESR_PuddleLook");
+				if (pDataIt != TheShaderManager->ConstantsTable.end() && pDataIt->second &&
+					pDataIt->second->x > 0.001f && pDataIt->second->w > 0.5f) {
+					SettingManager::Configuration::ConfigNode nVis, nAud, nStr;
+					const bool visOn = !TheSettingManager->Config.FillNode(&nVis, "Shaders.Puddles.Main", "FootSplashes") || nVis.BoolValue;
+					const bool audOn = !TheSettingManager->Config.FillNode(&nAud, "Shaders.Puddles.Main", "FootSplashAudio") || nAud.BoolValue;
+					const float strVal = TheSettingManager->Config.FillNode(&nStr, "Shaders.Puddles.Main", "FootSplashStrength")
+						? std::clamp(nStr.FloatValue, 0.0f, 2.5f) : 1.0f;
+					if (visOn || audOn) {
+						puddleCtx.active = true;
+						puddleCtx.visuals = visOn && strVal > 0.01f;
+						puddleCtx.audio = audOn;
+						puddleCtx.strength = strVal;
+						puddleCtx.level = pDataIt->second->x;
+						puddleCtx.coverage = pDataIt->second->y;
+						puddleCtx.invSize = pDataIt->second->z;
+						puddleCtx.quality = pDataIt->second->w;
+						puddleCtx.edgeSoftness = (pLookIt != TheShaderManager->ConstantsTable.end() && pLookIt->second)
+							? pLookIt->second->z : 0.1f;
+					}
+				}
+			}
+		}
+
+		if (!bloodEnabled && !puddleCtx.active) return;
+		if (bloodEnabled && strength <= 1.0e-4f && debugView == 0 && !puddleCtx.active) return;
 
 		const double realNow = TheFrameRateManager ? TheFrameRateManager->Time : 0.0;
 		double realDelta = 0.0;
@@ -3652,7 +4151,19 @@ namespace BloodFluid {
 		};
 		const float* camFwd = (DeferredDepth::Ready() && _finite(DeferredDepth::Frame[2].x)) ? &DeferredDepth::Frame[2].x : nullptr;
 		const auto& gs = TheShaderManager->GameState;
-		const float maxDist = std::clamp(TheSettingManager->GetSettingF("Shaders.BloodFluid.Main", "Distance"), 300.0f, 5000.0f);
+		const float maxDist = std::clamp(TheSettingManager->GetSettingF("Shaders.BloodFluid.Main", "Distance"), 300.0f, 6000.0f);
+
+		// Keep PuddleMap's zero-stall 64x64 player-centered CPU puddle cache & ripple clock synchronized
+		PuddleMap::RippleClock = now;
+		if (puddleCtx.active) {
+			float cacheX = camPos[0], cacheY = camPos[1];
+			float pPosTmp[3] = {}, pYawTmp = 0.0f, pScaleTmp = 1.0f;
+			int pStyleTmp = 0;
+			if (ReadPlayerPos(pPosTmp, pYawTmp, pStyleTmp, pScaleTmp, now)) {
+				cacheX = pPosTmp[0]; cacheY = pPosTmp[1];
+			}
+			PuddleMap::UpdateCpuCache(d, cacheX, cacheY);
+		}
 
 		std::vector<int> activeSlots;
 		std::vector<GpuEmitter> emitters;
@@ -3661,14 +4172,16 @@ namespace BloodFluid {
 		std::vector<GpuFootprint> footprints;
 		bool bMovie = false;
 		float poolVol = 1.0f;
-		UpdateSimulation(now, dt, camPos, camFwd, gs.isExterior, maxDist, activeSlots, emitters, wakes,
-			PendingJets.geysers, PendingJets.geyserColors, PendingJets.bursts, splats, footprints, PendingJets.lensDrops,
+		UpdateSimulation(now, dt, camPos, camFwd, gs.isExterior, maxDist, bloodEnabled, puddleCtx,
+			activeSlots, emitters, wakes,
+			PendingJets.geysers, PendingJets.geyserColors, PendingJets.bursts, PendingJets.microSplashes,
+			splats, footprints, PendingJets.lensDrops,
 			PendingJets.gibChunks, bMovie, poolVol);
 
 		// Zero GPU cost when nothing is active anywhere
 		if (activeSlots.empty() && splats.empty() && footprints.empty() &&
 			BloodBlobs.empty() &&
-			PendingJets.geysers.empty() && PendingJets.bursts.empty() &&
+			PendingJets.geysers.empty() && PendingJets.bursts.empty() && PendingJets.microSplashes.empty() &&
 			PendingJets.lensDrops.empty() && PendingJets.gibChunks.empty()) return;
 
 		if (!EnsureResources(d)) return;
@@ -3808,7 +4321,7 @@ namespace BloodFluid {
 			const D3DXVECTOR4& sc = TheShaderManager->ShaderConst.sunColor;
 			D3DXVECTOR3 dirLin = RtLightUnits::DecodeColor(sc.x, sc.y, sc.z, RtLightUnits::LightScale());
 			if (pbrData[2] > 0.01f) {
-				const float intScale = std::clamp(pbrSunScale, 0.25f, 4.0f);
+				const float intScale = std::clamp(pbrSunScale, 0.25f, 1.5f);
 				dirLin.x *= intScale; dirLin.y *= intScale; dirLin.z *= intScale;
 			}
 			PendingJets.sunColor[0] = dirLin.x; PendingJets.sunColor[1] = dirLin.y; PendingJets.sunColor[2] = dirLin.z;
@@ -3907,7 +4420,7 @@ namespace BloodFluid {
 		if (!noiseSamp) noiseSamp = DxvkCompute::LinearWrap();
 		if (!ext || !pointSamp || !linearSamp || !noiseSamp) { target->Release(); return; }
 
-		const int activeCount = (int)(std::min)((size_t)kMaxPatches, activeSlots.size());
+		const int activeCount = (int)(std::min)((size_t)kMaxGpuPatches, activeSlots.size());
 
 		CaptureConstants capCb = {};
 		capCb.viewport[0] = (int)box.left; capCb.viewport[1] = (int)box.top;
@@ -3925,8 +4438,8 @@ namespace BloodFluid {
 			for (size_t i = 0; i < gcCount; i++) memcpy(capCb.geyserColor[i], PendingJets.geyserColors[i].data(), 16);
 		}
 
-		GpuPatchInfo simPatches[kMaxPatches] = {};
-		float activeColors[kMaxPatches][4] = {};
+		GpuPatchInfo simPatches[kMaxGpuPatches] = {};
+		float activeColors[kMaxGpuPatches][4] = {};
 		int simCount = 0;
 		bool anyNeedsClear = false;
 		const bool rewetPass = (RewetGpuFrames > 0);
@@ -4069,12 +4582,15 @@ namespace BloodFluid {
 				: nullptr;
 			const float meniscus = std::clamp(TheSettingManager->GetSettingF("Shaders.BloodFluid.Main", "Meniscus"), 0.0f, 3.0f);
 			const float dryTime = std::clamp(TheSettingManager->GetSettingF("Shaders.BloodFluid.Main", "DryTime"), 0.0f, 1200.0f);
+			const float spreadSpeedApply = std::clamp(TheSettingManager->GetSettingF("Shaders.BloodFluid.Main", "SpreadSpeed"), 0.1f, 4.0f) * (bMovie ? 1.35f : 1.0f);
+			const float viscosityApply = std::clamp(TheSettingManager->GetSettingF("Shaders.BloodFluid.Main", "Viscosity"), 0.2f, 4.0f);
 			appCb.params[0] = strength;
 			appCb.params[1] = meniscus;
 			appCb.params[2] = maxDist * 0.72f;
 			appCb.params[3] = maxDist;
 			appCb.params2[0] = dryTime;
 			appCb.params2[1] = PendingJets.timeSec;
+			appCb.params2[2] = spreadSpeedApply;
 			appCb.params2[3] = spatterAtlas ? 1.0f : 0.0f;
 
 			const float gamma = LinearScene::Gamma > 1.0f ? LinearScene::Gamma : 2.2f;
@@ -4090,6 +4606,7 @@ namespace BloodFluid {
 			appCb.sheen[0] = SheenScale;
 			appCb.sheen[1] = ReflectivityScale;
 			appCb.sheen[2] = reflActive ? 1.0f : 0.0f;
+			appCb.sheen[3] = viscosityApply;
 			memcpy(appCb.shadowNear, PendingJets.shadowNear, sizeof(appCb.shadowNear));
 			memcpy(appCb.shadowMiddle, PendingJets.shadowMiddle, sizeof(appCb.shadowMiddle));
 			memcpy(appCb.shadowNearCenter, PendingJets.shadowNearCenter, sizeof(appCb.shadowNearCenter));
@@ -4153,10 +4670,10 @@ namespace BloodFluid {
 		target->Release();
 	}
 
-	// Stage 4 (Pre-Tonemap Post-FSR HDR for world 3D jets/gibs + Post-DoF LDR for lens droplets)
+	// Stage 4 (Pre-Tonemap Post-FSR HDR for world 3D jets/gibs/splashes + Post-DoF LDR for lens droplets)
 	inline void ApplyJets(IDirect3DDevice9* d, IDirect3DSurface9* targetSurf, IDirect3DBaseTexture9* combinedDepthTex, bool isPostTonemap = true) {
 		if (!PendingJets.valid) return;
-		const bool hasWorld3D = !PendingJets.geysers.empty() || !PendingJets.bursts.empty() || !PendingJets.gibChunks.empty();
+		const bool hasWorld3D = !PendingJets.geysers.empty() || !PendingJets.bursts.empty() || !PendingJets.gibChunks.empty() || !PendingJets.microSplashes.empty();
 		const bool hasLens = !PendingJets.lensDrops.empty();
 		int stageMode = 0;
 		if (!isPostTonemap) {
@@ -4253,6 +4770,7 @@ namespace BloodFluid {
 		memcpy(jCb.exposureInfo, PendingJets.exposureInfo, sizeof(jCb.exposureInfo));
 		if (!isPostTonemap) jCb.exposureInfo[3] = 0.0f;
 		jCb.lampCounts[0] = PendingJets.lampCount;
+		jCb.lampCounts[1] = (int)(std::min)(PendingJets.microSplashes.size(), (size_t)kMaxMicroSplashes);
 		memcpy(jCb.lampPosRad, PendingJets.lampPosRad, sizeof(jCb.lampPosRad));
 		memcpy(jCb.lampCol, PendingJets.lampCol, sizeof(jCb.lampCol));
 
@@ -4420,7 +4938,8 @@ namespace BloodFluid {
 			const size_t gcCount = (std::min)(PendingJets.geyserColors.size(), (size_t)kMaxGeysers);
 			for (size_t i = 0; i < gcCount; i++) memcpy(jCb.geyserColor[i], PendingJets.geyserColors[i].data(), 16);
 		}
-		if (!PendingJets.bursts.empty()) memcpy(jCb.bursts, PendingJets.bursts.data(), PendingJets.bursts.size() * sizeof(GpuBurst));
+		if (!PendingJets.bursts.empty()) memcpy(jCb.bursts, PendingJets.bursts.data(), (std::min)(PendingJets.bursts.size(), (size_t)kMaxBursts) * sizeof(GpuBurst));
+		if (!PendingJets.microSplashes.empty()) memcpy(jCb.microSplashes, PendingJets.microSplashes.data(), (std::min)(PendingJets.microSplashes.size(), (size_t)kMaxMicroSplashes) * sizeof(GpuMicroSplash));
 		if (!PendingJets.lensDrops.empty()) memcpy(jCb.lensDrops, PendingJets.lensDrops.data(), PendingJets.lensDrops.size() * sizeof(GpuLensDrop));
 		if (!PendingJets.gibChunks.empty()) memcpy(jCb.gibChunks, PendingJets.gibChunks.data(), PendingJets.gibChunks.size() * sizeof(GpuGibChunk));
 

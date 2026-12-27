@@ -22,6 +22,7 @@
 #include "../../core/GrassTiming.h"	// UNOFFICIAL 2026-11-09 grass-cache study (test builds)
 #include "../../core/IOWorker2.h"	// UNOFFICIAL 2026-10-20: second loading thread (its once-a-minute log line)
 #include "../../core/CpuSplit.h"	// UNOFFICIAL 2026-10-21: game update split (F10 profiling only)
+#include "../../core/FrameGen.h"	// UNOFFICIAL 2026-12-26: DLSS 4 Frame Generation / Multi-Frame Gen (PresentHook + mid-frame pacing)
 #include "../../core/DeepProbe.h"	// UNOFFICIAL 2026-11-21: Help > Performance probe... (full DLL/script/draw census)
 #include "../../core/HookTimer.h"	// Phase 0: zero-cost-when-off main-thread hook sub-timers
 #include "../../core/LeanHooks.h"	// UNOFFICIAL 2026-11-30 engine-cpu-2x: the LeanHooks master switch
@@ -945,9 +946,12 @@ namespace FrameSplit {
 	static PresentFn OriginalPresent = nullptr;
 	static double RenderEnd = 0.0, PresentMs = 0.0;
 	static HRESULT __stdcall PresentHook(IDirect3DDevice9* device, const RECT* source, const RECT* dest, HWND window, const RGNDATA* dirty) {
+		if (FrameGen::IsSyntheticPresent()) {
+			return OriginalPresent(device, source, dest, window, dirty);
+		}
 		CpuSplit::MarkNow(CpuSplit::kPresentBegin);	// UNOFFICIAL 2026-10-21 game update split
 		const double start = CpuTimer::NowMs();
-		const HRESULT result = OriginalPresent(device, source, dest, window, dirty);
+		const HRESULT result = FrameGen::OnPresent(device, source, dest, window, dirty, OriginalPresent);
 		PresentMs += CpuTimer::NowMs() - start;
 		CpuSplit::MarkNow(CpuSplit::kPresentEnd);
 		return result;
@@ -1036,8 +1040,11 @@ void __fastcall RenderHook(Main* This, UInt32 edx, BSRenderedTexture* RenderedTe
 	const double renderStart = CpuTimer::NowMs();
 	DeepProbe::SetOtherSamplerCheck(&OtherStackSampler);
 	const bool probeActive = DeepProbe::TickFrameBegin(TheRenderManager->device, renderStart, FrameSplit::RenderEnd, FrameSplit::PresentMs, FrameSplit::OriginalPresent != nullptr);
-	if (GpuTimer::Enabled || probeActive) {
+	if (GpuTimer::Enabled || probeActive || FrameGen::IsEnabled()) {
 		FrameSplit::Install(TheRenderManager->device);
+	}
+	FrameGen::OnRenderBegin(TheRenderManager->device, FrameSplit::OriginalPresent);
+	if (GpuTimer::Enabled || probeActive) {
 		CpuSplit::Install();	// UNOFFICIAL 2026-10-21: the game update split ('Upd', 'Rnd', 'AI' lines), patched the first time F10 or Deep Probe is on
 		if (GpuTimer::Enabled && FrameSplit::RenderEnd > 0.0 && FrameSplit::OriginalPresent) {
 			const double between = renderStart - FrameSplit::RenderEnd;
@@ -1104,6 +1111,30 @@ void __fastcall RenderHook(Main* This, UInt32 edx, BSRenderedTexture* RenderedTe
 	InteriorRecordCensus::Frame(!TheShaderManager->GameState.isExterior && Player && Player->parentCell, DeferredRenderer::Live);	// UNOFFICIAL 2026-11-16 fast-restart (log only, F10)
 	DeferredTransparents::BeginFrame();	// UNOFFICIAL 2026-11-15 forward+ for the blended list (off: nothing)
 	BloodFluid::SyncHideVanillaDecals();
+	// UNOFFICIAL 2026-12-25: Staggered one-time compute pipeline pre-warm (1 subsystem/frame once DXVK compute is ready)
+	// so the very first flashlight toggle and very first combat shot/kill after boot never micro-freeze on SPIR-V compile.
+	{
+		static int sPrewarmStep = 0;
+		if (sPrewarmStep < 3 && TheRenderManager && TheRenderManager->device && DxvkCompute::Available() &&
+			TheSettingManager && !TheSettingManager->GameLoading) {
+			IDirect3DDevice9* pwDev = TheRenderManager->device;
+			if (sPrewarmStep == 0) {
+				FlashlightDeferred::Prewarm(pwDev);
+				sPrewarmStep = 1;
+			} else if (sPrewarmStep == 1) {
+				if (TheSettingManager->GetSettingI("Shaders.BloodFluid.Status", "Enabled") != 0 ||
+					TheSettingManager->GetSettingI("Shaders.Puddles.Status", "Enabled") != 0) {
+					BloodFluid::EnsureResources(pwDev);
+				}
+				sPrewarmStep = 2;
+			} else if (sPrewarmStep == 2) {
+				if (GunFX::IsEnabled()) {
+					GunFX::EnsureResources(pwDev);
+				}
+				sPrewarmStep = 3;
+			}
+		}
+	}
 	LampsInOnePass::BeginFrame();	// UNOFFICIAL 2026-10-18 LampsInOnePass (before the scene walk builds the objects' passes)
 	ManyLamps::BeginFrame(ConstantFilter::Hooked);	// UNOFFICIAL 2026-10-27 ManyLampsOnePass (F10 statistics)
 	PointShadowForward::UpdateKeepLamps();	// UNOFFICIAL 2026-11-19: keep lamps whose radius reaches the view active indoors and outdoors even when RenderShadowMaps is skipped
@@ -1193,6 +1224,7 @@ void __fastcall RenderHook(Main* This, UInt32 edx, BSRenderedTexture* RenderedTe
 	if (GpuTimer::Enabled) gameRenderCpuTimer.Add(renderMs);
 	if (probeActive) DeepProbe::TickFrameEnd(renderMs);
 	CpuSplit::MarkNow(CpuSplit::kRenderEnd);
+	RtLampShadows::PaceInteriorFrame(TheRenderManager->device, TheShaderManager->GameState.isExterior);
 }
 
 // Set when NVR changes, mid-frame, a TESR_ constant that game shaders read (CheapReflections). Constants
@@ -8056,6 +8088,18 @@ void __cdecl ProcessImageSpaceShadersHook(NiDX9Renderer* Renderer, BSRenderedTex
 		gameImageSpaceOnly();
 		return;
 	}
+	// UNOFFICIAL 2026-12-25: RaceSex / CharGen / Surgery 3D menus (RobCo Reflectron) draw their 3D UI frame with vanilla
+	// shaders via GameShadersInMenus before ProcessImageSpaceShaders; running NVR's Exposure + Bloom + BloomLegacy +
+	// ImageAdjust on top blows the Reflectron frame into a blinding white-yellow glow. Route through vanilla image space
+	// with NVR's bloom flag temporarily zeroed (as MenuSceneGuard does) while FaceMenuIsOn is active.
+	if (TheShaderManager && TheShaderManager->GameState.FaceMenuIsOn) {
+		BloomEffect* bloom = TheShaderManager->Effects.Bloom;
+		const float bloomFlag = bloom ? bloom->Constants.ExtraData.x : 0.0f;
+		if (bloom) bloom->Constants.ExtraData.x = 0.0f;
+		gameImageSpaceOnly();
+		if (bloom) bloom->Constants.ExtraData.x = bloomFlag;
+		return;
+	}
 
 	// A live 3D menu draws every other frame: the frame between gets the game's image space alone.
 	if (live3D) {
@@ -8194,6 +8238,8 @@ void __cdecl ProcessImageSpaceShadersHook(NiDX9Renderer* Renderer, BSRenderedTex
 		SettingShots::Capture(outputSurface);	// UNOFFICIAL, test only
 #endif
 		ReShadeIntegration::RenderEffects(outputSurface);	// UNOFFICIAL: with ReShade loaded, its effects here (before the HUD) on NVR's depth
+		// UNOFFICIAL 2026-12-26 DLSS 4 Frame Generation: capture finished pre-HUD (post-ReShadeBeforeHUD) scene color so HUDLess matches Backbuffer 1:1 on non-HUD pixels.
+		FrameGen::OnPostTonemap(device, outputSurface);
 		if (HdrOutput::S.Active) {
 			static GpuTimer hdrMarkTimer("HDR scene copy (mark)");
 			GpuProfileScope gpu(hdrMarkTimer, device);

@@ -37,6 +37,7 @@
 #include "NewGrass.h"
 #include "Upscaler.h"
 #include "FrameWarp.h"
+#include "FrameGen.h"
 #include "BloodFluid.h"
 #include "StormLightning.h"
 #include "../effects/Reflections/Reflections.h"
@@ -97,6 +98,7 @@ namespace {
 		bool testSettings = false;		// UNOFFICIAL 2026-10-19: the auto-test's 'menu' shots show the test settings (TestShowMenu)
 		bool devOptions = false;		// UNOFFICIAL 2026-10-25: [Main.Menu.Developer] DeveloperOptions, read every drawn frame
 		bool advanced = false;			// 2026-11-05: [Main.Menu.Developer] AdvancedSettings, read every drawn frame
+		bool artistMode = false;		// UNOFFICIAL 2026-12-24: [Main.Menu.Developer] ArtistMode, unlocks slider bounds
 		bool showInternal = false;		// UNOFFICIAL 2026-11-12: [Main.Menu.Developer] ShowInternal (typed into the settings file), read every drawn frame
 		bool ptNotes = true;			// UNOFFICIAL 2026-11-12: [Main.Menu.Developer] PathTracingNotes (View > Path tracing notes), read every drawn frame
 		bool devWarnAsk = false;		// UNOFFICIAL 2026-11-12: View > Developer options was switched on: open its warning next to the main window
@@ -237,6 +239,19 @@ static void BringCursorIntoWindow() {
 	::SetCursorPos(centre.x, centre.y);
 }
 
+static void ClipCursorToGameWindow() {
+	HWND win = (TheRenderManager && TheRenderManager->m_kWndFocus) ? TheRenderManager->m_kWndFocus : gOverlay.window;
+	if (!win || !IsWindow(win) || GetForegroundWindow() != win) return;
+	RECT cr = {};
+	if (GetClientRect(win, &cr) && cr.right > cr.left && cr.bottom > cr.top) {
+		POINT tl = { cr.left, cr.top }, br = { cr.right, cr.bottom };
+		ClientToScreen(win, &tl);
+		ClientToScreen(win, &br);
+		RECT clip = { tl.x, tl.y, br.x, br.y };
+		ClipCursor(&clip);
+	}
+}
+
 static void SetOverlayVisible(bool visible) {
 	if (ImGuiManager::IsVisible() == visible) return;
 	ImGuiManager::SetVisible(visible);
@@ -246,13 +261,17 @@ static void SetOverlayVisible(bool visible) {
 		MenuTools::OnMenuClosed();
 		SetGameInputBlocked(false);
 		io.MouseDrawCursor = false;
+		BringCursorIntoWindow();
+		ClipCursorToGameWindow();
 		return;
 	}
 	gMenu.sessionValues.clear();
 	for (int vk = 0; vk < 256; vk++)	// keys already down when the menu opens are not presses
 		gMenu.keyWas[vk] = KeyHeld(vk) ? 0x80 : 0;
 	HookMouseOnce();
-	ClipCursor(nullptr);
+	// Clip to the full game window client rect (NOT nullptr!) so the cursor can reach the entire VS menu
+	// without ever escaping onto a secondary monitor!
+	ClipCursorToGameWindow();
 	SetGameInputBlocked(true);
 	io.MouseDrawCursor = true;
 	io.ClearInputKeys();
@@ -320,6 +339,7 @@ static LRESULT CALLBACK OverlayWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
 	// ExitGame messages: the RT helper's shutdown first (RtCore::Shutdown; nothing when RT never ran, ~5 s at most). These arrive
 	// through the game's message pump on its main thread, outside a frame. (A WM_CLOSE the game then ignored leaves RT off.)
 	if (msg == WM_CLOSE || msg == WM_DESTROY || (msg == WM_ENDSESSION && wParam)) {
+		FrameGen::Shutdown();
 		FrameWarp::Shutdown();
 		RtCore::Shutdown(msg == WM_CLOSE ? "the game window is closing (WM_CLOSE)" : msg == WM_DESTROY ? "the game window is closing (WM_DESTROY)" : "Windows is ending the session");
 		if (Upscaler::IUpscaler* dlss = Upscaler::Dlss()) dlss->ReleaseResources();
@@ -436,6 +456,7 @@ static void ReleaseDeviceResources(bool shutdown) {
 void ImGuiManager::EnsureMouseHook() { HookMouseOnce(); }
 
 void ImGuiManager::Shutdown() {
+	FrameGen::Shutdown();
 	FrameWarp::Shutdown();
 	ReleaseDeviceResources(true);
 	CompileProgress::Finish();
@@ -909,12 +930,28 @@ static void DrawGlobalSwitches() {
 	if (ImGui::IsItemHovered())
 		ImGui::SetTooltip("Off: pages with a simple view show the main settings with plain names, and choices that set several at once.\n"
 			"On: every setting under its own name, as in guides and logs. Nothing changes in your saved settings either way.");
+
+	// UNOFFICIAL 2026-12-24: Artist Mode (unlocks float slider bounds & allows negative / out-of-range values)
+	bool artist = gMenu.artistMode;
+	ImGui::SameLine(0.0f, ImGui::GetStyle().ItemSpacing.x * 2.0f);
+	if (artist) ImGui::PushStyleColor(ImGuiCol_Text, kWarnAmber);
+	const bool artistClicked = LabelledToggle("Artist Mode", "##artistMode", &artist);
+	if (artist) ImGui::PopStyleColor();
+	if (artistClicked) {
+		TheSettingManager->SetSetting("Main.Menu.Developer", "ArtistMode", artist);
+		TheSettingManager->LoadSettings();
+		gMenu.artistMode = artist;
+	}
+	if (ImGui::IsItemHovered())
+		ImGui::SetTooltip("Off: sliders stay within safe default bounds.\n"
+			"On: unlocks slider bounds so you can drag or Ctrl-click/type beyond normal caps (including negative values,\n"
+			"such as ImageAdjust Contrast > 2 or negative BloomLegacy saturation).");
 }
 
 static float GlobalSwitchesWidth() {
 	const ImGuiStyle& style = ImGui::GetStyle();
-	return ImGui::CalcTextSize("Effects").x + ImGui::CalcTextSize("Advanced").x + MenuWidgets::ToggleWidth() * 2.0f +
-		style.ItemInnerSpacing.x * 2.0f + style.ItemSpacing.x * 2.0f;
+	return ImGui::CalcTextSize("Effects").x + ImGui::CalcTextSize("Advanced").x + ImGui::CalcTextSize("Artist Mode").x +
+		MenuWidgets::ToggleWidth() * 3.0f + style.ItemInnerSpacing.x * 3.0f + style.ItemSpacing.x * 4.0f;
 }
 
 static void DrawUnsavedMarker() {
@@ -1062,6 +1099,10 @@ static void DrawStatusBar() {
 			WrappedTooltip(tip.c_str());
 		}
 	}
+	if (gMenu.artistMode) {
+		StatusItem(&kWarnAmber, "[Artist Mode]");
+		if (ImGui::IsItemHovered()) ImGui::SetTooltip("Slider bounds are unlocked: values can be dragged or typed beyond normal caps (including negative values).");
+	}
 	if (MenuTools::EncabActive()) {
 		static const ImVec4 mint(0.4f, 1.0f, 0.7f, 1.0f);
 		StatusItem(&mint, "[Retro-Encab. active]");
@@ -1200,6 +1241,7 @@ static void DrawMenuFrame() {
 
 	gMenu.devOptions = TheSettingManager->GetSettingI("Main.Menu.Developer", "DeveloperOptions") != 0;	// UNOFFICIAL 2026-10-25
 	gMenu.advanced = TheSettingManager->GetSettingI("Main.Menu.Developer", "AdvancedSettings") != 0;	// 2026-11-05
+	gMenu.artistMode = TheSettingManager->GetSettingI("Main.Menu.Developer", "ArtistMode") != 0;		// UNOFFICIAL 2026-12-24
 	gMenu.showInternal = TheSettingManager->GetSettingI("Main.Menu.Developer", "ShowInternal") != 0;	// UNOFFICIAL 2026-11-12 (the file's key)
 	gMenu.ptNotes = TheSettingManager->GetSettingI("Main.Menu.Developer", "PathTracingNotes") != 0;	// UNOFFICIAL 2026-11-12 (View > Path tracing notes)
 	MenuTools::FrameUpdate();

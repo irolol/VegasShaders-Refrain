@@ -327,7 +327,11 @@ bool OnWater(vec3 world, vec3 normal, float depth) {
 
 bool IsWaterPixel(vec2 uvc, vec3 world, vec3 normal, float depth) {
     float mode = cb.sunFarJitter.w;
-    if (mode > 1.5) return LOD(t_waterMask, pc.samplerPoint, uvc, 0.0).g > 0.45;
+    // UNOFFICIAL 2026-12-25: WaterMask is captured before RenderBlended, so blended/forward meshes drawn in front
+    // of water (e.g. Camp Golf tents overlooking Lake Mead) overwrite depth & normals while leaving t_waterMask.g = 1
+    // behind them. Require the pixel's current surface to actually lie on the water plane (OnWater) so foreground
+    // tents never get an opaque see-through silhouette of the lake behind them.
+    if (mode > 1.5) return LOD(t_waterMask, pc.samplerPoint, uvc, 0.0).g > 0.45 && OnWater(world, normal, depth);
     if (mode > 0.5) return false;
     return OnWater(world, normal, depth);
 }
@@ -352,7 +356,12 @@ vec4 SunFarPS(vec2 uvc) {
     // UNOFFICIAL 2026-11-28 mountain shadows in the deferred sun: a pixel it lit has the land's shadow in its sunlight already (before
     // fog and sky light), so the factor the composites multiply in leaves the land's part out there; a (what reaches the sun, for the
     // Specular effect's highlight) and the debug views keep it. Grass, water and other forward-drawn pixels: as before.
-    const bool deferredLit = cb.deferredTerrain.x > 0.5 && LOD(t_terrainMark, pc.samplerPoint, ruv, 0.0).r > 0.5;
+    // UNOFFICIAL 2026-12-25: Depth-verify t_terrainMark (.g = deferred viewZ / 64, or -1 for viewmodel) against TESR_DepthBuffer.
+    // Forward/blended opaque-looking meshes (e.g. Camp Golf tents) draw after the deferred span and overwrite depth & color, leaving
+    // the distant deferred background's stale t_terrainMark = 1 behind them and burning a see-through silhouette onto the mesh.
+    vec2 tMark = cb.deferredTerrain.x > 0.5 ? LOD(t_terrainMark, pc.samplerPoint, ruv, 0.0).rg : vec2(0.0);
+    float markDepth = tMark.g * 64.0;
+    const bool deferredLit = tMark.r > 0.5 && (tMark.g < 0.0 || abs(depth - markDepth) <= max(depth, markDepth) * 0.05 + 4.0);
     float blockedLit = deferredLit ? cloud : blocked;
     // DebugView 4 (test, 2026-10-25 as the .fx): as a fully clouded sky over the whole screen at Strength 1.
     blocked = cb.sunFarData.y > 3.5 ? 0.0 : blocked;

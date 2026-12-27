@@ -348,8 +348,10 @@ void FlashlightEffect::UpdateConstants() {
 			}
 			D3DXVECTOR3 off(weaponPos.x - camPos.x, weaponPos.y - camPos.y, weaponPos.z - camPos.z);
 			const float offLen = D3DXVec3Length(&off);
-			if (offLen > 14.0f) {
-				const float s = 14.0f / offLen;
+			// Keep 1st-person world spotlight origin tightly inside the player's collision hull (<= 3.5 units from eye)
+			// so turning next to cave rock pillars/walls/doorframes can never poke the bulb inside geometry and black out the beam.
+			if (offLen > 3.5f) {
+				const float s = 3.5f / offLen;
 				weaponPos.x = camPos.x + off.x * s;
 				weaponPos.y = camPos.y + off.y * s;
 				weaponPos.z = camPos.z + off.z * s;

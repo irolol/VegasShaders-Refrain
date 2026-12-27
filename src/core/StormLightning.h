@@ -68,6 +68,7 @@ namespace StormLightning {
 		float thickness;  // relative thickness (1.0 trunk, 0.35..0.58 branch)
 		float tOrder;     // 0..1 propagation order along stepped leader
 		bool isBranch;
+		bool isCrawler = false; // horizontal/upward in-cloud spider filament (attenuated by foreground cloud bellies)
 	};
 
 	struct LightningEvent {
@@ -559,7 +560,7 @@ namespace StormLightning {
 	}
 
 	inline void BuildFractalChain(const float a[3], const float b[3], int depth, float jitterScale,
-		float thickness, float tStart, float tEnd, bool isBranch, std::vector<CpuSegment>& out, int maxAdd) {
+		float thickness, float tStart, float tEnd, bool isBranch, std::vector<CpuSegment>& out, int maxAdd, bool isCrawler = false) {
 		struct Pt { float x, y, z, t; };
 		std::vector<Pt> pts;
 		pts.push_back({ a[0], a[1], a[2], tStart });
@@ -610,6 +611,7 @@ namespace StormLightning {
 			seg.thickness = isBranch ? thickness * (1.0f - 0.68f * frac) : thickness * (1.08f - 0.25f * frac);
 			seg.tOrder = pts[i + 1].t;
 			seg.isBranch = isBranch;
+			seg.isCrawler = isCrawler;
 			out.push_back(seg);
 		}
 	}
@@ -697,7 +699,7 @@ namespace StormLightning {
 		ev.targetW[1] = ev.originW[1] + rightY * driftLat + hDirY * driftRad;
 		ev.targetW[2] = camPos.z - RandRange(1800.0f, 6000.0f);
 
-		ev.glowRadius = originH * RandRange(0.50f, 0.85f) * s.CloudGlowRadius;
+		ev.glowRadius = originH * RandRange(0.95f, 1.45f) * s.CloudGlowRadius;
 		ev.poolRadius = (tier == kTierNear ? 24000.0f : tier == kTierMid ? 56000.0f : 115000.0f) * RandRange(0.8f, 1.25f);
 		ev.baseThickness = (tier == kTierNear ? 1.25f : tier == kTierMid ? 0.96f : 0.72f) * RandRange(0.85f, 1.15f);
 
@@ -717,14 +719,14 @@ namespace StormLightning {
 				ev.duration = (std::max)(ev.duration, curT + 0.18f);
 			}
 
-			// 16 macro segments + GPU domain-warped micro-crackle yields 200+ segments of organic RDR2 jaggedness
-			ev.segments.reserve(38);
-			BuildFractalChain(ev.originW, ev.targetW, 4, 0.16f, 1.0f, 0.0f, 1.0f, false, ev.segments, 16);
+			// 16 macro segments + GPU domain-warped micro-crackle yields 200+ segments of organic jaggedness
+			ev.segments.reserve(48);
+			BuildFractalChain(ev.originW, ev.targetW, 4, 0.16f, 1.0f, 0.0f, 1.0f, false, ev.segments, 16, false);
 
 			const int trunkCount = (int)ev.segments.size();
-			const int targetBranches = (int)std::round(RandRange(2.0f, 4.5f) * s.Branching);
-			const int numBranches = std::clamp(targetBranches, 0, 5);
-			for (int b = 0; b < numBranches && trunkCount >= 4 && (int)ev.segments.size() < 36; ++b) {
+			const int targetBranches = (int)std::round(RandRange(2.0f, 4.0f) * s.Branching);
+			const int numBranches = std::clamp(targetBranches, 0, 4);
+			for (int b = 0; b < numBranches && trunkCount >= 4 && (int)ev.segments.size() < 32; ++b) {
 				const int nodeIdx = std::clamp((int)(RandRange(0.16f, 0.70f) * (float)trunkCount), 2, trunkCount - 2);
 				const CpuSegment& parent = ev.segments[nodeIdx];
 				const float startP[3] = { parent.ax, parent.ay, parent.az };
@@ -740,25 +742,48 @@ namespace StormLightning {
 					startP[2] - bDown
 				};
 				const float btEnd = (std::min)(1.0f, parent.tOrder + RandRange(0.15f, 0.32f));
-				BuildFractalChain(startP, endP, 2, 0.21f, RandRange(0.36f, 0.54f), parent.tOrder, btEnd, true, ev.segments, 4);
+				BuildFractalChain(startP, endP, 2, 0.21f, RandRange(0.36f, 0.54f), parent.tOrder, btEnd, true, ev.segments, 4, false);
+			}
+
+			// Delicate horizontal/upward in-cloud spider crawlers radiating across the storm cloud underside
+			const int numCrawlers = std::clamp((int)std::round(RandRange(2.0f, 3.5f) * s.Branching), 0, 3);
+			for (int c = 0; c < numCrawlers && (int)ev.segments.size() < 44; ++c) {
+				const float sideSign = (c == 0) ? -1.0f : (c == 1 ? 1.0f : (Rand01() < 0.5f ? -1.0f : 1.0f));
+				const float cLen = originH * RandRange(0.32f, 0.72f);
+				const float cLat = sideSign * cLen * RandRange(0.65f, 1.15f);
+				const float cRad = RandRange(-0.45f, 0.45f) * cLen;
+				const float cUp  = cLen * RandRange(-0.08f, 0.36f);
+				const float endP[3] = {
+					ev.originW[0] + rightX * cLat + hDirX * cRad,
+					ev.originW[1] + rightY * cLat + hDirY * cRad,
+					ev.originW[2] + cUp
+				};
+				BuildFractalChain(ev.originW, endP, 2, 0.24f, RandRange(0.24f, 0.38f), 0.0f, RandRange(0.22f, 0.45f), true, ev.segments, 4, true);
 			}
 		}
 		else {
 			ev.leaderTime = 0.06f;
 			ev.duration = RandRange(0.52f, 0.90f);
-			ev.glowRadius *= 1.35f;
+			ev.glowRadius *= 1.30f;
 			ev.restrikeCount = (Rand01() < 0.55f) ? 1 : 0;
 			ev.restrikeT[0] = RandRange(0.22f, 0.38f);
 			ev.restrikeAmp[0] = RandRange(0.45f, 0.80f);
 
-			if (Rand01() < 0.28f && s.Branching > 0.1f) {
-				const float cLen = originH * RandRange(0.12f, 0.24f);
+			// Sprawling intra-cloud spider/crawler branches weaving through backlit storm cloud crevices
+			const int numCrawlers = (s.Branching > 0.1f) ? std::clamp((int)std::round(RandRange(3.0f, 5.0f) * s.Branching), 2, 5) : 0;
+			ev.segments.reserve(24);
+			for (int c = 0; c < numCrawlers && (int)ev.segments.size() < 24; ++c) {
+				const float ang = ((float)c / (float)(std::max)(numCrawlers, 1)) * 6.2831853f + RandRange(-0.45f, 0.45f);
+				const float cLen = originH * RandRange(0.38f, 0.88f);
+				const float cLat = cosf(ang) * cLen;
+				const float cRad = RandRange(-0.45f, 0.45f) * cLen;
+				const float cUp  = sinf(ang) * cLen * 0.42f + cLen * RandRange(0.0f, 0.18f);
 				const float endP[3] = {
-					ev.originW[0] + rightX * RandRange(-cLen, cLen),
-					ev.originW[1] + rightY * RandRange(-cLen, cLen),
-					ev.originW[2] - cLen * RandRange(0.35f, 0.72f)
+					ev.originW[0] + rightX * cLat + hDirX * cRad,
+					ev.originW[1] + rightY * cLat + hDirY * cRad,
+					ev.originW[2] + cUp
 				};
-				BuildFractalChain(ev.originW, endP, 2, 0.22f, 0.38f, 0.0f, 0.8f, true, ev.segments, 4);
+				BuildFractalChain(ev.originW, endP, 2, 0.24f, RandRange(0.24f, 0.40f), 0.0f, RandRange(0.35f, 0.80f), true, ev.segments, 4, true);
 			}
 		}
 		return true;
@@ -1041,6 +1066,7 @@ namespace StormLightning {
 		IDirect3DBaseTexture9* clouds = (vc && vc->Enabled && vc->ShouldRender() && vc->Textures.HistoryRead) ? vc->Textures.HistoryRead : nullptr;
 		IDirect3DBaseTexture9* cloudShapeTex = vc ? vc->ExtFileTexture("TESR_CloudShape") : nullptr;
 		IDirect3DBaseTexture9* cloudDetailTex = vc ? vc->ExtFileTexture("TESR_CloudDetail") : nullptr;
+		IDirect3DBaseTexture9* cloudWeatherTex = vc ? vc->ExtFileTexture("TESR_CloudWeather") : nullptr;
 		if (!cloudShapeTex || !cloudDetailTex) return; // 3D cloud volumes required for bindings 5 & 6
 		IDirect3DBaseTexture9* albedo = (CapturedNormals::AlbedoTexture && CapturedNormals::AlbedoData.x > 0.5f)
 			? static_cast<IDirect3DBaseTexture9*>(CapturedNormals::AlbedoTexture) : nullptr;
@@ -1131,7 +1157,7 @@ namespace StormLightning {
 				GpuSegment& gs = u.segments[gpuSegCount++];
 				gs.aRel[0] = cs.ax - cam.x; gs.aRel[1] = cs.ay - cam.y; gs.aRel[2] = cs.az - cam.z; gs.aRel[3] = cs.thickness;
 				gs.bRel[0] = cs.bx - cam.x; gs.bRel[1] = cs.by - cam.y; gs.bRel[2] = cs.bz - cam.z;
-				gs.bRel[3] = cs.tOrder + (cs.isBranch ? 10.0f : 0.0f);
+				gs.bRel[3] = cs.tOrder + (cs.isCrawler ? 20.0f : (cs.isBranch ? 10.0f : 0.0f));
 			}
 			ge.meta[0] = (float)segStart;
 			ge.meta[1] = (float)(gpuSegCount - segStart);
@@ -1181,14 +1207,14 @@ namespace StormLightning {
 			{ 3, NVR_EXT_BIND_SAMPLED_IMAGE,  clouds ? clouds : depth, 0, 0, 0, FALSE },
 			{ 4, NVR_EXT_BIND_SAMPLED_IMAGE,  albedo ? albedo : depth, 0, 0, 0, FALSE },
 			{ 5, NVR_EXT_BIND_SAMPLED_IMAGE,  cloudShapeTex,           0, 0, 0, FALSE },
-			{ 6, NVR_EXT_BIND_SAMPLED_IMAGE,  cloudDetailTex,          0, 0, 0, FALSE },
-			{ 7, NVR_EXT_BIND_SAMPLED_IMAGE,  depth,                   0, 0, 0, FALSE },
-			{ 0, NVR_EXT_BIND_UNIFORM_BUFFER, Ubo,                     0, 0, sizeof(u), FALSE },
-			{ 0, NVR_EXT_BIND_SAMPLER,        linear,                  0, 0, 0, FALSE },
-			{ 1, NVR_EXT_BIND_SAMPLER,        point,                   0, 0, 0, FALSE },
-			{ 2, NVR_EXT_BIND_SAMPLER,        wrap,                    0, 0, 0, FALSE },
+			{ 6, NVR_EXT_BIND_SAMPLED_IMAGE,  cloudDetailTex,                         0, 0, 0, FALSE },
+			{ 7, NVR_EXT_BIND_SAMPLED_IMAGE,  cloudWeatherTex ? cloudWeatherTex : depth, 0, 0, 0, FALSE },
+			{ 0, NVR_EXT_BIND_UNIFORM_BUFFER, Ubo,                                    0, 0, sizeof(u), FALSE },
+			{ 0, NVR_EXT_BIND_SAMPLER,        linear,                                 0, 0, 0, FALSE },
+			{ 1, NVR_EXT_BIND_SAMPLER,        point,                                  0, 0, 0, FALSE },
+			{ 2, NVR_EXT_BIND_SAMPLER,        wrap,                                   0, 0, 0, FALSE },
 		};
-		PushConstants push = { 0u, 1u, 2u, (clouds ? 1u : 0u) | (albedo ? 2u : 0u) | 4u }; // bit 3 = 0 -> Pass 1 (Sky + Bolts)
+		PushConstants push = { 0u, 1u, 2u, (clouds ? 1u : 0u) | (albedo ? 2u : 0u) | 4u | (cloudWeatherTex ? 64u : 0u) }; // bit 3 = 0 -> Pass 1 (Sky + Bolts)
 
 		NVR_EXT_DRAW_DESC draw = {};
 		draw.pPipeline = Pipeline;

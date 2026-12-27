@@ -1040,8 +1040,9 @@ static void DrawInstallCheckWindow() {
 }
 
 // A small dim marker in the top-right corner while the F10 GPU/CPU profiler or Deep Probe is running.
-// Drawn on the foreground list, so it needs no window and shows with the menu closed.
+// Shown only while the Vegas Shaders menu is open so screenshots and normal gameplay stay clean.
 static void RenderProfilerIndicator() {
+	if (!gOverlay.open) return;
 	const bool prof = GpuTimer::Enabled;
 	const bool probe = DeepProbe::Active();
 	const bool sweep = DeepProbe::SweepActive();

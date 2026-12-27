@@ -2355,13 +2355,28 @@ namespace {
 				hasRootNow ? palette[11] + cz : 0.0f
 			};
 			bool pose = !entry.sent || actorInterval <= 1 || ((sceneFrame + entry.id) % actorInterval) == 0;
+			// UNOFFICIAL 2026-12-25: Always pose close FaceGen head/neck partitions every frame so talking/turning NPCs
+			// in dialogue never lag 1 frame behind rasterized skin and self-intersect RT lamp shadows across the face.
+			if (!pose && faceHow != nullptr) pose = true;
 			if (!pose && entry.sent) {
 				const float moveWake = walkingPlayer ? (std::max)(actorStillThreshold, 0.12f) : 0.35f;
+				const float turnWake = moveWake / 128.0f;
 				bool moved = false;
 				if (entry.palette.size() == palette.size() && !palette.empty()) {
-					for (size_t i = 3; i < palette.size() && !moved; i += 4) {
-						const int r = (int)((i % 12u) / 4u);
-						if (fabsf((palette[i] + camNow[r]) - entry.palette[i]) > moveWake) moved = true;
+					if (walkingPlayer) {
+						// UNOFFICIAL 2026-12-25: Check both bone translation AND rotation for the 3rd-person player so
+						// swinging arms/torso/backpack during run animations never lag on odd ActorUpdateInterval frames.
+						for (size_t i = 0; i < palette.size() && !moved; i++) {
+							const int c = (int)(i % 4u), r = (int)((i % 12u) / 4u);
+							const float now = c == 3 ? (palette[i] + camNow[r]) : palette[i];
+							if (fabsf(now - entry.palette[i]) > (c == 3 ? moveWake : turnWake)) moved = true;
+						}
+					}
+					else {
+						for (size_t i = 3; i < palette.size() && !moved; i += 4) {
+							const int r = (int)((i % 12u) / 4u);
+							if (fabsf((palette[i] + camNow[r]) - entry.palette[i]) > moveWake) moved = true;
+						}
 					}
 				}
 				else if (entry.hasPoseRoot && hasRootNow) {

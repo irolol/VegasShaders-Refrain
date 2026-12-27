@@ -290,6 +290,19 @@ vec3 PbrV2IblEnvSpec(PbrV2Pixel p, float rough) {
     const float roughDamp = mix(smoothstep(0.95, 0.25, rough), smoothstep(0.95, 0.45, rough), p.metal);
     return (p.s.f0 * dfg.x + F90 * dfg.y) * p.s.specScale * roughDamp;
 }
+// UNOFFICIAL 2026-12-24: Color-preserving soft-knee HDR specular ceiling.
+// Keeps 0..knee 100% linear/untouched while smoothly rolling off extreme low-roughness / grazing GGX
+// and clearcoat spikes so smooth PBR/metal highlights stay crisp and grounded instead of exploding
+// into oversized floaty bloom clouds.
+vec3 SoftCapHdrColor(vec3 c, float knee, float ceilVal) {
+    const float peak = max(c.r, max(c.g, c.b));
+    if (peak <= knee) return c;
+    const float excess = peak - knee;
+    const float headroom = max(ceilVal - knee, 1.0e-4);
+    const float compressed = knee + headroom * (excess / (excess + headroom));
+    return c * (compressed / peak);
+}
+
 vec3 PbrV2EvalIblSpecWithEnv(PbrV2Pixel p, vec3 envSpecIbl, vec3 N, vec3 Nw, vec3 V, float rough, float metal, float ao, vec3 envRad, float reflScale,
                              float dielReflScale, vec3 coatEnvRad, float coatHorizon) {
     const float horizon = PbrHorizonOcc(reflect(-V, N), Nw);
@@ -302,7 +315,7 @@ vec3 PbrV2EvalIblSpecWithEnv(PbrV2Pixel p, vec3 envSpecIbl, vec3 N, vec3 Nw, vec
         const float coatOcc = PbrSpecularOcc(p.s.NdotV, ao, 0.06);
         spec = spec * (1.0 - coatW * coatFc) + coatEnvRad * (coatFc * coatOcc * coatHorizon * coatW * 1.15);
     }
-    return spec;
+    return SoftCapHdrColor(spec, 3.0, 7.0);
 }
 vec3 PbrV2EvalIblSpec(PbrV2Pixel p, vec3 N, vec3 Nw, vec3 V, float rough, float metal, float ao, vec3 envRad, float reflScale,
                       float dielReflScale, vec3 coatEnvRad, float coatHorizon) {
@@ -312,6 +325,7 @@ vec3 PbrV2EvalIblSpec(PbrV2Pixel p, vec3 N, vec3 Nw, vec3 V, float rough, float 
 // One light, times pi, N.L in. Lspec and areaNorm as PbrDirectLobes takes them (L and 1 for a point light).
 vec3 PbrV2Light(PbrV2Pixel p, vec3 N, vec3 V, vec3 L, vec3 Lspec, float areaNorm) {
     PbrLobes o = PbrDirectLobes(p.s, N, V, L, Lspec, areaNorm);
+    o.specular = SoftCapHdrColor(o.specular, 4.0, 10.0);
     if (p.clearcoat <= 0.0) return o.diffuse + o.specular;
     // Candy coat: a clear layer (F0 0.04, roughness 0.06) over the metal. The paint absorbs along the path through it, and
     // what the coat reflects never reaches the metal.
@@ -328,7 +342,7 @@ vec3 PbrV2Light(PbrV2Pixel p, vec3 N, vec3 V, vec3 L, vec3 Lspec, float areaNorm
         const float widen = areaNorm >= 1.0 ? 0.0 : p.s.alpha * (inversesqrt(max(areaNorm, 1.0e-8)) - 1.0);
         const float coatRatio = coatAlpha / clamp(coatAlpha + widen, 1.0e-4, 1.0);
         const float coatSpec = PbrCoatLobeH(0.04, 0.06, p.s.NdotV, NdotLs, clamp(dot(N, H), 0.0, 1.0), dot(NxH, NxH), VdotH, coatRatio * coatRatio);
-        total = total * (1.0 - coatW * Fc) + vec3(coatSpec * coatW);
+        total = total * (1.0 - coatW * Fc) + SoftCapHdrColor(vec3(coatSpec * coatW), 4.0, 9.0);
     }
     return total;
 }
@@ -433,7 +447,8 @@ vec3 EvalVmFlakeDirect(vec3 flakeF0, float flakeRough, vec3 N_flake, vec3 V, vec
 }
 
 vec3 PbrV2LightDualCoat(PbrV2Pixel p, vec3 N, vec3 Ncoat, vec3 V, vec3 L, vec3 Lspec, float areaNorm, bool allowNonMetalCoat) {
-    const PbrLobes o = PbrDirectLobes(p.s, N, V, L, Lspec, areaNorm);
+    PbrLobes o = PbrDirectLobes(p.s, N, V, L, Lspec, areaNorm);
+    o.specular = SoftCapHdrColor(o.specular, 4.0, 10.0);
     if (p.clearcoat <= 0.0) return o.diffuse + o.specular;
     vec3 total = o.diffuse + o.specular * CandyCoatAbsorption(p.metalCol, p.s.NdotV, p.clearcoat, p.metal);
     const float NdotLs = dot(Ncoat, Lspec);
@@ -448,7 +463,7 @@ vec3 PbrV2LightDualCoat(PbrV2Pixel p, vec3 N, vec3 Ncoat, vec3 V, vec3 L, vec3 L
         const float widen = areaNorm >= 1.0 ? 0.0 : p.s.alpha * (inversesqrt(max(areaNorm, 1.0e-8)) - 1.0);
         const float coatRatio = coatAlpha / clamp(coatAlpha + widen, 1.0e-4, 1.0);
         const float coatSpec = PbrCoatLobeH(0.055, 0.028, coatNdotV, NdotLs, clamp(dot(Ncoat, H), 0.0, 1.0), dot(NxH, NxH), VdotH, coatRatio * coatRatio);
-        total = total * (1.0 - coatW * Fc) + vec3(coatSpec * coatW * 1.85);
+        total = total * (1.0 - coatW * Fc) + SoftCapHdrColor(vec3(coatSpec * coatW * 1.85), 4.0, 9.0);
     }
     return total;
 }
@@ -559,7 +574,7 @@ vec3 PBRSun(float metal, float r, vec3 baseColor, vec3 N, vec3 V, vec3 L, vec3 r
     if (clearcoat > 0.001 && metal > 0.05) {
         specOut *= CandyCoatAbsorption(metalCol, NdotV, clearcoat, metal);
     }
-    vec3 total = (diff * NdotL + specOut * rawNdotS) * radiance;
+    vec3 total = (diff * NdotL + SoftCapHdrColor(specOut * rawNdotS, 4.0, 10.0)) * radiance;
     if (clearcoat > 0.001 && metal > 0.05 && rawNdotS > 0.0) {
         const float coatW = clearcoat * metal;
         const float omc = 1.0 - LdotH;
@@ -570,7 +585,7 @@ vec3 PBRSun(float metal, float r, vec3 baseColor, vec3 N, vec3 V, vec3 L, vec3 r
             const float coatAreaNorm = SunDiscAreaNorm(0.06);
             coatSpec *= HasFlag(kFlagSmithCorrTest) ? mix(1.0, coatAreaNorm, cb.pbrMath.x) : coatAreaNorm;
         }
-        total = total * (1.0 - 0.25 * coatW * Fc) + radiance * (coatSpec * coatW);
+        total = total * (1.0 - 0.25 * coatW * Fc) + radiance * SoftCapHdrColor(vec3(coatSpec * coatW), 4.0, 9.0);
     }
     return total;
 }

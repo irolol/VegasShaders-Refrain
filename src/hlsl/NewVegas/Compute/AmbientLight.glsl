@@ -99,7 +99,10 @@ float hlslFmod(float x, float y) { return x - y * trunc(x / y); }
 const int SLICES = 2;
 const int STEPS = 4;
 const float BounceScale = 2.5;
-const float NearFade = 40.0;
+// UNOFFICIAL 2026-12-24: NearFade lowered from 40.0 -> 2.0 (just past nearZ); first-person viewmodel pixels are
+// already excluded by IsViewModel() / viewZ=1e6, so 40..80 units was stripping AO & SunGI AmbientReplace from
+// grass, bushes, rocks and walls as the player walked past within ~1.2m.
+const float NearFade = 2.0;
 const float MaxScreenRadius = 0.08;
 const float endFade = 8000.0;
 

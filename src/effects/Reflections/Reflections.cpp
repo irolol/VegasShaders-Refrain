@@ -2250,8 +2250,16 @@ bool ReflectionsEffect::ExtRender(IDirect3DDevice9* Device, IDirect3DSurface9* R
 		if (hLum < 0.01f && rawHLum > 0.05f) hCol = applyZenithSkyLook(*horizonColor, skyTint, skyLook);
 		uniforms.horizonColor = hCol;
 	} else {
-		uniforms.skyColor = lookSky && lookHorizon ? *lookSky : *skyColor;
-		uniforms.horizonColor = lookSky && lookHorizon ? *lookHorizon : *horizonColor;
+		const TESObjectCELL* cell = Player ? Player->parentCell : nullptr;
+		const bool skyIndoors = cell && (cell->flags0 & TESObjectCELL::kFlags0_BehaveLikeExterior);
+		if (!skyIndoors) {
+			const D3DXVECTOR4& fog = TheShaderManager->ShaderConst.fogColor;
+			uniforms.skyColor = fog;
+			uniforms.horizonColor = fog;
+		} else {
+			uniforms.skyColor = lookSky && lookHorizon ? *lookSky : *skyColor;
+			uniforms.horizonColor = lookSky && lookHorizon ? *lookHorizon : *horizonColor;
+		}
 	}
 	uniforms.waterSettings = *waterSettings;
 	uniforms.data = Constants.Data;
@@ -2520,13 +2528,18 @@ bool ReflectionsEffect::ExtRender(IDirect3DDevice9* Device, IDirect3DSurface9* R
 		rtu.rt4 = D3DXVECTOR4(Settings.RtHitAmbientGrid ? 1.0f : 0.0f, Settings.RtRayReuse ? 1.0f : 0.0f, Settings.RtReuseRoughness, Settings.RtShadeOffscreen ? 1.0f : 0.0f);
 		memcpy(rtu.lamps, RtLampData, sizeof(RtLampData));
 		rtu.rt5 = D3DXVECTOR4(rtDenoiseFrame ? 1.0f : 0.0f, (float)(RtFlashIndex + 1), RtFlashCode, mirrorJitterCode);
-		const D3DXVECTOR4* amb = Registered("TESR_SunAmbient");
-		if (amb) {
-			rtu.sunAmbient = D3DXVECTOR4(powf((std::max)(amb->x, 0.0f), G) * linAmb,
-				powf((std::max)(amb->y, 0.0f), G) * linAmb,
-				powf((std::max)(amb->z, 0.0f), G) * linAmb, linSky);
+		D3DXVECTOR4 cellAmb = sc.sunAmbient;
+		if (!TheShaderManager->GameState.isExterior && Player && Player->parentCell && Player->parentCell->IsInterior() && Player->parentCell->lighting) {
+			TESObjectCELL* cell = Player->parentCell;
+			cellAmb = cell->lighting->ambient.toD3DXVECTOR4();
+			if (cell->lightingTemplate && (cell->unk0DC & 1)) {
+				TESObjectCELL::LightingData* tmpl = (TESObjectCELL::LightingData*)((char*)cell->lightingTemplate + sizeof(TESForm));
+				cellAmb = tmpl->ambient.toD3DXVECTOR4();
+			}
 		}
-		else rtu.sunAmbient = D3DXVECTOR4(0.0f, 0.0f, 0.0f, linSky);
+		rtu.sunAmbient = D3DXVECTOR4(powf((std::max)(cellAmb.x, 0.0f), G) * linAmb,
+			powf((std::max)(cellAmb.y, 0.0f), G) * linAmb,
+			powf((std::max)(cellAmb.z, 0.0f), G) * linAmb, linSky);
 		ID3D9NvrExtBuffer* rtBuffer = extRtUniforms.Buffer;
 		if (!rtBuffer || memcmp(&rtu, &RtUploaded, sizeof(rtu))) {
 			rtBuffer = ExtUniforms(extRtUniforms, &rtu, sizeof(rtu));

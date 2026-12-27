@@ -681,11 +681,11 @@ void main() {
         horizon *= horizon;
         share *= mix(horizon, 1.0, max(max(SurfaceMirror, SurfaceStanding), step(0.001, SurfaceBloodLiquid)));
     }
-    // (2026-12-01 PBR puddles) Optional PuddleMirror boost scales with grazing angle (pow(1 - NdotV, 1.5)) instead of forcing a flat
-    // opaque top-down mercury sheet; at PuddleMirror = 0 standing water uses pure physical water Fresnel (F0 = 0.02).
+    // (2026-12-01/24 PBR puddles) Optional PuddleMirror boost scales with steep grazing Fresnel (pow(1 - NdotV, 3.2))
+    // instead of forcing a flat opaque top-down mercury sheet; at PuddleMirror = 0 standing water uses pure physical water Fresnel (F0 = 0.02).
     if (PuddleMirror > 0.0 && SurfaceStanding > 0.0) {
-        float grazingBoost = pow(saturate(1.0 - NdotV), 1.5);
-        float mirrorFloor = MirrorPuddleShare * saturate(PuddleMirror) * mix(0.04, 1.0, grazingBoost);
+        float grazingBoost = pow(saturate(1.0 - NdotV), 3.2);
+        float mirrorFloor = MirrorPuddleShare * saturate(PuddleMirror) * mix(0.02, 1.0, grazingBoost);
         share = max(share, vec3(mirrorFloor * SurfaceStanding * saturate(amount) * saturate(reflection.a)));
     }
     if (SurfaceBloodLiquid > 0.001) {
@@ -750,16 +750,18 @@ void main() {
                 ssConf *= ssrGate;
             }
             float tr = PuddleTracedRefl;
+            float dayFactor = smoothstep(0.05, 0.45, cb.sunAmount.x);
             vec3 hybrid = mix(reflectedOut, ssCol, ssConf * saturate(tr));
-            // Luminous emissive/neon preservation: keep crisp neon punch on continuous standing puddles & verified SSR,
-            // without amplifying faint stray rough-RT variance or 1-pixel crevices on bumpy damp asphalt.
+            // Luminous emissive/neon preservation: keep crisp neon punch at night on continuous standing puddles & verified SSR,
+            // while gating out bright daytime overcast sky so clouds never overdrive into white chrome paint.
             float cleanPunchGate = saturate(max(standingGate, ssConf));
             float rMax = max(hybrid.r, max(hybrid.g, hybrid.b));
             float rMin = min(hybrid.r, min(hybrid.g, hybrid.b));
             float rSat = (rMax - rMin) / max(rMax, 1.0e-4);
-            float neonFactor = smoothstep(0.15, 0.95, rMax) * (0.30 + 0.70 * rSat) * cleanPunchGate;
+            float nightNeonGate = mix(1.0, 0.10, dayFactor);
+            float neonFactor = smoothstep(0.30, 1.35, rMax) * smoothstep(0.22, 0.72, rSat) * cleanPunchGate * nightNeonGate;
             float neonPunch = 1.0 + 0.75 * neonFactor * saturate(tr);
-            float artBoost = tr > 1.0 ? (1.0 + (tr - 1.0) * 0.65 * cleanPunchGate) : 1.0;
+            float artBoost = tr > 1.0 ? (1.0 + (tr - 1.0) * 0.65 * cleanPunchGate * mix(1.0, 0.35, dayFactor)) : 1.0;
             reflectedOut = mix(reflectedOut, hybrid * (neonPunch * artBoost), wetCore * cleanPunchGate);
 
             // Organic wet-asphalt micro-variation on non-standing damp pavement so wet streets show natural sheen breakup.
@@ -768,12 +770,20 @@ void main() {
             float asphaltVar = mix(0.62, 1.12, smoothstep(0.22, 0.78, microWet));
 
             float reflAlpha = max(saturate(reflection.a), ssConf);
-            float graze = pow(saturate(1.0 - NdotV), 1.42);
-            // Deeper nadir transparency for plain sky reflections; stronger nadir reflectance for bright neon/lit architecture.
-            float nadirPuddle = mix(0.15, 0.34, neonFactor);
-            float nadirRoad = mix(0.03, 0.14, neonFactor);
-            float puddleF = mix(nadirPuddle, 0.94, graze) * poolContinuity;
-            float wetRoadF = mix(nadirRoad, 0.58, graze) * wetCore * asphaltVar * (1.0 - poolContinuity) * (1.0 - smoothstep(0.12, 0.38, filmRough));
+            float omv = saturate(1.0 - NdotV);
+            float omv2 = omv * omv;
+            float schlickWater = 0.02 + 0.98 * (omv2 * omv2 * omv); // Physical dielectric water (IOR 1.333, F0 = 0.02)
+            // Daylight: true physical water Fresnel (transparent dark wet asphalt looking down, crisp reflection at grazing angles).
+            // Night: slightly lifted grazing curve so Strip neon/lamps read vividly in puddles without washing out daytime puddles.
+            float graze = mix(pow(omv, 2.35), pow(omv, 4.25), dayFactor);
+            float edgeEase = smoothstep(0.04, 0.58, poolContinuity);
+            float nadirPuddle = mix(mix(0.07, 0.24, neonFactor), 0.022, dayFactor);
+            float maxPuddle = mix(0.92, 0.85, dayFactor);
+            float puddleF = max(schlickWater * edgeEase, mix(nadirPuddle, maxPuddle, graze) * edgeEase);
+            float nadirRoad = mix(mix(0.02, 0.10, neonFactor), 0.010, dayFactor);
+            float maxRoad = mix(0.46, 0.24, dayFactor);
+            float roadGraze = pow(omv, mix(2.8, 4.5, dayFactor));
+            float wetRoadF = mix(nadirRoad, maxRoad, roadGraze) * wetCore * asphaltVar * (1.0 - edgeEase) * (1.0 - smoothstep(0.10, 0.34, filmRough));
             float tracedShare = saturate((puddleF + wetRoadF) * clamp(tr, 0.0, 1.35)) * reflAlpha;
             share = max(share, vec3(tracedShare));
             // Sunlit standing-puddle microfacet glints (Cox-Munk + Deliot-Belcour), gated by direct sunlit brightness

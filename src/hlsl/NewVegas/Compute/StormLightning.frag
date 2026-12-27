@@ -55,7 +55,7 @@ layout(push_constant) uniform Push {
     uint linearSampler;
     uint pointSampler;
     uint wrapSampler;
-    uint flags; // bit 0: hasClouds, bit 1: hasAlbedo, bit 2: hasCloudVolumes
+    uint flags; // bit 0: hasClouds, bit 1: hasAlbedo, bit 2: hasCloudVolumes, bit 3: isPostPass, bit 4: hasMaterial, bit 5: hasWetFilm, bit 6: hasCloudWeather
 } pc;
 
 layout(location = 0) in vec2 uv;
@@ -70,6 +70,58 @@ const float kMetresPerUnit = 1.0 / 70.0;
 
 float ShellDistance(float dz, float above) {
     return kEarthRadius * (-dz + sqrt(dz * dz + 2.0 * above / kEarthRadius));
+}
+
+// VolumetricClouds-matched 3D cloud density for true volumetric lightning illumination (t_wetFilm holds TESR_CloudWeather in Pass 1)
+// Uses irrational-angle 3D domain warping (never axis-aligned Cartesian tiling!) so cloud ridges & crevices are 100% organic
+// with zero parallel grid stripes, zero quadrilateral repetition, and zero sharp cutoff edges.
+float CloudDensityVol(vec3 pM, float h, bool hasWeather, float coverage, float shapeTile, float detailTile, float erosion, float weatherTile, float typeBias, float detailDrift, out float outDetailCrest) {
+    outDetailCrest = 0.0;
+    if (h <= 0.0 || h >= 1.0) return 0.0;
+
+    // Irrational-angle 2D rotations (37 deg & 71 deg) break all world-aligned Cartesian X/Y grid periodicity!
+    const mat2 rot37 = mat2( 0.7986355, -0.6018150,  0.6018150,  0.7986355);
+    const mat2 rot71 = mat2( 0.3255682, -0.9455186,  0.9455186,  0.3255682);
+
+    // Smooth large-scale 3D organic domain warp from rotated low-freq volume taps
+    vec3 wCoordA = vec3(rot37 * pM.xy, pM.z * 1.15) / (shapeTile * 1.65);
+    vec3 wCoordB = vec3(rot71 * pM.xy, pM.z * 0.85) / (shapeTile * 1.18) + vec3(0.37, 0.61, 0.23);
+    float wx = textureLod(sampler3D(t_cloudShape, WRAP_S), wCoordA, 0.0).r - 0.5;
+    float wy = textureLod(sampler3D(t_cloudShape, WRAP_S), wCoordB, 0.0).r - 0.5;
+    vec3 pWarp = pM + vec3(wx, wy, (wx - wy) * 0.25) * (shapeTile * 0.22);
+
+    float local = max(coverage, 0.58);
+    float ctype = clamp(0.55 + typeBias, 0.0, 1.0);
+    if (hasWeather) {
+        vec4 w = textureLod(sampler2D(t_wetFilm, WRAP_S), pWarp.xy / weatherTile, 0.0);
+        float effCov = max(coverage, 0.58);
+        float wLocal = saturate((w.r - (1.0 - effCov)) / max(effCov, 0.08));
+        // Softly blend weather coverage so low-res weather map texels never create hard square blocks
+        local = mix(0.62, wLocal, 0.45);
+        ctype = saturate(w.g + typeBias);
+    }
+    if (local <= 0.005) return 0.0;
+
+    float top = mix(0.45, 1.0, ctype);
+    float bot = mix(0.06, 0.14, ctype);
+    float hp = smoothstep(0.0, bot, h) * (1.0 - smoothstep(top * 0.58, top, h));
+
+    // Domain-warped macro cumulus shape + golden-ratio rotated billow octave (never repeats on a grid!)
+    float shapeA = textureLod(sampler3D(t_cloudShape, WRAP_S), pWarp / shapeTile, 0.0).r;
+    vec3 pRot = vec3(rot37 * pWarp.xy, pWarp.z * 1.12) / (shapeTile * 0.618034) + vec3(0.19, 0.53, 0.41);
+    float shapeB = textureLod(sampler3D(t_cloudShape, WRAP_S), pRot, 0.0).r;
+    float shape = shapeA * 0.64 + shapeB * 0.36;
+
+    float base = saturate((shape * hp - (1.0 - local * 0.90)) / max(local * 0.86, 0.08)) * local;
+    if (base <= 0.002) return 0.0;
+
+    // Rotated & warped 3D fine cumulus wisps and fractal crevices
+    vec3 dp = vec3(rot71 * (pWarp.xy + vec2(detailDrift, detailDrift * 0.35)), pWarp.z) / (detailTile * 0.95);
+    float det = textureLod(sampler3D(t_cloudDetail, WRAP_S), dp, 0.0).r;
+    outDetailCrest = det;
+    float erodeAmt = mix(0.34, 0.64, erosion) * (1.0 - 0.44 * base);
+    float d = saturate(base - (1.0 - det) * erodeAmt);
+    return pow(d, 1.32);
 }
 
 vec3 toWorld(vec2 screenUv) {
@@ -183,219 +235,198 @@ void main() {
     // =========================================================================
     if (!isPostPass) {
 
-    // Sample real VolumetricClouds transmittance + radiance directly (no heavy blur, no fake swirls!)
-    // Local luminance ratio extracts the real 3D volumetric cloud billows & crevices at any time of day.
+    // Sample real VolumetricClouds opacity directly (clear starry sky stays dark; ONLY real clouds illuminate!)
     float cloudOpacity = 0.72;
-    float cloudScatterMask = 1.0;
     if (isSky && hasClouds) {
         vec2 cloudUv = clamp(uv + cb.cloudHistoryScale.zw, vec2(0.001), vec2(0.999));
         vec4 cTap = textureLod(sampler2D(t_clouds, LINEAR_S), cloudUv, 0.0);
         cloudOpacity = saturate(1.0 - cTap.a);
-
-        // Local cloud structure from real VolumetricClouds radiance (exposure-independent ratio)
-        vec2 dUv = cb.reciprocalResolution.xy * 18.0;
-        vec4 cL = textureLod(sampler2D(t_clouds, LINEAR_S), clamp(cloudUv + vec2(-dUv.x, 0.0), vec2(0.001), vec2(0.999)), 0.0);
-        vec4 cR = textureLod(sampler2D(t_clouds, LINEAR_S), clamp(cloudUv + vec2( dUv.x, 0.0), vec2(0.001), vec2(0.999)), 0.0);
-        vec4 cU = textureLod(sampler2D(t_clouds, LINEAR_S), clamp(cloudUv + vec2(0.0, -dUv.y), vec2(0.001), vec2(0.999)), 0.0);
-        vec4 cD = textureLod(sampler2D(t_clouds, LINEAR_S), clamp(cloudUv + vec2(0.0,  dUv.y), vec2(0.001), vec2(0.999)), 0.0);
-
-        float lC = dot(max(cTap.rgb, vec3(0.0)), vec3(0.2126, 0.7152, 0.0722));
-        float lAvg = 0.25 * (
-            dot(max(cL.rgb, vec3(0.0)), vec3(0.2126, 0.7152, 0.0722)) +
-            dot(max(cR.rgb, vec3(0.0)), vec3(0.2126, 0.7152, 0.0722)) +
-            dot(max(cU.rgb, vec3(0.0)), vec3(0.2126, 0.7152, 0.0722)) +
-            dot(max(cD.rgb, vec3(0.0)), vec3(0.2126, 0.7152, 0.0722))
-        );
-        // Gently emphasize real cloud billow highlights and keep thick dark cloud undersides sculptural
-        float realStructure = (lAvg > 1.0e-5) ? clamp(lC / lAvg, 0.62, 1.42) : 1.0;
-        float bodyMask = smoothstep(0.05, 0.42, cloudOpacity);
-        float rimRelief = mix(1.18, 0.80, smoothstep(0.68, 0.99, cloudOpacity));
-        cloudScatterMask = bodyMask * rimRelief * realStructure;
     }
 
-    // 1) True 3D VolumetricClouds Lightning Scattering (using VolumetricClouds' actual 3D Perlin-Worley cloud volumes!)
-    // Zero UFO ovals, zero fake noise swirls, zero cones, zero grid lines — authentic backlit RDR2 cumulus clouds!
+    // 1) True 3D Volumetric Cloud-Geometry Lightning Raymarch (replaces the old ovular pad!)
+    // Marches 8 jittered slices through VolumetricClouds' actual 3D Perlin-Worley volumes (t_cloudShape + t_cloudDetail + t_cloudWeather)
+    // so lightning illuminates wide expanses of real 3D storm-cloud geometry: bright backlit crevices, wispy glowing ridges,
+    // and dramatic dark foreground cloud bellies silhouetted against the glowing interior — while unlit night clouds stay black!
     vec3 cloudAdd = vec3(0.0);
     vec3 skySweepAdd = vec3(0.0);
+    float lowerCloudTrans = 1.0; // foreground lower cloud transmittance (veils in-cloud spider crawlers behind dark cloud bellies)
     if (isSky && (cloudGlowStr > 0.001 || worldFlashStr > 0.001)) {
-        bool hasVol = (pc.flags & 4u) != 0u;
-        vec3 camM = cb.cameraPosition.xyz * kMetresPerUnit;
-        float baseM = max(cb.cloudShape.x, 300.0);
-        float thickM = max(cb.cloudShape.y, 400.0);
-        float baseAboveM = max(baseM - camM.z, 80.0);
-        float shapeTile = max(cb.cloudNoise.x, 1000.0);
-        float detailTile = max(cb.cloudNoise.y, 300.0);
-        vec3 windM = vec3(cb.cloudWind.xy, 0.0);
+        const bool hasVol = (pc.flags & 4u) != 0u;
+        const bool hasWeather = (pc.flags & 64u) != 0u;
+        const vec3 camM = cb.cameraPosition.xyz * kMetresPerUnit;
+        const float baseM = max(cb.cloudShape.x, 300.0);
+        const float thickM = max(cb.cloudShape.y, 400.0);
+        const float coverage = clamp(cb.cloudShape.z, 0.25, 0.98);
+        const float baseAboveM = max(baseM - camM.z, 80.0);
+        const float shapeTile = max(cb.cloudNoise.x, 1000.0);
+        const float detailTile = max(cb.cloudNoise.y, 300.0);
+        const float erosion = clamp(cb.cloudNoise.z, 0.15, 0.75);
+        const float weatherTile = max(cb.cloudNoise.w, 5000.0);
+        const vec3 windM = vec3(cb.cloudWind.xy, 0.0);
+        const float detailDrift = cb.cloudWind.z;
+        const float typeBias = cb.cloudWind.w;
 
-        // Precompute this sky ray's real 3D entry point into the VolumetricClouds shell (shared across all events)
-        // Use smooth macro-cumulus mip levels of TESR_CloudShape (no high-frequency detail stipple/grain!)
-        float tBaseM = (D.z > 0.015) ? ShellDistance(D.z, baseAboveM) : 0.0;
-        vec3 pBaseM = camM + D * tBaseM + windM;
-        float baseMacro = 0.55;
-        float basePuff  = 0.55;
-        if (hasVol && D.z > 0.015) {
-            baseMacro = textureLod(sampler3D(t_cloudShape, WRAP_S), pBaseM / (shapeTile * 0.85), 0.7).r;
-            basePuff  = textureLod(sampler3D(t_cloudShape, WRAP_S), (pBaseM + vec3(0.0, 0.0, thickM * 0.14)) / (shapeTile * 0.38), 1.0).r;
-        }
-
+        // Precompute per-event 3D discharge core positions tucked inside the lower-mid cloud layer
+        // (behind/above hanging foreground cloud bellies so thick foreground clumps silhouette darkly!)
+        vec3 evCoreM[4];
+        vec3 evOrgDir[4];
+        float evRadM[4];
+        float evDrive[4];
+        float evIsPlume[4];
+        int activeCloudEvents = 0;
         for (int e = 0; e < eventCount; ++e) {
+            evDrive[e] = 0.0;
             float cInt = cb.events[e].originRel.w;
             if (cInt <= 0.001) continue;
             vec3 org = cb.events[e].originRel.xyz;
-            float orgLen = length(org);
-            vec3 orgDir = org / max(orgLen, 1.0);
+            float orgLen = max(length(org), 1.0);
+            vec3 orgDir = org / orgLen;
+            evOrgDir[e] = orgDir;
             float cosAng = dot(D, orgDir);
-            if (cosAng < -0.1) continue;
+            if (cosAng < -0.25) continue;
 
-            float glowRad = max(cb.events[e].radii.x, 4000.0);
             float haze = cb.events[e].radii.w;
+            float atten = 1.0 - haze * 0.30;
             float isPlume = step(1.5, cb.events[e].meta.z);
             float seed = cb.events[e].meta.w;
+            // Place discharge core mid-layer inside the clouds (h ~ 0.38..0.56) so dense hanging foreground bellies
+            // at h = 0.05..0.34 sit BETWEEN camera and core -> dramatic dark silhouetted cloud clumps with glowing rims!
+            vec3 orgM = camM + org * kMetresPerUnit + windM;
+            float coreAlt = baseM + thickM * mix(0.38, 0.56, hash11(seed * 1.73 + 0.5));
+            evCoreM[e] = vec3(orgM.xy, coreAlt);
+            // Wide physical 3D cloud illumination reach with smooth asymptotic decay (zero hard edges!)
+            evRadM[e] = clamp(max(cb.events[e].radii.x, 12000.0) * kMetresPerUnit * 1.32, 2400.0, 9600.0);
+            evDrive[e] = cInt * cloudGlowStr * atten;
+            evIsPlume[e] = isPlume;
+            activeCloudEvents++;
+        }
 
-            // Smooth C-infinity tangent-space frame around orgDir (zero cones, zero seams)
-            vec3 tRight = cross(orgDir, vec3(0.0, 0.0, 1.0));
-            float trLen = length(tRight);
-            tRight = (trLen > 1.0e-3) ? (tRight / trLen) : vec3(1.0, 0.0, 0.0);
-            vec3 tUp = cross(tRight, orgDir);
+        // Authentic dark-storm night lightning palette (matches real night-storm photography):
+        // blazing white-violet backlit crevices -> rich dusty violet-lavender billows -> deep plum outer wisps
+        const vec3 colCore  = mix(plasmaTint, vec3(1.0, 0.94, 1.0), 0.62);
+        const vec3 colMid   = plasmaTint * vec3(0.82, 0.70, 0.98);
+        const vec3 colOuter = plasmaTint * vec3(0.46, 0.36, 0.66);
 
-            float ang = acos(clamp(cosAng, -1.0, 1.0));
-            vec3 dTan = D - orgDir * cosAng;
-            float dTanLen = length(dTan);
-            float angScale = (dTanLen > 1.0e-4) ? (ang / dTanLen) : 1.0;
-            vec2 angXY = vec2(dot(dTan, tRight), dot(dTan, tUp)) * angScale;
+        if (activeCloudEvents > 0 && hasVol && D.z > 0.015 && (!hasClouds || cloudOpacity > 0.015)) {
+            const float tStartM = ShellDistance(D.z, baseAboveM);
+            const float tEndM = ShellDistance(D.z, baseAboveM + thickM * 0.92);
+            const float spanM = min(tEndM - tStartM, 3.8 * thickM + 7500.0);
+            // 24 deterministic (unjittered!) smooth volumetric slices: ZERO screen-space IGN dot-matrix grid,
+            // ZERO slice contour rings, and ~75 m step spacing through the cloud shell!
+            const int kSteps = 24;
+            const float stepM = max(spanM / float(kSteps), 14.0);
 
-            // Per-event randomized tilt & aspect so no two strikes or plumes ever share the same oval stamp!
-            float tilt = (hash11(seed * 1.13 + 0.7) - 0.5) * 0.42; // +/- 12 deg natural cloud-deck slope
-            float ct = cos(tilt), st = sin(tilt);
-            vec2 rotXY = vec2(ct * angXY.x - st * angXY.y, st * angXY.x + ct * angXY.y);
+            float camTrans = 1.0;
+            vec3 volLit = vec3(0.0);
 
-            float rawAng = (glowRad / max(orgLen, 1.0)) * mix(0.15, 0.22, isPlume);
-            float radY = clamp(rawAng, mix(0.013, 0.022, isPlume), mix(0.038, 0.052, isPlume));
-            float aspectJitter = mix(0.72, 1.38, hash11(seed * 2.41 + 3.1));
-            float horizStretch = mix(2.95, 1.55, smoothstep(0.10, 0.72, orgDir.z)) * aspectJitter;
-            vec2 qBase = vec2(rotXY.x / (radY * horizStretch), rotXY.y / radY);
-            float rBase = length(qBase);
+            for (int i = 0; i < kSteps; ++i) {
+                const float t = tStartM + (float(i) + 0.5) * stepM;
+                const float alt = camM.z + t * D.z + t * t / (2.0 * kEarthRadius);
+                const float h = (alt - baseM) / thickM;
+                const vec3 pM = vec3(camM.xy + D.xy * t, alt) + windM;
 
-            float atten = 1.0 - haze * 0.34;
+                float detCrest = 0.0;
+                const float dens = CloudDensityVol(pM, h, hasWeather, coverage, shapeTile, detailTile, erosion, weatherTile, typeBias, detailDrift, detCrest);
+                if (dens > 0.001) {
+                    // Strong foreground optical extinction so thick low hanging cloud clumps stay dramatically dark silhouettes
+                    // while thin cloud edges and gaps let the blazing backlit interior blast through!
+                    const float sigma = 0.0046 * dens;
+                    const float stepTrans = exp(-sigma * stepM);
+                    // Crisp silver-lining rim contrast: thin wisp borders & detail crests catch vivid light, thick bellies stay dark
+                    const float wispRim = mix(1.60, 0.22, smoothstep(0.14, 0.74, dens));
+                    const float crestPop = mix(0.60, 1.45, smoothstep(0.25, 0.85, detCrest));
 
-            // (a) Multi-lobe asymmetric intra-cloud discharge cluster sculpted by smooth real 3D VolumetricClouds!
-            // Real lightning crawls horizontally through multiple irregular cloud pockets — never a single identical oval.
-            if (rBase < 6.2 && (!hasClouds || cloudScatterMask > 0.002)) {
-                // Smooth real 3D cumulus cloud shadowing (zero high-freq stipple, organic dark cloud bands cutting across glow!)
-                float volTrans = 1.0;
-                float volBillow = 1.0;
-                if (hasVol && D.z > 0.015) {
-                    vec3 orgM = camM + org * kMetresPerUnit + windM + vec3(0.0, 0.0, thickM * 0.14);
-                    vec3 sPt1 = mix(pBaseM, orgM, 0.24);
-                    vec3 sPt2 = mix(pBaseM, orgM, 0.54);
-                    float d1 = textureLod(sampler3D(t_cloudShape, WRAP_S), sPt1 / (shapeTile * 0.75), 0.7).r;
-                    float d2 = textureLod(sampler3D(t_cloudShape, WRAP_S), sPt2 / (shapeTile * 0.55), 0.9).r;
+                    vec3 stepRad = vec3(0.0);
+                    for (int e = 0; e < eventCount; ++e) {
+                        if (evDrive[e] <= 0.001) continue;
+                        const vec3 toCore = evCoreM[e] - pM;
+                        const float d3 = length(vec3(toCore.xy, toCore.z * 1.15));
+                        const float rad = evRadM[e];
+                        const float rCore = d3 / rad;
 
-                    float localMass = saturate(baseMacro * 0.55 + basePuff * 0.45);
-                    float occMass   = saturate(d1 * 0.55 + d2 * 0.45);
-                    float shadowWeight = mix(1.2, 4.8, smoothstep(0.05, 1.20, rBase));
-                    volTrans  = exp(-occMass * occMass * shadowWeight);
-                    // Crisp smooth real-cloud billow contrast (no noise, just macro cloud banks carving irregular silhouettes!)
-                    volBillow = mix(0.18, 1.65, smoothstep(0.30, 0.72, localMass));
+                        // Pure smooth asymptotic falloff (ZERO hard cutoff line, ZERO square boundary!)
+                        const float distFall = (1.0 / (1.0 + rCore * rCore * 1.85)) * exp(-rCore * 0.62)
+                                             + 0.22 * exp(-rCore * 0.42);
+                        if (distFall < 0.002) continue;
+
+                        // 2-tap in-cloud optical depth toward discharge core + foreground belly self-shadowing
+                        const vec3 q1 = mix(pM, evCoreM[e], 0.26);
+                        const vec3 q2 = mix(pM, evCoreM[e], 0.62);
+                        const float occ1 = textureLod(sampler3D(t_cloudShape, WRAP_S), q1 / shapeTile, 0.0).r;
+                        const float occ2 = textureLod(sampler3D(t_cloudShape, WRAP_S), q2 / shapeTile, 0.0).r;
+                        // Thick cloud bellies BELOW the core self-shadow strongly on their camera-facing underside -> dark foreground clumps!
+                        const float bellyShade = smoothstep(0.38, 0.04, h) * dens * 2.45;
+                        const float tauL = (occ1 * 0.58 + occ2 * 0.42) * min(d3 * 0.0020, 5.8) + bellyShade;
+
+                        // High-contrast backlit scattering: crisp white crevices + rich violet billows + dark foreground silhouettes
+                        const float directScat = exp(-tauL * 3.3);
+                        const float multiScat  = 0.30 * exp(-tauL * 0.72);
+                        const float cosDir = clamp(dot(D, evOrgDir[e]), 0.0, 1.0);
+                        const float fwdBoost = 0.62 + 0.68 * pow(cosDir, 2.8);
+
+                        const vec3 midCol = mix(colMid, colOuter, smoothstep(0.45, 2.0, rCore));
+                        const vec3 evCol = (colCore * (directScat * 1.85) + midCol * (multiScat * 0.92))
+                                         * (distFall * wispRim * crestPop * fwdBoost * mix(1.0, 1.08, evIsPlume[e]));
+                        stepRad += evCol * evDrive[e];
+                    }
+
+                    volLit += camTrans * (1.0 - stepTrans) * stepRad * 2.25;
+                    camTrans *= stepTrans;
+                    if (camTrans < 0.015) {
+                        if (i <= 7) lowerCloudTrans = camTrans;
+                        break;
+                    }
                 }
-
-                // Build 3 strongly asymmetric intra-cloud sub-pockets from this event's unique seed:
-                // creates genuinely distinct cloud silhouettes every strike (swept shelf, twin bloom, off-center anvil, streak)
-                float sideSign = (hash11(seed * 3.17 + 1.9) < 0.5) ? -1.0 : 1.0;
-                float styleRoll = hash11(seed * 16.7 + 0.3); // varies overall silhouette character per event
-                vec2 off1 = vec2(sideSign * mix(0.55, 1.45, hash11(seed * 4.71 + 2.3)),
-                                 (hash11(seed * 5.23 + 0.4) - 0.38) * 0.75);
-                vec2 sc1  = vec2(mix(0.75, 1.55, hash11(seed * 6.13 + 5.1)),
-                                 mix(0.45, 1.10, hash11(seed * 7.31 + 1.2)));
-
-                vec2 off2 = vec2(-sideSign * mix(0.45, 1.35, hash11(seed * 8.19 + 4.7)),
-                                 (hash11(seed * 9.41 + 6.3) - 0.52) * 0.85);
-                vec2 sc2  = vec2(mix(0.60, 1.35, hash11(seed * 10.7 + 2.9)),
-                                 mix(0.42, 1.00, hash11(seed * 11.3 + 8.4)));
-
-                vec2 off3 = vec2(sideSign * mix(1.15, 2.35, hash11(seed * 12.9 + 3.7)),
-                                 (hash11(seed * 13.7 + 1.5) - 0.45) * 0.65);
-                vec2 sc3  = vec2(mix(0.95, 1.80, hash11(seed * 14.3 + 7.2)),
-                                 mix(0.38, 0.80, hash11(seed * 15.1 + 4.1)));
-
-                // Subtle sheet-lightning travel pulse across sub-pockets on standalone plumes
-                float ripple1 = (isPlume > 0.5) ? (0.62 + 0.38 * sin(cb.cameraPosition.w * 11.0 + seed * 2.1)) : 1.0;
-                float ripple2 = (isPlume > 0.5) ? (0.62 + 0.38 * sin(cb.cameraPosition.w * 11.0 + seed * 2.1 + 2.0)) : 1.0;
-
-                float r1 = length((qBase - off1) / sc1);
-                float r2 = length((qBase - off2) / sc2);
-                float r3 = length((qBase - off3) / sc3);
-
-                float win = 1.0 - smoothstep(3.0, 6.2, rBase);
-                // Asymmetric bright cloud breakthrough: tight bolt exit core + distinct secondary lit cloud pocket
-                float w1 = mix(0.45, 0.92, styleRoll);
-                float w2 = mix(0.75, 0.25, styleRoll);
-                float headHot = (1.0 / (1.0 + rBase * rBase * mix(18.0, 6.0, isPlume))) * exp(-rBase * rBase * mix(2.4, 0.75, isPlume))
-                              * mix(0.40, 1.15, volTrans);
-                headHot += (1.0 / (1.0 + r1 * r1 * mix(8.5, 3.8, isPlume))) * exp(-r1 * r1 * 0.85)
-                         * mix(0.42, 0.85, isPlume) * w1 * ripple1 * volTrans;
-                headHot += (1.0 / (1.0 + r2 * r2 * mix(10.0, 4.5, isPlume))) * exp(-r2 * r2 * 1.05)
-                         * mix(0.26, 0.60, isPlume) * w2 * ripple2 * volTrans;
-
-                // Asymmetric multi-pocket cloud scatter sculpted by real 3D VolumetricClouds
-                float lobe0 = (1.0 / (1.0 + rBase * rBase * mix(1.65, 1.15, isPlume))) * 0.48;
-                float lobe1 = (1.0 / (1.0 + r1 * r1 * 1.15)) * (0.88 * w1) * ripple1;
-                float lobe2 = (1.0 / (1.0 + r2 * r2 * 1.30)) * (0.72 * w2) * ripple2;
-                float lobe3 = (1.0 / (1.0 + r3 * r3 * 1.25)) * 0.45 * ripple1;
-                float wideScatter = (lobe0 + lobe1 + lobe2 + lobe3) * 0.62 * win * volTrans * volBillow;
-
-                float mask = hasClouds ? cloudScatterMask : 0.75;
-                vec3 headCol = mix(plasmaTint, vec3(1.0), 0.80) * (headHot * mix(1.70, 0.64, isPlume));
-                vec3 haloCol = mix(coronaTint, vec3(0.84, 0.90, 1.0), 0.26) * (wideScatter * mix(0.95, 0.80, isPlume));
-                cloudAdd += (headCol + haloCol) * (cInt * cloudGlowStr * mask * atten);
+                if (i == 7) lowerCloudTrans = camTrans;
             }
 
-            // (b) Full-sky cool blue-white atmospheric illumination during bright strikes (matching real-life storm flashes:
-            // illuminates both non-clouded sky AND broad overcast clouds in luminous blue-white, strongest toward the source!)
-            {
-                vec3 midSrc = (isPlume > 0.5) ? org : mix(org, cb.events[e].targetRel.xyz, 0.30);
-                vec3 midDir = normalize(midSrc);
-                float cosMid = clamp(dot(D, midDir), -1.0, 1.0);
-                float skyAng = acos(cosMid);
-                float skySpread = mix(1.05, 0.48, haze);
-                float skyHalo = exp(-skyAng * skyAng / (skySpread * skySpread * 0.65)) * 0.62
-                              + exp(-skyAng / (skySpread * 1.45)) * 0.38;
-                float nearBoost = mix(1.0, 0.28, haze);
-                float boltAirBoost = (isPlume > 0.5) ? 0.55 : 1.0;
+            // Filmic-friendly HDR rolloff preserves rich cloud contrast & dark foreground silhouettes inside the core (no flat whiteout!)
+            volLit = volLit / (vec3(1.0) + volLit * 0.52);
 
-                // Clear-skybox Rayleigh/Mie scatter around nearby strikes
-                float clearShare = hasClouds ? (1.0 - smoothstep(0.05, 0.50, cloudOpacity)) : 0.4;
-                vec3 atmTint = mix(vec3(0.34, 0.48, 0.88), coronaTint, 0.45);
-                cloudAdd += atmTint * (skyHalo * clearShare * nearBoost * boltAirBoost * cInt * cloudGlowStr * 0.14);
+            // Strictly mask volumetric illumination to real VolumetricClouds occupancy (clear starry gaps stay pitch dark!)
+            const float realCloudGate = hasClouds ? smoothstep(0.015, 0.28, cloudOpacity) : 1.0;
+            const float horizonSoft = smoothstep(0.015, 0.085, D.z);
+            cloudAdd += volLit * (realCloudGate * horizonSoft);
+        }
 
-                // Broad luminous pale blue-white whole-sky & cloud-deck flash sweep on return strokes
-                // (matches real-life storm lightning lighting up the entire sky dome & clouds in luminous blue-white,
-                // strongest toward the strike source, sculpted by real 3D clouds, and reflected in puddles below!)
-                float strokeDrive = max(cb.events[e].params.x, cInt * 0.38);
-                float skyDistAtten = mix(1.0, 0.26, haze);
-                float skyFlashDrive = strokeDrive * skyDistAtten * worldFlashStr * mix(1.0, 0.52, isPlume);
-                if (skyFlashDrive > 0.005) {
-                    float dirSweep = 0.16 + 0.84 * pow(0.5 + 0.5 * cosMid, 1.65);
-                    // Smooth atmospheric glow all the way down to the horizon silhouette (no dark band above mountains!)
-                    float elevSoft = 0.38 + 0.62 * smoothstep(-0.01, 0.09, D.z);
-                    float volSculpt = 1.0;
-                    if (hasVol && D.z > 0.015) {
-                        float mCloud = saturate(baseMacro * 0.60 + basePuff * 0.40);
-                        volSculpt = mix(0.46, 1.48, smoothstep(0.20, 0.78, mCloud));
-                    }
-                    float cloudCatch = hasClouds
-                        ? mix(0.50, 1.18 * volSculpt, smoothstep(0.04, 0.55, cloudOpacity))
-                        : 0.76;
-                    vec3 skyFlashCol = mix(vec3(0.50, 0.64, 1.0), mix(plasmaTint, vec3(0.86, 0.92, 1.0), 0.35), 0.45);
-                    skySweepAdd += skyFlashCol * (skyFlashDrive * dirSweep * elevSoft * cloudCatch * 0.32);
-                }
+        // Subtle, strictly localized atmospheric scatter around the bolt exit & return stroke (NO smooth UFO oval!)
+        for (int e = 0; e < eventCount; ++e) {
+            const float cInt = cb.events[e].originRel.w;
+            if (cInt <= 0.001) continue;
+            const vec3 org = cb.events[e].originRel.xyz;
+            const float orgLen = max(length(org), 1.0);
+            const vec3 orgDir = org / orgLen;
+            const float cosAng = dot(D, orgDir);
+            const float haze = cb.events[e].radii.w;
+            const float isPlume = step(1.5, cb.events[e].meta.z);
+
+            // Tight backlit plasma breakthrough veiled by foreground cloud bellies (only where crevices open!)
+            if (cosAng > 0.92 && isPlume < 0.5) {
+                const float ang = acos(clamp(cosAng, -1.0, 1.0));
+                const float tightExit = exp(-ang * ang / 0.00038) * lowerCloudTrans;
+                const float cGate = hasClouds ? smoothstep(0.04, 0.35, cloudOpacity) : 0.7;
+                cloudAdd += colCore * (tightExit * cInt * cloudGlowStr * cGate * (1.0 - haze * 0.35) * 0.38);
+            }
+
+            // Subtle directional return-stroke sky-dome atmospheric bounce (preserves deep dark night sky contrast!)
+            const float strokeDrive = max(cb.events[e].params.x, cInt * 0.18);
+            const float skyDistAtten = mix(1.0, 0.20, haze);
+            const float skyFlashDrive = strokeDrive * skyDistAtten * worldFlashStr * mix(1.0, 0.30, isPlume);
+            if (skyFlashDrive > 0.01) {
+                const vec3 midSrc = (isPlume > 0.5) ? org : mix(org, cb.events[e].targetRel.xyz, 0.35);
+                const vec3 midDir = normalize(midSrc);
+                const float cosMid = clamp(dot(D, midDir), -1.0, 1.0);
+                const float dirSweep = pow(max(0.0, cosMid), 2.8);
+                const float elevSoft = 0.25 + 0.75 * smoothstep(-0.01, 0.10, D.z);
+                const float clearShare = hasClouds ? (1.0 - smoothstep(0.08, 0.55, cloudOpacity)) : 0.4;
+                const vec3 atmTint = mix(vec3(0.30, 0.38, 0.72), colMid, 0.50);
+                skySweepAdd += atmTint * (skyFlashDrive * dirSweep * elevSoft * (0.032 + 0.065 * clearShare));
             }
         }
-        // Soft-compress stacked multi-strike sky sweeps so triple volleys stay richly sculptural without washing out flat
-        cloudAdd += skySweepAdd / (vec3(1.0) + skySweepAdd * 1.15);
+        cloudAdd += skySweepAdd / (vec3(1.0) + skySweepAdd * 1.4);
     }
 
-    // 2) 3D Fractal + GPU Micro-Crackled Lightning Bolts (depth occluded behind ridges & feathered into cloud bellies)
+    // 2) 3D Fractal + GPU Micro-Crackled Lightning Bolts (ground strikes + in-cloud spider crawlers)
     vec3 boltAdd = vec3(0.0);
     if (boltBright > 0.001) {
         for (int e = 0; e < eventCount; ++e) {
@@ -407,10 +438,17 @@ void main() {
             int segCount = int(cb.events[e].meta.y + 0.5);
             if (segCount <= 0) continue;
 
-            vec3 midPt = 0.5 * (cb.events[e].originRel.xyz + cb.events[e].targetRel.xyz);
+            vec3 orgRel = cb.events[e].originRel.xyz;
+            vec3 tgtRel = cb.events[e].targetRel.xyz;
+            vec3 midPt = 0.5 * (orgRel + tgtRel);
             float midLen = max(length(midPt), 1.0);
-            float spanAng = (length(cb.events[e].originRel.xyz - cb.events[e].targetRel.xyz) * 0.75) / midLen + 0.14;
-            float angToMid = acos(clamp(dot(D, midPt / midLen), -1.0, 1.0));
+            float orgLen = max(length(orgRel), 1.0);
+            float spanAng = max(
+                (length(orgRel - tgtRel) * 0.78) / midLen + 0.16,
+                (max(cb.events[e].radii.x, 12000.0) * 1.20) / orgLen + 0.22
+            );
+            float angToMid = min(acos(clamp(dot(D, midPt / midLen), -1.0, 1.0)),
+                                 acos(clamp(dot(D, orgRel / orgLen), -1.0, 1.0)));
             if (angToMid > spanAng) continue;
 
             float leaderP = cb.events[e].params.z;
@@ -428,9 +466,10 @@ void main() {
                 vec4 aRel = cb.segments[idx].aRel;
                 vec4 bRel = cb.segments[idx].bRel;
 
+                bool isCrawler = bRel.w >= 15.0;
                 bool isBranch = bRel.w >= 5.0;
-                float tOrder = isBranch ? (bRel.w - 10.0) : bRel.w;
-                float segInt = isBranch ? branchI : trunkI;
+                float tOrder = isCrawler ? (bRel.w - 20.0) : (isBranch ? (bRel.w - 10.0) : bRel.w);
+                float segInt = isCrawler ? max(branchI, cb.events[e].originRel.w * 0.58) : (isBranch ? branchI : trunkI);
                 if (segInt <= 0.001) continue;
 
                 if (tOrder > leaderP + 0.07) continue;
@@ -447,10 +486,14 @@ void main() {
                 // Softly feather the top 10% of the trunk so it emerges organically from INSIDE the glowing volumetric cloud belly
                 float approxT = max(0.0, tOrder - (1.0 - segU) * 0.0625);
                 float cloudEmerge = isBranch ? 1.0 : smoothstep(0.0, 0.10, approxT);
-                // When looking at the upper cloud-tucked portion through thick clouds, diffuse the core slightly into cloud scatter
-                float inCloudSoften = (isSky && hasClouds && approxT < 0.22)
-                    ? mix(1.0, 1.0 - 0.45 * smoothstep(0.45, 0.92, cloudOpacity), 1.0 - smoothstep(0.04, 0.22, approxT))
-                    : 1.0;
+                // In-cloud spider crawlers weave behind dark silhouetted foreground cloud bellies and peek crisply through crevices!
+                float inCloudSoften = 1.0;
+                if (isCrawler) {
+                    const float cVis = hasClouds ? smoothstep(0.03, 0.30, cloudOpacity) : 0.85;
+                    inCloudSoften = mix(0.14, 1.0, lowerCloudTrans) * cVis;
+                } else if (isSky && hasClouds && approxT < 0.22) {
+                    inCloudSoften = mix(1.0, mix(0.45, 1.0, lowerCloudTrans), 1.0 - smoothstep(0.04, 0.22, approxT));
+                }
 
                 float boltViewZ = dot(segPt, camFwdW);
                 float vis = 1.0;
@@ -461,17 +504,17 @@ void main() {
                 }
 
                 float baseW = mix(0.00046, 0.00118, 1.0 - haze) * aRel.w * boltScale;
-                float coreW = max(baseW, pixelAng * (isBranch ? 0.65 : 0.88));
+                float coreW = max(baseW, pixelAng * (isCrawler ? 0.55 : (isBranch ? 0.65 : 0.88)));
 
                 float rCore = ang / coreW;
-                float core = exp(-rCore * rCore * 1.65) * segInt * leaderGate * tipBoost * vis * cloudEmerge * inCloudSoften;
+                float core = exp(-rCore * rCore * 1.65) * segInt * leaderGate * tipBoost * vis * cloudEmerge * inCloudSoften * (isCrawler ? 1.15 : 1.0);
 
-                float rCor = ang / (coreW * 4.2);
-                float cor = (1.0 / (1.0 + rCor * rCor * 1.45)) * 0.42 * segInt * leaderGate * vis * mix(0.5, 1.0, cloudEmerge);
+                float rCor = ang / (coreW * (isCrawler ? 3.2 : 4.2));
+                float cor = (1.0 / (1.0 + rCor * rCor * 1.45)) * (isCrawler ? 0.34 : 0.42) * segInt * leaderGate * vis * mix(0.5, 1.0, cloudEmerge) * (isCrawler ? inCloudSoften : 1.0);
 
                 float rWide = ang / (coreW * 22.0);
                 // Strictly respect terrain occlusion (0.0 behind mountains — never bleed ghost trails through solid hills!)
-                float wGlow = exp(-rWide * 1.65) * 0.068 * segInt * leaderGate * vis * (isBranch ? 0.32 : 1.0);
+                float wGlow = exp(-rWide * 1.65) * 0.068 * segInt * leaderGate * vis * (isCrawler ? 0.15 * inCloudSoften : (isBranch ? 0.32 : 1.0));
 
                 bestCore = max(bestCore, core);
                 coronaSum += cor;

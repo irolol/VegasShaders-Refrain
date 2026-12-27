@@ -47,13 +47,15 @@ layout(location = 0) out vec4 o_color;
 
 const vec3 TIER1_CELL = vec3(32.0, 32.0, 96.0);
 const vec3 TIER2_CELL = vec3(115.0, 115.0, 220.0);
+const vec3 TIER1_INV_CELL = vec3(1.0 / 32.0, 1.0 / 32.0, 1.0 / 96.0);
+const vec3 TIER2_INV_CELL = vec3(1.0 / 115.0, 1.0 / 115.0, 1.0 / 220.0);
 const float GRID_REPEAT = 256.0;
-const int TIER1_STEPS = 22;
-const int TIER2_STEPS = 14;
+const int TIER1_STEPS = 17;
+const int TIER2_STEPS = 10;
 
 // Fast periodic hash on cell mod 256 so CPU origin wrapping is 100% seamless
 vec3 hash33(vec3 p) {
-    p = p - floor(p * (1.0 / GRID_REPEAT)) * GRID_REPEAT;
+    p = fract(p * (1.0 / GRID_REPEAT)) * GRID_REPEAT;
     p = fract(p * vec3(0.1031, 0.1030, 0.0973));
     p += dot(p, p.yxz + 33.33);
     return fract((p.xxy + p.yxx) * p.zyx);
@@ -72,15 +74,17 @@ vec3 toWorld(vec2 tex) {
     return v;
 }
 
-// Shelter / roof occlusion test: 1.0 open sky, 0.0 under roofs/overhangs/canopies.
-// Points outside the ortho shadow box count as open sky so distant rain curtains remain continuous.
-float wsExposed(vec3 camRelPos) {
-    vec4 q = u.shadowCameraToLight * vec4(camRelPos, 1.0);
+// Shelter / roof occlusion test from pre-transformed ortho ray coordinates (avoids mat4 mul per hit).
+float wsExposedClip(vec4 q) {
     q.xyz /= max(q.w, 1e-6);
     if (abs(q.x) > 1.0 || abs(q.y) > 1.0 || q.z < 0.0 || q.z > 1.0) return 1.0;
     vec2 ouv = vec2(q.x * 0.5 + 0.5, q.y * -0.5 + 0.5);
     float ortho = textureLod(sampler2D(t_ortho, NVR_SAMPLER(pc.linearClamp)), ouv, 0.0).r;
     return smoothstep(q.z - 0.00022, q.z - 0.00004, ortho);
+}
+
+float wsExposed(vec3 camRelPos) {
+    return wsExposedClip(u.shadowCameraToLight * vec4(camRelPos, 1.0));
 }
 
 // Flashlight illumination at a camera-relative 3D point
@@ -105,7 +109,9 @@ float evalFlashlight(vec3 camRelPos) {
 // Evaluate one 3D velocity-aligned translucent rain streak inside a cell.
 void evalDrop(
     vec3 cell, vec3 cellSize, vec3 originSheared,
-    vec2 windK, vec3 rayDir, vec3 streakDir, float da, float invDenom,
+    vec2 windK, vec3 rayDir, vec3 streakDir, vec3 rayShearedDot, vec3 streakShearedDot,
+    float da, float invDenom,
+    vec4 orthoStart, vec4 orthoDir,
     vec3 camRight, vec3 camUp, float rayPixelWidth, float time,
     float maxTravel, float sceneTravel,
     float nearFadeStart, float nearFadeEnd, float farFadeStart, float farFadeEnd,
@@ -114,25 +120,23 @@ void evalDrop(
     inout float accumAlpha, inout vec2 accumRefract, inout float accumFlash, inout float accumGlint
 ) {
     vec3 h1 = hash33(cell);
-    float spawn = smoothstep(spawnProb + 0.05, spawnProb - 0.05, h1.z);
-    if (spawn <= 0.001) return;
+    if (h1.z >= spawnProb + 0.05) return;
 
     // Position inside sheared cell with safe Z margin so streaks never clip across cell faces
-    vec3 centerSheared = (cell + vec3(0.14 + 0.72 * h1.x, 0.14 + 0.72 * h1.y, 0.25 + 0.50 * h1.z)) * cellSize;
-    vec3 relSheared = centerSheared - originSheared;
-    vec3 relWorld = vec3(relSheared.x - windK.x * relSheared.z, relSheared.y - windK.y * relSheared.z, relSheared.z);
+    vec3 relSheared = (cell + vec3(0.14 + 0.72 * h1.x, 0.14 + 0.72 * h1.y, 0.25 + 0.50 * h1.z)) * cellSize - originSheared;
 
     // Derive secondary randomness via cheap 3-FMA bit mix instead of a 2nd hash33
     vec3 h2 = fract(h1 * vec3(17.31, 31.73, 47.19) + h1.yzx);
     float halfLen = baseHalfLen * mix(0.74, 1.28, h2.y);
 
-    // Exact 3D ray-to-segment closest approach
-    float dp = dot(rayDir, relWorld);
-    float ap = dot(streakDir, relWorld);
+    // Exact 3D ray-to-segment closest approach directly in sheared coordinates (avoids building relWorld on misses)
+    float dp = dot(rayShearedDot, relSheared);
+    float ap = dot(streakShearedDot, relSheared);
     float uSeg = clamp((dp * da - ap) * invDenom, -halfLen, halfLen);
     float t = dp + uSeg * da;
     if (t < nearFadeStart || t >= maxTravel) return;
 
+    vec3 relWorld = vec3(relSheared.x - windK.x * relSheared.z, relSheared.y - windK.y * relSheared.z, relSheared.z);
     vec3 hitOnRay = rayDir * t;
     vec3 diff = hitOnRay - (relWorld + streakDir * uSeg);
     float distSq = dot(diff, diff);
@@ -143,8 +147,9 @@ void evalDrop(
     float rRender = max(rTrue, minR);
     if (distSq >= rRender * rRender) return;
 
-    // Ortho shelter check ONLY on actual streak hits (<2% of cells!)
-    float exposed = wsExposed(hitOnRay);
+    float spawn = smoothstep(spawnProb + 0.05, spawnProb - 0.05, h1.z);
+    // Ortho shelter check ONLY on actual streak hits (<2% of cells!), using hoisted ortho ray
+    float exposed = wsExposedClip(orthoStart + orthoDir * t);
     if (exposed <= 0.001) return;
 
     float dist = sqrt(distSq);
@@ -281,12 +286,12 @@ void main() {
                 if (dot(surfN, -rayDir) < 0.0) surfN = -surfN;
                 float upMask = smoothstep(0.72, 0.92, surfN.z);
                 if (upMask > 0.001) {
-                    float distMask = smoothstep(44.0, 74.0, sceneTravel) * (1.0 - smoothstep(480.0, 820.0, sceneTravel));
-                    float exposed = wsExposed(relSurface + vec3(0.0, 0.0, 2.5));
-                    float elig = upMask * distMask * exposed;
-                    if (elig > 0.001) {
-                        float sp = evalSplash(worldSurface.xy, 13.0, surfFootprint, time, intensity * densitySetting);
-                        float splashAlpha = clamp(sp * elig * splashStr * 0.24 * smoothstep(0.0, 0.2, intensity), 0.0, 0.42);
+                    // Evaluate cheap procedural splash BEFORE t_ortho lookup (skips >97% of upward pixels!)
+                    float sp = evalSplash(worldSurface.xy, 13.0, surfFootprint, time, intensity * densitySetting);
+                    if (sp > 0.001) {
+                        float distMask = smoothstep(44.0, 74.0, sceneTravel) * (1.0 - smoothstep(480.0, 820.0, sceneTravel));
+                        float exposed = wsExposed(relSurface + vec3(0.0, 0.0, 2.5));
+                        float splashAlpha = clamp(sp * upMask * distMask * exposed * splashStr * 0.24 * smoothstep(0.0, 0.2, intensity), 0.0, 0.42);
                         if (splashAlpha > 0.001) {
                             float flashS = evalFlashlight(relSurface);
                             vec3 bloomHere = bloomAvail > 0.5 ? texture(sampler2D(t_bloom, NVR_SAMPLER(pc.linearClamp)), uv).rgb : vec3(0.0);
@@ -315,6 +320,10 @@ void main() {
         vec3 streakDir = normalize(vec3(windK.x, windK.y, -1.0));
         float da = dot(rayDir, streakDir);
         float invDenom = 1.0 / max(1.0 - da * da, 1e-4);
+        vec3 rayShearedDot = vec3(rayDir.x, rayDir.y, rayDir.z - rayDir.x * windK.x - rayDir.y * windK.y);
+        vec3 streakShearedDot = vec3(streakDir.x, streakDir.y, streakDir.z - streakDir.x * windK.x - streakDir.y * windK.y);
+        vec4 orthoStart = u.shadowCameraToLight * vec4(0.0, 0.0, 0.0, 1.0);
+        vec4 orthoDir   = u.shadowCameraToLight * vec4(rayDir, 0.0);
 
         vec3 raySheared = vec3(rayDir.x + windK.x * rayDir.z, rayDir.y + windK.y * rayDir.z, rayDir.z);
         vec3 stepSign = vec3(raySheared.x >= 0.0 ? 1.0 : -1.0, raySheared.y >= 0.0 ? 1.0 : -1.0, raySheared.z >= 0.0 ? 1.0 : -1.0);
@@ -324,12 +333,12 @@ void main() {
         float effDensity = intensity * densitySetting;
         float speedStreakBoost = mix(0.78, 1.30, clamp((speedSetting - 0.2) / 2.8, 0.0, 1.0));
 
-        // ---- TIER 1: Near / Mid Hero 3D Rain Streaks (28 .. 760 units) ----
-        float t1Max = min(min(maxDistance, 760.0), sceneTravel);
+        // ---- TIER 1: Near / Mid Hero 3D Rain Streaks (28 .. 640 units) ----
+        float t1Max = min(min(maxDistance, 640.0), sceneTravel);
         if (t1Max > 28.0) {
             float entry = 28.0;
             vec3 origin1 = u.origin1.xyz;
-            vec3 cell = floor((origin1 + raySheared * entry) / TIER1_CELL);
+            vec3 cell = floor((origin1 + raySheared * entry) * TIER1_INV_CELL);
             vec3 boundary = (cell + step(vec3(0.0), raySheared)) * TIER1_CELL;
             vec3 nextCross = (boundary - origin1) * invRaySheared;
             vec3 crossStep = TIER1_CELL / safeAbsRay;
@@ -337,14 +346,15 @@ void main() {
             float t1Radius  = 0.12 * dropSize;
             float t1HalfLen = clamp(13.5 * streakLen * speedStreakBoost, 4.0, 22.0);
             float prob = clamp(0.84 * effDensity, 0.0, 0.96);
-            float t1FarStart = min(maxDistance * 0.58, 480.0);
-            float t1FarEnd   = min(maxDistance, 760.0);
+            float t1FarStart = min(maxDistance * 0.55, 420.0);
+            float t1FarEnd   = min(maxDistance, 640.0);
 
             for (int iter = 0; iter < TIER1_STEPS; ++iter) {
                 if (entry >= t1Max || accumAlpha > 0.85) break;
                 float exitT = min(nextCross.x, min(nextCross.y, nextCross.z));
 
-                evalDrop(cell, TIER1_CELL, origin1, windK, rayDir, streakDir, da, invDenom,
+                evalDrop(cell, TIER1_CELL, origin1, windK, rayDir, streakDir, rayShearedDot, streakShearedDot, da, invDenom,
+                         orthoStart, orthoDir,
                          camRight, camUp, rayPixelWidth, time, t1Max, sceneTravel,
                          28.0, 92.0, t1FarStart, t1FarEnd, t1Radius, t1HalfLen, prob, 0.56,
                          accumAlpha, accumRefract, accumFlash, accumGlint);
@@ -361,7 +371,7 @@ void main() {
         if (t2Max > 340.0 && accumAlpha < 0.80) {
             float entry = 340.0;
             vec3 origin2 = u.origin2.xyz;
-            vec3 cell = floor((origin2 + raySheared * entry) / TIER2_CELL);
+            vec3 cell = floor((origin2 + raySheared * entry) * TIER2_INV_CELL);
             vec3 boundary = (cell + step(vec3(0.0), raySheared)) * TIER2_CELL;
             vec3 nextCross = (boundary - origin2) * invRaySheared;
             vec3 crossStep = TIER2_CELL / safeAbsRay;
@@ -375,9 +385,10 @@ void main() {
                 if (entry >= t2Max || accumAlpha > 0.85) break;
                 float exitT = min(nextCross.x, min(nextCross.y, nextCross.z));
 
-                evalDrop(cell + vec3(23.0, 89.0, 41.0), TIER2_CELL, origin2, windK, rayDir, streakDir, da, invDenom,
+                evalDrop(cell + vec3(23.0, 89.0, 41.0), TIER2_CELL, origin2, windK, rayDir, streakDir, rayShearedDot, streakShearedDot, da, invDenom,
+                         orthoStart, orthoDir,
                          camRight, camUp, rayPixelWidth, time, t2Max, sceneTravel,
-                         340.0, 620.0, t2FarStart, maxDistance, t2Radius, t2HalfLen, prob, 0.34,
+                         340.0, 600.0, t2FarStart, maxDistance, t2Radius, t2HalfLen, prob, 0.34,
                          accumAlpha, accumRefract, accumFlash, accumGlint);
 
                 vec3 adv = step(nextCross, vec3(exitT + 1e-4));
