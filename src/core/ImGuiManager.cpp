@@ -1057,7 +1057,12 @@ void ImGuiManager::Render() {
 #if NVR_TEST_TOOLS
 	StudioUi::gFrameWidgets.clear();
 #endif
+	// UNOFFICIAL 2026-12-27: Dear ImGui >= 1.92.9 disabled ImGuiItemFlags_LiveEditOnInputScalar by default,
+	// requiring Enter/focus-loss on DragFloat/DragInt/SliderFloat/SliderInt text entry; restore instant live
+	// updates while typing (matching Beyond / pre-1.92.9 ImGui) across the entire VS menu & Material Editor.
+	ImGui::PushItemFlag(ImGuiItemFlags_LiveEditOnInputScalar, true);
 	DrawMenuFrame();
+	ImGui::PopItemFlag();
 #if NVR_TEST_TOOLS
 	StudioUi::SnapshotAfterDraw();
 #endif
