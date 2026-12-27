@@ -454,10 +454,11 @@ namespace FrameGen {
 		memcpy(in.ClipToPrevClip, &clipToPrev._11, 64);
 		memcpy(in.PrevClipToClip, &prevToClip._11, 64);
 
-		// Skip the 4K HUDLess copy when Vulkan ReShade post-capture is active (UseHudless is forced false there).
-		const bool skipHudlessForReShade = detail::sOverlayPresenter && detail::sCaptureReShade && ReShadeIntegration::IsVulkanActive() && detail::sPostReShadeActive;
-		if (detail::sUseHudless && !skipHudlessForReShade) {
-			Upscaler::CaptureFrameGenHudless(dev, renderTarget);
+		// UNOFFICIAL 2026-12-27: Always capture PreHud when UseHudless is on. When Vulkan ReShade post-capture is active,
+		// defer CopyToShared until OnPresent merges (PreHud, PostHudPreReShade, PostReShade) into a ReShade-matched HUDLess.
+		const bool reShadeMergePath = detail::sOverlayPresenter && detail::sCaptureReShade && ReShadeIntegration::IsVulkanActive() && detail::sPostReShadeActive;
+		if (detail::sUseHudless) {
+			Upscaler::CaptureFrameGenHudless(dev, renderTarget, !reShadeMergePath);
 		}
 	}
 
@@ -507,6 +508,13 @@ namespace FrameGen {
 			if (detail::sCaptureReShade && ReShadeIntegration::IsVulkanActive() && TheRenderManager && TheRenderManager->width > 0 && TheRenderManager->height > 0) {
 				uint32_t prevPresent = 0, prevCapture = 0;
 				if (ReShadeIntegration::PreparePostReShadeCapture(dev, TheRenderManager->width, TheRenderManager->height, prevPresent, prevCapture)) {
+					if (detail::sUseHudless) {
+						IDirect3DSurface9* preRsBb = nullptr;
+						if (SUCCEEDED(dev->GetBackBuffer(0, 0, D3DBACKBUFFER_TYPE_MONO, &preRsBb)) && preRsBb) {
+							Upscaler::CaptureFrameGenPostHud(dev, preRsBb);
+							preRsBb->Release();
+						}
+					}
 					const HRESULT hr = origPresent(dev, src, dst, hwnd, dirty);
 					bool effectsOff = false;
 					IDirect3DSurface9* rsSurf = ReShadeIntegration::WaitPostReShadeSurface(prevPresent, prevCapture, 16, effectsOff);
@@ -514,7 +522,9 @@ namespace FrameGen {
 						detail::sPostReShadeActive = true;
 						detail::sFrameIn.BackbufferFrameId = detail::sBackbufferFrameId;
 						detail::sFrameIn.Reset = detail::sFrameIn.Reset || detail::sNeedsHistoryPrime;
-						detail::sFrameIn.UseHudless = false; // Post-ReShade color grading is applied over the full frame
+						const bool mergedHudless = detail::sUseHudless &&
+							Upscaler::MergeFrameGenHudlessWithReShade(dev, ReShadeIntegration::GetPostReShadeTexture());
+						detail::sFrameIn.UseHudless = mergedHudless;
 
 						IDirect3DSurface9* dummySurfs[3] = {};
 						UInt32 interpCount = 0;
@@ -537,11 +547,12 @@ namespace FrameGen {
 								const UInt32 activeBe = (caps >> 8) & 0xFFu;
 								const char* beName = activeBe == 2 ? "fsr31" : (activeBe == 1 ? "dlssg" : (detail::sBackend == 2 ? "fsr31" : "dlssg"));
 								const double realFps = winSec > 0.05 ? ((double)detail::sLogWindowReal / winSec) : (1000.0 / (std::max)(detail::sAvgRealFrameMs, 1.0));
-								Logger::Log("UNOFFICIAL FrameGen [%s]: %ux OVERLAY (ready=%u, max %ux) | real %.1f FPS -> scanout %.1f FPS (p99 %.2f ms) | %llu gen / %llu real | helper FG %.2f ms avg | reshade=on-imm pm=%u pacing=%d",
+								Logger::Log("UNOFFICIAL FrameGen [%s]: %ux OVERLAY (ready=%u, max %ux) | real %.1f FPS -> scanout %.1f FPS (p99 %.2f ms) | %llu gen / %llu real | helper FG %.2f ms avg | reshade=on-imm hudless=%s pm=%u pacing=%d",
 									beName, (unsigned)(interpCount + 1u), (unsigned)ovReady, (unsigned)(maxMfg + 1u),
 									realFps, (double)fpsX10 / 10.0, (double)p99Us / 1000.0,
 									(unsigned long long)detail::sGenFrames, (unsigned long long)detail::sRealFrames,
 									(double)gpuUs / 1000.0,
+									mergedHudless ? "on-rs" : "off",
 									(unsigned)detail::sPresentMode, detail::sPacing);
 								detail::sLogWindowStartQpc = nowQpc;
 								detail::sLogWindowReal = 0;

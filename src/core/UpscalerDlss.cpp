@@ -341,7 +341,9 @@ namespace {
 								UINT RenderW, UINT RenderH, UINT InputW, UINT InputH, UINT DisplayW, UINT DisplayH, float JitterX, float JitterY);
 		void				SetFrameGenOverlayState(HWND TargetHwnd, bool Active, bool OverlayMode, UInt32 PresentMode, HWND HostOverlayHwnd);
 		bool				ReadFrameGenPresenterStats(UInt32& OutOverlayReady, UInt32& OutFpsX10, UInt32& OutP99Us) const;
-		bool				CaptureFrameGenHudless(IDirect3DDevice9* Device, IDirect3DSurface9* HudlessSurface);
+		bool				CaptureFrameGenHudless(IDirect3DDevice9* Device, IDirect3DSurface9* HudlessSurface, bool CopyToShared = true);
+		bool				CaptureFrameGenPostHud(IDirect3DDevice9* Device, IDirect3DSurface9* PostHudSurface);
+		bool				MergeFrameGenHudlessWithReShade(IDirect3DDevice9* Device, IDirect3DTexture9* PostReShadeTex);
 		bool				EvaluateFrameGen(IDirect3DDevice9* Device, IDirect3DSurface9* Backbuffer, const Upscaler::FrameGenInputs& In,
 								IDirect3DSurface9* OutInterpSurfaces[3], UInt32& OutCount, bool& OutDisabledByDlssg, bool OverlayPresent);
 		void				ReleaseResources() override {
@@ -537,6 +539,8 @@ namespace {
 		UInt64		fgSent = 0;
 		UInt64		fgPrevAsyncFrame = 0;
 		UInt64		fgHudlessFrame = 0;
+		UInt64		fgPreHudFrame = 0;
+		UInt64		fgPostHudFrame = 0;
 		UInt64		fgMvecFrame = 0;
 		UINT		fgMvecW = 0;
 		UINT		fgMvecH = 0;
@@ -544,6 +548,10 @@ namespace {
 		float		fgLastJitterY = 0.0f;
 		Tex			fgBackbufferTex;
 		Tex			fgHudlessTex;
+		Tex			fgPostHudTex;
+		Tex			fgMergedHudlessTex;
+		ID3D9NvrExtPipeline*	fgHudlessMergePipe = nullptr;
+		bool					fgHudlessMergeTried = false;
 		Tex			fgOutTex[NVR_DLSS_FG_MAX_OUTPUTS];
 		ID3D9NvrExtSharedImage*	fgBackbufferImage = nullptr;
 		ID3D9NvrExtSharedImage*	fgHudlessImage = nullptr;
@@ -1071,12 +1079,20 @@ namespace {
 		if (fgBackbufferTex.Texture) { fgBackbufferTex.Texture->Release(); fgBackbufferTex.Texture = nullptr; }
 		if (fgHudlessTex.Surface) { fgHudlessTex.Surface->Release(); fgHudlessTex.Surface = nullptr; }
 		if (fgHudlessTex.Texture) { fgHudlessTex.Texture->Release(); fgHudlessTex.Texture = nullptr; }
+		if (fgPostHudTex.Surface) { fgPostHudTex.Surface->Release(); fgPostHudTex.Surface = nullptr; }
+		if (fgPostHudTex.Texture) { fgPostHudTex.Texture->Release(); fgPostHudTex.Texture = nullptr; }
+		if (fgMergedHudlessTex.Surface) { fgMergedHudlessTex.Surface->Release(); fgMergedHudlessTex.Surface = nullptr; }
+		if (fgMergedHudlessTex.Texture) { fgMergedHudlessTex.Texture->Release(); fgMergedHudlessTex.Texture = nullptr; }
+		DxvkCompute::Drop(fgHudlessMergePipe);
+		fgHudlessMergeTried = false;
 		fgImages = false;
 		fgFailed = false;
 		fgReported = 0;
 		fgSent = 0;
 		fgPrevAsyncFrame = 0;
 		fgHudlessFrame = 0;
+		fgPreHudFrame = 0;
+		fgPostHudFrame = 0;
 		fgMvecFrame = 0;
 		fgMvecW = fgMvecH = 0;
 		activeMode = NVR_DLSS_MODE_DLSS;
@@ -1871,6 +1887,10 @@ namespace {
 			if (fgBackbufferTex.Texture) { fgBackbufferTex.Texture->Release(); fgBackbufferTex.Texture = nullptr; }
 			if (fgHudlessTex.Surface) { fgHudlessTex.Surface->Release(); fgHudlessTex.Surface = nullptr; }
 			if (fgHudlessTex.Texture) { fgHudlessTex.Texture->Release(); fgHudlessTex.Texture = nullptr; }
+			if (fgPostHudTex.Surface) { fgPostHudTex.Surface->Release(); fgPostHudTex.Surface = nullptr; }
+			if (fgPostHudTex.Texture) { fgPostHudTex.Texture->Release(); fgPostHudTex.Texture = nullptr; }
+			if (fgMergedHudlessTex.Surface) { fgMergedHudlessTex.Surface->Release(); fgMergedHudlessTex.Surface = nullptr; }
+			if (fgMergedHudlessTex.Texture) { fgMergedHudlessTex.Texture->Release(); fgMergedHudlessTex.Texture = nullptr; }
 		};
 		// UNOFFICIAL 2026-12-26: Use 32-bit SDR RGBA8 (32 MB each vs 64 MB RGBA16F) since FNV FrameGen runs SDR (ColorBuffersHdr=false),
 		// and lazy-allocate fgHudlessTex + fgOutTex[0..2] only if actually needed (non-ReShade HUDLess capture or OverlayPresenter=false).
@@ -2164,7 +2184,7 @@ namespace {
 		return true;
 	}
 
-	bool DlssUpscaler::CaptureFrameGenHudless(IDirect3DDevice9* Device, IDirect3DSurface9* HudlessSurface) {
+	bool DlssUpscaler::CaptureFrameGenHudless(IDirect3DDevice9* Device, IDirect3DSurface9* HudlessSurface, bool CopyToShared) {
 		if (fgOff || !fgWanted || !Device || !HudlessSurface || state != Running || !fgImages || fgFailed || !shared) return false;
 		if (InterlockedCompareExchange(&tripped, 0, 0) || shared->fgAvailable == 0) return false;
 		D3DSURFACE_DESC desc = {};
@@ -2176,9 +2196,88 @@ namespace {
 		HRESULT hr = Device->StretchRect(HudlessSurface, nullptr, fgHudlessTex.Surface, nullptr, D3DTEXF_NONE);
 		if (FAILED(hr)) hr = Device->StretchRect(HudlessSurface, nullptr, fgHudlessTex.Surface, nullptr, D3DTEXF_POINT);
 		if (FAILED(hr)) return false;
+		const UInt64 curFn = TheFrameRateManager ? TheFrameRateManager->FrameNumber : (fgPreHudFrame + 1);
+		fgPreHudFrame = curFn;
+		if (!CopyToShared) return true;
 		const RECT full = { 0, 0, (LONG)displayWidth, (LONG)displayHeight };
 		if (FAILED(share->CopyToShared(fgHudlessImage, 0, 0, fgHudlessTex.Texture, &full))) return false;
-		fgHudlessFrame = TheFrameRateManager ? TheFrameRateManager->FrameNumber : (fgHudlessFrame + 1);
+		fgHudlessFrame = curFn;
+		return true;
+	}
+
+	bool DlssUpscaler::CaptureFrameGenPostHud(IDirect3DDevice9* Device, IDirect3DSurface9* PostHudSurface) {
+		if (fgOff || !fgWanted || !Device || !PostHudSurface || state != Running || !fgImages || fgFailed || !shared) return false;
+		if (InterlockedCompareExchange(&tripped, 0, 0) || shared->fgAvailable == 0) return false;
+		D3DSURFACE_DESC desc = {};
+		if (FAILED(PostHudSurface->GetDesc(&desc)) || desc.Width != displayWidth || desc.Height != displayHeight) return false;
+		if (!fgPostHudTex.Surface) {
+			TheTextureManager->InitTexture("TESR_FrameGenPostHud", &fgPostHudTex.Texture, &fgPostHudTex.Surface, displayWidth, displayHeight, D3DFMT_A8R8G8B8);
+			if (!fgPostHudTex.Surface) return false;
+		}
+		HRESULT hr = Device->StretchRect(PostHudSurface, nullptr, fgPostHudTex.Surface, nullptr, D3DTEXF_NONE);
+		if (FAILED(hr)) hr = Device->StretchRect(PostHudSurface, nullptr, fgPostHudTex.Surface, nullptr, D3DTEXF_POINT);
+		if (FAILED(hr)) return false;
+		fgPostHudFrame = TheFrameRateManager ? TheFrameRateManager->FrameNumber : (fgPostHudFrame + 1);
+		return true;
+	}
+
+	bool DlssUpscaler::MergeFrameGenHudlessWithReShade(IDirect3DDevice9* Device, IDirect3DTexture9* PostReShadeTex) {
+		if (fgOff || !fgWanted || !Device || !PostReShadeTex || state != Running || !fgImages || fgFailed || !shared || !share) return false;
+		if (InterlockedCompareExchange(&tripped, 0, 0) || shared->fgAvailable == 0) return false;
+		const UInt64 curFn = TheFrameRateManager ? TheFrameRateManager->FrameNumber : 0;
+		if (!fgHudlessTex.Texture || !fgPostHudTex.Texture) return false;
+		if (curFn != 0 && (fgPreHudFrame != curFn || fgPostHudFrame != curFn)) return false;
+
+		ID3D9NvrExt* ext = DxvkCompute::Extension();
+		if (!ext) return false;
+		if (!fgHudlessMergePipe && !fgHudlessMergeTried) {
+			fgHudlessMergeTried = true;
+			std::vector<char> spirv;
+			if (DxvkCompute::LoadSpirv("FrameGenHudlessMerge", spirv)) {
+				NVR_EXT_BINDING_DESC bindings[3] = {
+					{ 1, 0, NVR_EXT_BIND_SAMPLED_IMAGE, 0, NVR_EXT_VIEW_2D, FALSE, 0 },
+					{ 1, 1, NVR_EXT_BIND_SAMPLED_IMAGE, 0, NVR_EXT_VIEW_2D, FALSE, 0 },
+					{ 1, 2, NVR_EXT_BIND_SAMPLED_IMAGE, 0, NVR_EXT_VIEW_2D, FALSE, 0 },
+				};
+				NVR_EXT_GRAPHICS_PIPELINE_DESC desc = {};
+				desc.pFragmentSpirv = spirv.data();
+				desc.FragmentSpirvSize = (UINT)spirv.size();
+				desc.BindingCount = 3;
+				desc.pBindings = bindings;
+				desc.PushConstantSize = 0;
+				desc.UsesSamplerHeap = FALSE;
+				desc.ColorTargetCount = 1;
+				desc.Blend = NVR_EXT_BLEND_NONE;
+				desc.ColorWriteMask = 0xFu;
+				desc.pDebugName = "FrameGenHudlessMerge";
+				if (FAILED(ext->CreateGraphicsPipeline(&desc, &fgHudlessMergePipe))) {
+					fgHudlessMergePipe = nullptr;
+					Logger::Log("UNOFFICIAL Vegas Shaders DXVK: FrameGenHudlessMerge pipeline creation failed (falling back to non-HUDLess under ReShade).");
+				}
+			} else {
+				Logger::Log("UNOFFICIAL Vegas Shaders DXVK: Compute\\FrameGenHudlessMerge.spv not found (falling back to non-HUDLess under ReShade).");
+			}
+		}
+		if (!fgHudlessMergePipe) return false;
+
+		if (!fgMergedHudlessTex.Surface) {
+			TheTextureManager->InitTexture("TESR_FrameGenHudlessMerged", &fgMergedHudlessTex.Texture, &fgMergedHudlessTex.Surface, displayWidth, displayHeight, D3DFMT_A8R8G8B8);
+			if (!fgMergedHudlessTex.Surface) return false;
+		}
+		NVR_EXT_RESOURCE_BINDING bindings[3] = {};
+		bindings[0].Slot = 0; bindings[0].Type = NVR_EXT_BIND_SAMPLED_IMAGE; bindings[0].pResource = fgHudlessTex.Texture;
+		bindings[1].Slot = 1; bindings[1].Type = NVR_EXT_BIND_SAMPLED_IMAGE; bindings[1].pResource = fgPostHudTex.Texture;
+		bindings[2].Slot = 2; bindings[2].Type = NVR_EXT_BIND_SAMPLED_IMAGE; bindings[2].pResource = PostReShadeTex;
+		NVR_EXT_DRAW_DESC draw = {};
+		draw.pPipeline = fgHudlessMergePipe;
+		draw.TargetCount = 1;
+		draw.Targets[0].pResource = fgMergedHudlessTex.Surface;
+		draw.BindingCount = 3;
+		draw.pBindings = bindings;
+		if (FAILED(ext->Draw(&draw))) return false;
+		const RECT full = { 0, 0, (LONG)displayWidth, (LONG)displayHeight };
+		if (FAILED(share->CopyToShared(fgHudlessImage, 0, 0, fgMergedHudlessTex.Texture, &full))) return false;
+		fgHudlessFrame = curFn ? curFn : (fgHudlessFrame + 1);
 		return true;
 	}
 
@@ -2386,7 +2485,9 @@ namespace Upscaler {
 	bool ReadFrameGenPresenterStats(UInt32& OutOverlayReady, UInt32& OutFpsX10, UInt32& OutP99Us) {
 		return TheDlss.ReadFrameGenPresenterStats(OutOverlayReady, OutFpsX10, OutP99Us);
 	}
-	bool CaptureFrameGenHudless(IDirect3DDevice9* Device, IDirect3DSurface9* HudlessSurface) { return TheDlss.CaptureFrameGenHudless(Device, HudlessSurface); }
+	bool CaptureFrameGenHudless(IDirect3DDevice9* Device, IDirect3DSurface9* HudlessSurface, bool CopyToShared) { return TheDlss.CaptureFrameGenHudless(Device, HudlessSurface, CopyToShared); }
+	bool CaptureFrameGenPostHud(IDirect3DDevice9* Device, IDirect3DSurface9* PostHudSurface) { return TheDlss.CaptureFrameGenPostHud(Device, PostHudSurface); }
+	bool MergeFrameGenHudlessWithReShade(IDirect3DDevice9* Device, IDirect3DTexture9* PostReShadeTex) { return TheDlss.MergeFrameGenHudlessWithReShade(Device, PostReShadeTex); }
 	bool EvaluateFrameGen(IDirect3DDevice9* Device, IDirect3DSurface9* Backbuffer, const FrameGenInputs& In,
 		IDirect3DSurface9* OutInterpSurfaces[3], UInt32& OutCount, bool& OutDisabledByDlssg, bool OverlayPresent) {
 		return TheDlss.EvaluateFrameGen(Device, Backbuffer, In, OutInterpSurfaces, OutCount, OutDisabledByDlssg, OverlayPresent);

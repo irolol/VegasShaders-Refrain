@@ -174,7 +174,9 @@ namespace Upscaler {
 					UINT RenderW, UINT RenderH, UINT InputW, UINT InputH, UINT DisplayW, UINT DisplayH, float JitterX, float JitterY);
 	void		SetFrameGenOverlayState(HWND TargetHwnd, bool Active, bool OverlayMode, UInt32 PresentMode, HWND HostOverlayHwnd = nullptr);
 	bool		ReadFrameGenPresenterStats(UInt32& OutOverlayReady, UInt32& OutFpsX10, UInt32& OutP99Us);
-	bool		CaptureFrameGenHudless(IDirect3DDevice9* Device, IDirect3DSurface9* HudlessSurface);
+	bool		CaptureFrameGenHudless(IDirect3DDevice9* Device, IDirect3DSurface9* HudlessSurface, bool CopyToShared = true);
+	bool		CaptureFrameGenPostHud(IDirect3DDevice9* Device, IDirect3DSurface9* PostHudSurface);
+	bool		MergeFrameGenHudlessWithReShade(IDirect3DDevice9* Device, IDirect3DTexture9* PostReShadeTex);
 	bool		EvaluateFrameGen(IDirect3DDevice9* Device, IDirect3DSurface9* Backbuffer, const FrameGenInputs& In,
 					IDirect3DSurface9* OutInterpSurfaces[3], UInt32& OutCount, bool& OutDisabledByDlssg, bool OverlayPresent = false);
 }

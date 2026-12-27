@@ -613,7 +613,9 @@ float MaterialReflectivity(vec2 uv, float depth, float floorShare, vec4 material
         return min(saturate(bloodRefl * 2.0) * 1.25, 1.5) * fade;
     }
     roughness = clamp(material.r * MaterialRoughnessScale, 0.02, 1.0);
-    if (floorShare > 0.0 && abs(worldZ - cb.waterSettings.x) < max(3.0, depth * 0.004)) return WaterReflectivity(depth, roughness);   // water reflects on its own (RT water: rays)
+    // UNOFFICIAL 2026-12-27: Real FNV water never writes a fresh G-buffer record; skip the waterHeight plane test on
+    // deferred solid geometry (e.g. sloped roads/sidewalks crossing the exterior cell's dummy waterHeight in Primm).
+    if (!(GBufferOn && SurfaceGBuffer) && floorShare > 0.0 && abs(worldZ - cb.waterSettings.x) < max(3.0, depth * 0.004)) return WaterReflectivity(depth, roughness);   // water reflects on its own (RT water: rays)
     // Diffuse-only G-buffer objects (kind == 0.6: spec == 0 and metal <= 0.02) have no game specular and often carry white unauthored normal alpha;
     // keep them ineligible for dry MaterialReflect / ProbeStrength / GroundSheen so matte rocks and plaster only reflect when wet.
     bool hasSpec = (material.b > 0.75);
@@ -669,7 +671,8 @@ float ReflectivityOwn(vec2 uv, float depth, vec3 viewNormal, out float roughness
     if (MaterialOn || GBufferOn) SurfaceMetal = 0.0;
     SurfaceGBuffer = false;
     // UNOFFICIAL 2026-10-31 RT water: the water (flat, at the water height) at any distance, before DrawDistance's cut.
-    if (WaterRtOn && depth < farZ * 0.98 && !IsWeapon(uv) && ViewToWorldDir(viewNormal).z > 0.75 &&
+    // UNOFFICIAL 2026-12-27: Never misclassify a fresh G-buffer road/terrain/floor pixel as water when it crosses waterHeight.
+    if (WaterRtOn && depth < farZ * 0.98 && !IsWeapon(uv) && !(GBufferOn && GBufferRecordAt(uv)) && ViewToWorldDir(viewNormal).z > 0.75 &&
         abs(cb.cameraPosition.z + toWorld(uv).z * depth - cb.waterSettings.x) < max(3.0, depth * 0.004)) return WaterReflectivity(depth, roughness);
     if (depth >= DrawDistance || depth >= farZ * 0.98) return 0.0;
     if (IsWeapon(uv)) {
