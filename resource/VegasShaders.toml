@@ -553,6 +553,7 @@ RemoveUnderwater = false
 [_Main.Menu]
 
 [_Main.Menu.Developer]
+ArtistMode = false
 AdvancedSettings = true
 DeveloperOptions = true
 InternalTools = false
@@ -828,6 +829,14 @@ Enabled = false
 [_Shaders.BloodFluid]
 
 [_Shaders.BloodFluid.Main]
+BrightnessExterior = 0.7
+BrightnessInterior = 1.0
+Reflectivity = 1.0
+SheenExterior = 1.0
+SheenInterior = 1.0
+SpawnDistance = 6000.0
+SplashAudio = true
+SplashEffects = true
 BMovieMode = false
 DebugView = 0
 DismemberBoost = 1.6
@@ -1751,9 +1760,41 @@ Strength = 1.0
 Enabled = false
 
 
+[_Shaders.Lightning]
+
+[_Shaders.Lightning.Main]
+BoltBrightness = 1.5
+BoltThickness = 1.0
+Branching = 1.0
+CloudGlowRadius = 1.0
+CloudGlowStrength = 1.4
+ColorB = 1.0
+ColorG = 0.88
+ColorR = 0.78
+FarWeight = 1.0
+ForceActive = false
+Frequency = 1.0
+GroundPoolStrength = 1.35
+MidWeight = 1.0
+MultiStrikeChance = 0.3
+NearWeight = 0.45
+PlumeChance = 0.4
+RainTransitionStart = 0.05
+ReplaceWeatherFlash = true
+RestrikeChance = 0.75
+SyncToWeatherThunder = true
+TestTrigger = 0
+WorldFlashStrength = 0.85
+
+[_Shaders.Lightning.Status]
+Enabled = false
+
 [_Shaders.LUT]
 
 [_Shaders.LUT.Main]
+AfterImageAdjustDay = false
+AfterImageAdjustInterior = false
+AfterImageAdjustNight = false
 DayLUT = "neutral_lut.png"
 HDRCompat = true
 InteriorLUT = "neutral_lut.png"
@@ -1887,6 +1928,7 @@ NightGamma = 0.0
 PreDecode = true
 
 [_Shaders.PBR.Main]
+PbrV3 = true
 AOScale = 1.0
 AmbientScale = 0.5
 DecoupleGlowMaps = true
@@ -2099,6 +2141,16 @@ StiffHeight = 200.0
 [_Shaders.Precipitations]
 
 [_Shaders.Precipitations.Main]
+WorldDensity = 1.0
+WorldDistance = 1800.0
+WorldDropSize = 1.0
+WorldOpacity = 0.52
+WorldRefraction = 1.0
+WorldSpace = true
+WorldSpeed = 1.0
+WorldSplashes = 0.55
+WorldStreakLength = 1.0
+WorldWind = 1.0
 Bloom = 0.5
 Coloring = 1.1
 ForceRain = false
@@ -2119,6 +2171,14 @@ DebugView = 0
 LevelOverride = -1.0
 
 [_Shaders.Puddles.Main]
+BounceRadius = 1400.0
+FootSplashAudio = true
+FootSplashStrength = 1.0
+FootSplashes = true
+TracedBounce = 1.0
+TracedReflections = 1.0
+TracedReflectionsDay = 0.55
+TracedReflectionsNight = 1.15
 Cavity = 1.8284
 Coverage = 0.576927
 Darkening = 1.11834
@@ -2308,6 +2368,7 @@ Enabled = false
 [_Shaders.ShadowsExteriors]
 
 [_Shaders.ShadowsExteriors.Deferred]
+PhysicalSunSaturation = 1.0
 AuthoredHighlight = true
 CanopyShadow = true
 DebugView = 0
@@ -3015,6 +3076,16 @@ Enabled = false
 MaskFirstPerson = true
 MaxAngleDeg = 6.9
 
+[_Shaders.TAA.FrameGen]
+CaptureReShade = true
+Enabled = false
+Multiplier = 2
+OverlayPresenter = true
+Pacing = 0
+PresentMode = 2
+SkipInMenus = true
+UseHudless = true
+
 [_Shaders.TAA.Main]
 BackboneReset = true
 ClipGamma = 1.0
@@ -3245,6 +3316,9 @@ Enabled = true
 [_Shaders.VolumetricClouds]
 
 [_Shaders.VolumetricClouds.Main]
+MiddayBrightness = -1.0
+NightBrightness = -1.0
+TwilightBrightness = -1.0
 AmbientStrength = 0.316452
 Brightness = 0.367084
 CloudBase = 1401.2
