@@ -826,6 +826,35 @@ Version = 2
 Enabled = false
 
 
+[_Shaders.Aurora]
+
+[_Shaders.Aurora.Main]
+AmbientStrength = 0.5
+BottomColorB = 0.595492
+BottomColorG = 0.0899313
+BottomColorR = 0.649295
+CloudAttenuation = 0.5
+CurtainHeight = 0.91
+Intensity = 0.108
+MidColorB = 0.74
+MidColorG = 0.95
+MidColorR = 0.1
+Preset = 1
+RibbonMix = 0.584
+Scale = 2.281
+Schedule = 0
+Speed = 0.5
+Steps = 20
+Striation = 0.312
+TopColorB = 0.92
+TopColorG = 0.18
+TopColorR = 0.34
+WaterReflections = 1.0
+
+[_Shaders.Aurora.Status]
+Enabled = false
+
+
 [_Shaders.BloodFluid]
 
 [_Shaders.BloodFluid.Main]

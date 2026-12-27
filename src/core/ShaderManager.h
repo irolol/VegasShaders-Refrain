@@ -142,6 +142,7 @@ public:
 	float					GetTransitionValue(float dayValue, float nightValue, float interiorValue);
 	bool					ShouldRenderShadowMaps();	// whether the shadow pass runs this frame
 	void					RenderEffects(IDirect3DSurface9* renderTarget);
+	void					RenderMenuSafePostEffects(IDirect3DSurface9* renderTarget);	// UNOFFICIAL 2026-12-27: paused Pip-Boy / menu color + PipBoyBlur post chain under MenuSceneGuard
 	void					RenderEffectsPreTonemapping(IDirect3DSurface9* renderTarget);
 	void					RenderEffectToRT(IDirect3DSurface9* renderTarget, EffectRecord* effect, bool clearRenderTarget, UINT techniqueIndex = 0);
 	void					SwitchShaderStatus(const char* shaderName);
@@ -164,6 +165,7 @@ public:
 	void					PreStep_MaterialCapture(ChainContext& ctx);
 	void					PreStep_SkinScattering(ChainContext& ctx);
 	void					PreStep_SkyViewTable(ChainContext& ctx);
+	void					PreStep_Aurora(ChainContext& ctx);
 	void					PreStep_VolumetricClouds(ChainContext& ctx);
 	void					PreStep_AmbientLightTakeover(ChainContext& ctx);
 	void					PreStep_CompositePlan(ChainContext& ctx);
@@ -267,6 +269,7 @@ public:
 		BodycamEffect*			Bodycam;			// UNOFFICIAL, testbed: police body-camera look
 		DreamEffect*			Dream;				// "fun" trip look (from the author's DreamSim), off by default
 		SkyDitherEffect*		SkyDither;			// UNOFFICIAL: breaks up the sky's banding before the 8-bit screen
+		AuroraEffect*			Aurora;				// UNOFFICIAL: multi-layer 3D volumetric northern lights (Aurora.h)
 		VolumetricCloudsEffect*	VolumetricClouds;	// UNOFFICIAL: 3D clouds in place of the game's cloud layers
 		DitherBusterEffect*		DitherBuster;
 		SMAAEffect*				SMAA;
@@ -295,7 +298,7 @@ public:
 		float					transitionCurve, dayLight;
 		bool					isExterior, isUnderwater, isDialog, isPersuasion, isCellChanged;
 		bool					isCameraCut;	// UNOFFICIAL 2026-10-27: the cell changed by a jump (a door, fast travel), not by walking over a border
-		bool					VATSIsOn, PipBoyIsOn, OverlayIsOn;
+		bool					VATSIsOn, PipBoyIsOn, PipBoyActive, PipBoyLive, OverlayIsOn;
 		bool					FaceMenuIsOn;	// UNOFFICIAL 2026-11-09: the character creation / face menu is open (it draws its own 3D head; GameShadersInMenus)
 		bool					isRainy, isSnow, isCloudy;
 	};
