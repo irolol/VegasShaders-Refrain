@@ -97,7 +97,7 @@ void main() {
     H = normalize(mix(N, H, mirrorBlend));
     vec3 R = reflect(V, H);
     if (dot(R, N) <= 0.0) R = reflect(V, N);   // spread below the surface: the plain mirror direction
-    if (!weapon) R = AboveSurface(pixelUV, position, R);   // (2026-11-05/21) never under world surfaces; skip on weapons (depth finite differences scatter across curved folds)
+    if (!weapon && !SurfaceGlass) R = AboveSurface(pixelUV, position, R);   // (2026-11-05/21) never under world surfaces; skip on weapons & curved glass (depth finite differences scatter/facet)
 
     // March: steps that grow along the ray (fine near the surface, coarse far off), the first one shifted by the noise.
     float jitter = mix(0.5, GradientNoise(vpos + vec2(11.0, 71.0)), mirrorBlend);

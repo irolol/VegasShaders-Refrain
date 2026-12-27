@@ -307,6 +307,43 @@ vec3 ViewNormal(vec2 uv) {
         float keep = BumpKeep(uv) * smoothstep(BumpCodecFloor, BumpCodecFull, length(bend));
         if (keep < 1.0) n = safeNormalize(s + bend * keep, s);
     }
+    // UNOFFICIAL 2026-12-27: Transparent glass (TESR_GlassMask) does not write vertex normals to the G-buffer,
+    // so TESR_NormalsBuffer holds depth-reconstructed flat triangle normals. Smooth across continuous curved
+    // glass facets (cups, bottles, domes) while leaving flat windows unchanged and preserving sharp rims/edges.
+    if (cb.material.w > 0.0 && textureLod(sampler2D(t_glass, POINT_S), uv, 0.0).r > 0.5) {
+        float z0 = readDepthLod(uv);
+        if (z0 > nearZ && z0 < farZ * 0.98) {
+            vec3 baseN = SmoothViewNormal(uv);
+            vec3 acc = baseN * 1.5;
+            float wSum = 1.5;
+            vec2 stepUv = vec2(1.0 / 1920.0, 1.0 / 1080.0) * cb.renderScale.xy;
+            const vec2 kOff[12] = vec2[12](
+                vec2( 2.0,  0.0), vec2(-2.0,  0.0), vec2( 0.0,  2.0), vec2( 0.0, -2.0),
+                vec2( 4.5,  2.0), vec2(-4.5, -2.0), vec2(-4.5,  2.0), vec2( 4.5, -2.0),
+                vec2( 8.0,  0.0), vec2(-8.0,  0.0), vec2( 0.0,  6.0), vec2( 0.0, -6.0)
+            );
+            const float kW[12] = float[12](
+                1.0, 1.0, 1.0, 1.0,
+                0.75, 0.75, 0.75, 0.75,
+                0.45, 0.45, 0.45, 0.45
+            );
+            float zTol = z0 * 0.02 + 2.0;
+            for (int i = 0; i < 12; i++) {
+                vec2 q = clampToRect(uv + kOff[i] * stepUv, cb.reciprocalResolution.xy);
+                if (textureLod(sampler2D(t_glass, POINT_S), q, 0.0).r <= 0.5) continue;
+                float zq = readDepthLod(q);
+                float dz = abs(zq - z0);
+                if (dz > zTol) continue;
+                vec3 nq = SmoothViewNormal(q);
+                float nd = dot(nq, baseN);
+                if (nd <= 0.45) continue;
+                float w = kW[i] * smoothstep(0.45, 0.80, nd) * (1.0 - dz / zTol);
+                acc += nq * w;
+                wSum += w;
+            }
+            n = safeNormalize(acc / wSum, baseN);
+        }
+    }
     return n;
 }
 
@@ -875,7 +912,8 @@ float Reflectivity(vec2 uv, float depth, vec3 viewNormal, out float roughness) {
     SurfaceMirror = mirror;
     if (mirror > 0.0 && amount > 0.0 && !SurfaceWater && !IsWeapon(uv)) roughness = mix(roughness, min(roughness, DryRoughness), mirror);
     // (2026-11-20) the geometry's curvature over the pixel's footprint (NormalVarianceRoughness), after Mirror: it is the pixel's, not the material's
-    if (cb.film.z > 0.5 && amount > 0.0 && !SurfaceWater && !IsWeapon(uv)) roughness = NormalVarianceRoughness(uv, depth, roughness);
+    // (2026-12-27) Skip raw depth-normal variance on glass: transparent glass lacks vertex normals so facet seams would spike roughness into stippled lines.
+    if (cb.film.z > 0.5 && amount > 0.0 && !SurfaceWater && !IsWeapon(uv) && !SurfaceGlass) roughness = NormalVarianceRoughness(uv, depth, roughness);
     return amount;
 }
 
