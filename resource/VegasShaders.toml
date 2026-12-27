@@ -3106,6 +3106,7 @@ MaskFirstPerson = true
 MaxAngleDeg = 6.9
 
 [_Shaders.TAA.FrameGen]
+Backend = 0
 CaptureReShade = true
 Enabled = false
 Multiplier = 2

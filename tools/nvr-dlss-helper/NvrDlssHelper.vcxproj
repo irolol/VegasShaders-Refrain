@@ -63,7 +63,7 @@
       <RuntimeLibrary>MultiThreaded</RuntimeLibrary>
       <PreprocessorDefinitions>NDEBUG;_CONSOLE;_CRT_SECURE_NO_WARNINGS;%(PreprocessorDefinitions)</PreprocessorDefinitions>
       <PreprocessorDefinitions Condition="'$(DlssHaveSdk)'!='true'">NVR_DLSS_NO_SDK;%(PreprocessorDefinitions)</PreprocessorDefinitions>
-      <AdditionalIncludeDirectories>$(VulkanSdkDir)\Include;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+      <AdditionalIncludeDirectories>$(VulkanSdkDir)\Include;$(MSBuildThisFileDirectory)ffx-api\include;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
       <AdditionalIncludeDirectories Condition="'$(DlssHaveSdk)'=='true'">$(DlssSdkDir)\include;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
     </ClCompile>
     <Link>
@@ -107,6 +107,10 @@
     <Copy SourceFiles="$(NgxDlssgDll)" DestinationFolder="$(OutDir)" Condition="Exists('$(NgxDlssgDll)')" />
     <Message Importance="high" Condition="Exists('$(NgxDlssgDll)')" Text="NvrDlssHelper: copied $(NgxDlssgDll) (Frame Generation)" />
     <Message Importance="high" Condition="!Exists('$(NgxDlssgDll)')" Text="NvrDlssHelper: no $(NgxDlssgDll): Frame Generation needs NVIDIA's nvngx_dlssg.dll next to the exe" />
+  </Target>
+  <Target Name="CopyFfxDll" AfterTargets="Build">
+    <Copy SourceFiles="$(MSBuildThisFileDirectory)ffx-api\bin\amd_fidelityfx_vk.dll" DestinationFolder="$(OutDir)" Condition="Exists('$(MSBuildThisFileDirectory)ffx-api\bin\amd_fidelityfx_vk.dll')" />
+    <Message Importance="high" Condition="Exists('$(MSBuildThisFileDirectory)ffx-api\bin\amd_fidelityfx_vk.dll')" Text="NvrDlssHelper: copied amd_fidelityfx_vk.dll (AMD FSR 3.1.4 Frame Generation)" />
   </Target>
   <Target Name="NoSdkNote" AfterTargets="Build" Condition="'$(DlssHaveSdk)'!='true'">
     <Message Importance="high" Text="NvrDlssHelper: NVIDIA's DLSS SDK not found at '$(DlssSdkDir)': built for the pass-through test only (NVR_DLSS_NO_SDK)" />

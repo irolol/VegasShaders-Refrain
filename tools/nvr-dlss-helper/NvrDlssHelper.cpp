@@ -77,6 +77,7 @@
 
 #include "NvrDlssProtocol.h"
 #include "NvrFgPresenter.h"
+#include "NvrFsrFg.h"
 
 namespace {
 
@@ -504,7 +505,7 @@ namespace {
 			bool match;
 			if (luid && luidValid && ids.deviceLUIDValid) match = !memcmp(ids.deviceLUID, luid, VK_LUID_SIZE);
 			else if (uuid) match = !memcmp(ids.deviceUUID, uuid, VK_UUID_SIZE);
-			else match = props.properties.vendorID == kNvidiaVendor;
+			else match = wantNgx ? (props.properties.vendorID == kNvidiaVendor) : (props.properties.apiVersion >= VK_API_VERSION_1_2);
 			Log("Vulkan device: %s (vendor 0x%04X, device 0x%04X, API %u.%u.%u)%s", props.properties.deviceName, props.properties.vendorID,
 				props.properties.deviceID, VK_VERSION_MAJOR(props.properties.apiVersion), VK_VERSION_MINOR(props.properties.apiVersion),
 				VK_VERSION_PATCH(props.properties.apiVersion), match && !vk.physical ? "  <- this one" : "");
@@ -519,8 +520,8 @@ namespace {
 			Status("Vulkan: the GPU the game uses was not found among %u Vulkan devices", count);
 			return false;
 		}
-		if (vk.properties.vendorID != kNvidiaVendor) {
-			Status("not an NVIDIA GPU (vendor 0x%04X): the helper runs on NVIDIA GPUs only (NVIDIA's DLSS SDK licence)", vk.properties.vendorID);
+		if (wantNgx && vk.properties.vendorID != kNvidiaVendor) {
+			Status("not an NVIDIA GPU (vendor 0x%04X): NVIDIA DLSS/NGX runs on NVIDIA GPUs only", vk.properties.vendorID);
 			return false;
 		}
 		if (vk.properties.apiVersion < VK_API_VERSION_1_2) {
@@ -633,18 +634,28 @@ namespace {
 		for (const char* n : enabled) { list += " "; list += n; }
 		Log("Vulkan device extensions:%s", list.c_str());
 
-		VkPhysicalDeviceVulkan12Features supported12 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES };
+		VkPhysicalDeviceVulkan11Features supported11 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES };
+		VkPhysicalDeviceVulkan12Features supported12 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES, &supported11 };
 		VkPhysicalDeviceFeatures2 supported = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &supported12 };
 		vkGetPhysicalDeviceFeatures2(vk.physical, &supported);
 		if (!supported12.timelineSemaphore) { Status("Vulkan: no timeline semaphores"); return false; }
-		VkPhysicalDeviceVulkan12Features features12 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES };
+		VkPhysicalDeviceVulkan11Features features11 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES };
+		features11.storageBuffer16BitAccess = supported11.storageBuffer16BitAccess;
+		features11.uniformAndStorageBuffer16BitAccess = supported11.uniformAndStorageBuffer16BitAccess;
+		VkPhysicalDeviceVulkan12Features features12 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES, &features11 };
 		features12.timelineSemaphore = VK_TRUE;
 		features12.bufferDeviceAddress = supported12.bufferDeviceAddress;	// NGX may use it
 		features12.hostQueryReset = supported12.hostQueryReset;
+		features12.shaderFloat16 = supported12.shaderFloat16;
+		features12.shaderInt8 = supported12.shaderInt8;
+		features12.storageBuffer8BitAccess = supported12.storageBuffer8BitAccess;
+		features12.shaderSubgroupExtendedTypes = supported12.shaderSubgroupExtendedTypes;
+		features12.samplerFilterMinmax = supported12.samplerFilterMinmax;
 		VkPhysicalDeviceFeatures2 features = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &features12 };
 		features.features.shaderStorageImageWriteWithoutFormat = supported.features.shaderStorageImageWriteWithoutFormat;
 		features.features.shaderStorageImageReadWithoutFormat = supported.features.shaderStorageImageReadWithoutFormat;
 		features.features.shaderInt16 = supported.features.shaderInt16;
+		features.features.shaderImageGatherExtended = supported.features.shaderImageGatherExtended;
 
 		float priorities[2] = { 1.0f, 1.0f };
 		VkDeviceQueueCreateInfo queueInfo = { VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO };
@@ -846,6 +857,13 @@ namespace {
 		bool			fgResReady = false;
 		bool			loggedFirstFg = false;
 		NvrFgPresenter::State fgPresenter;
+		// UNOFFICIAL 2026-12-27: AMD FidelityFX FSR 3.1.4 Frame Generation (standalone Vulkan, all GPUs)
+		NvrFsrFg::State fsrFg;
+		bool			fsrFgAvailable = false;
+		bool			fsrFgFailed = false;
+		bool			loggedFirstFsrFg = false;
+		uint32_t		lastFgBackend = 0;		// 0=none, 1=DLSS-G, 2=FSR 3.1.4
+		int64_t			lastFgQpc = 0;			// QPC of previous FG frame for FSR 3.1.4 frameTimeDelta
 		bool			exactFailed = false;
 		bool			failTestDone = false;	// --fail-test report: the failure was reported
 		bool			subrectFailed = false;	// UNOFFICIAL 2026-10-31: the pass-through test's render subrect check failed (reported once)
@@ -888,7 +906,7 @@ namespace {
 	bool CreateMarker(Helper& h) {
 		// Two boxes in the output's format (RGBA16F): magenta, which moves along 8 places with the frame number (frame order),
 		// and green, which stays (the helper is in the loop). Values above 1 so they stay visible after tonemapping.
-		if (h.mode == NVR_DLSS_MODE_LATEWARP_ONLY) return true;
+		if (h.mode == NVR_DLSS_MODE_LATEWARP_ONLY || h.mode == NVR_DLSS_MODE_FG_ONLY) return true;
 		if (h.images[NVR_DLSS_IMAGE_OUTPUT].format != VK_FORMAT_R16G16B16A16_SFLOAT) {
 			Log("the output is not RGBA16F: no marker in the pass-through test");
 			return true;
@@ -2552,6 +2570,8 @@ namespace {
 		bool rrRan = false;
 		bool latewarpRan = false;
 		bool fgRan = false;
+		uint32_t fgUsedBackend = 0; // 1 = DLSS-G, 2 = FSR 3.1.4
+		uint32_t fgInterpCount = 0;
 		bool fgPublishBundle = false;
 		uint32_t fgBundleSlot = 0;
 		uint32_t fgBundleCount = 0;
@@ -2560,27 +2580,106 @@ namespace {
 		const bool latewarpFrame = !fgFrame && (use.flags & NVR_DLSS_FRAME_LATEWARP) != 0 && h.latewarpWanted;
 		if (fgFrame) {
 			const NvrDlssFgParams fp = g_shared->fgParams[frame % NVR_DLSS_FRAME_RING];
+			const uint32_t reqBackend = fp.fgBackend;
 #ifndef NVR_DLSS_NO_SDK
-			if (h.fgAvailable && !h.fgFailed && f.frame == frame) {
-				fgRan = RecordFg(h, cmd, slot, frame, use, fp);
-				if (!fgRan) {
+			const bool dlssgReady = (h.mode == NVR_DLSS_MODE_DLSS) && h.fgAvailable && !h.fgFailed;
+#else
+			const bool dlssgReady = false;
+#endif
+			const bool fsrReady = h.fsrFgAvailable && !h.fsrFgFailed;
+			bool tryDlssg = false;
+			bool tryFsr = false;
+			if (reqBackend == NVR_FG_BACKEND_DLSSG) {
+				tryDlssg = dlssgReady;
+			} else if (reqBackend == NVR_FG_BACKEND_FSR31) {
+				tryFsr = fsrReady;
+			} else {
+				if (dlssgReady) tryDlssg = true;
+				else if (fsrReady) tryFsr = true;
+			}
+			const bool switchedBackend = (h.lastFgBackend != 0) &&
+				((tryDlssg && h.lastFgBackend != NVR_FG_BACKEND_DLSSG) ||
+				 (tryFsr && h.lastFgBackend != NVR_FG_BACKEND_FSR31));
+			LARGE_INTEGER curQpc;
+			QueryPerformanceCounter(&curQpc);
+			float fgDtMs = 16.67f;
+			if (h.lastFgQpc > 0 && h.qpcFreq.QuadPart > 0) {
+				const double elapsed = (double)(curQpc.QuadPart - h.lastFgQpc) * 1000.0 / (double)h.qpcFreq.QuadPart;
+				if (elapsed >= 1.0 && elapsed <= 250.0) fgDtMs = (float)elapsed;
+			}
+			h.lastFgQpc = curQpc.QuadPart;
+#ifndef NVR_DLSS_NO_SDK
+			if (tryDlssg && f.frame == frame) {
+				NvrDlssFgParams fpUse = fp;
+				if (switchedBackend) fpUse.reset = 1u;
+				fgRan = RecordFg(h, cmd, slot, frame, use, fpUse);
+				if (fgRan) {
+					fgUsedBackend = NVR_FG_BACKEND_DLSSG;
+					const uint32_t maxSup = std::min(std::max(h.fgMultiFrameMax, 1u), (uint32_t)NVR_DLSS_FG_MAX_OUTPUTS);
+					fgInterpCount = (fpUse.reset == 0) ? std::clamp(fpUse.multiFrameCount ? fpUse.multiFrameCount : 1u, 1u, maxSup) : 0u;
+				} else {
 					h.fgFailed = true;
-					MemoryBarrier();
-					g_shared->fgAvailable = 0;
-					if (g_statusEvent) SetEvent(g_statusEvent);
+					if (reqBackend == NVR_FG_BACKEND_AUTO && fsrReady) {
+						tryFsr = true;
+						Status("NGX: DLSS-G failed; falling back automatically to AMD FSR 3.1.4 Frame Generation");
+					} else if (!fsrReady) {
+						MemoryBarrier();
+						g_shared->fgAvailable = 0;
+						if (g_statusEvent) SetEvent(g_statusEvent);
+					}
 				}
 			}
 #endif
-			if (!fgRan) RecordFgCopyFallback(h, cmd, fp.multiFrameCount);
+			if (!fgRan && tryFsr && f.frame == frame) {
+				if (h.fgDisableMapped[slot]) memset(h.fgDisableMapped[slot], 0, 16);
+				const bool useHudless = (use.flags & NVR_DLSS_FRAME_FG_HUDLESS) != 0 && h.fgHudless.image != VK_NULL_HANDLE;
+				const bool resetFsr = switchedBackend || (fp.reset != 0);
+				std::string fsrWhy;
+				fgRan = NvrFsrFg::Record(
+					h.fsrFg, h.vk.instance, h.vk.device, h.vk.physical, cmd,
+					h.fgBackbuffer.image, h.fgBackbuffer.format, h.fgBackbuffer.width, h.fgBackbuffer.height,
+					h.fgHudless.image, h.fgHudless.format, h.fgHudless.width, h.fgHudless.height, useHudless,
+					h.images[NVR_DLSS_IMAGE_DEPTH].image, h.images[NVR_DLSS_IMAGE_DEPTH].format,
+					h.images[NVR_DLSS_IMAGE_DEPTH].width, h.images[NVR_DLSS_IMAGE_DEPTH].height,
+					h.images[NVR_DLSS_IMAGE_MOTION].image, h.images[NVR_DLSS_IMAGE_MOTION].format,
+					h.images[NVR_DLSS_IMAGE_MOTION].width, h.images[NVR_DLSS_IMAGE_MOTION].height,
+					h.fgOutputs[0].image, h.fgOutputs[0].format,
+					fp.mvecWidth, fp.mvecHeight,
+					fp, fgDtMs, resetFsr, fsrWhy);
+				if (fgRan) {
+					fgUsedBackend = NVR_FG_BACKEND_FSR31;
+					fgInterpCount = resetFsr ? 0u : 1u;
+				} else {
+					h.fsrFgFailed = true;
+					Status("FSR 3.1.4 FG failed: %s", fsrWhy.c_str());
+#ifndef NVR_DLSS_NO_SDK
+					const bool anyLeft = (h.mode == NVR_DLSS_MODE_DLSS) && h.fgAvailable && !h.fgFailed;
+#else
+					const bool anyLeft = false;
+#endif
+					if (!anyLeft) {
+						MemoryBarrier();
+						g_shared->fgAvailable = 0;
+						if (g_statusEvent) SetEvent(g_statusEvent);
+					}
+				}
+			}
+			if (fgRan) {
+				h.lastFgBackend = fgUsedBackend;
+				const uint32_t capBits = g_shared->fgCapabilities & 0xFFu;
+				g_shared->fgCapabilities = capBits | ((fgUsedBackend & 0xFFu) << 8);
+			} else {
+				RecordFgCopyFallback(h, cmd, fp.multiFrameCount);
+			}
 			// Protocol 8: batched blit into DCC-compressed BGRA8 5x4 bundle ring (keeps NVIDIA DCC active -> faster FG + faster DMA copy!).
 			if ((use.flags & NVR_DLSS_FRAME_FG_PRESENT) != 0 && h.fgPresenter.imagesReady) {
-				const uint32_t maxSup = std::min(std::max(h.fgMultiFrameMax, 1u), (uint32_t)NVR_DLSS_FG_MAX_OUTPUTS);
-				const uint32_t interpCnt = (fgRan && fp.reset == 0) ? std::clamp(fp.multiFrameCount ? fp.multiFrameCount : 1u, 1u, maxSup) : 0u;
+				const uint32_t interpCnt = fgRan ? fgInterpCount : 0u;
 				VkImage interpImgs[NVR_DLSS_FG_MAX_OUTPUTS] = {};
 				for (uint32_t i = 0; i < interpCnt; ++i) interpImgs[i] = h.fgOutputs[i].image;
+				const bool resetBundle = (interpCnt == 0u);
 				fgBundleSlot = NvrFgPresenter::RecordBundleCopy(h.fgPresenter, cmd, interpImgs, interpCnt,
-					h.fgBackbuffer.image, h.fgBackbuffer.width, h.fgBackbuffer.height, fp.reset != 0 || !fgRan);
-				fgBundleCount = (fp.reset != 0 || !fgRan) ? 1u : (interpCnt + 1u);
+					h.fgBackbuffer.image, h.fgBackbuffer.width, h.fgBackbuffer.height, resetBundle);
+				fgBundleCount = resetBundle ? 1u : (interpCnt + 1u);
 				fgPublishBundle = true;
 			}
 		} else if (latewarpFrame) {
@@ -2732,11 +2831,16 @@ namespace {
 		}
 		if (fgRan) {
 			g_shared->fgEvaluated++;
-			if (!h.loggedFirstFg) {
+			if (fgUsedBackend == NVR_FG_BACKEND_DLSSG && !h.loggedFirstFg) {
 				h.loggedFirstFg = true;
 				const NvrDlssFgParams& fp = g_shared->fgParams[frame % NVR_DLSS_FRAME_RING];
 				Log("first DLSS 4 Frame Generation frame evaluated: %llu (hudless=%s, multiFrameCount=%u)", (unsigned long long)frame,
 					(use.flags & NVR_DLSS_FRAME_FG_HUDLESS) ? "on" : "off", fp.multiFrameCount);
+			} else if (fgUsedBackend == NVR_FG_BACKEND_FSR31 && !h.loggedFirstFsrFg) {
+				h.loggedFirstFsrFg = true;
+				Log("first AMD FSR 3.1.4 Frame Generation frame evaluated: %llu (hudless=%s, 2x, provider=%s)", (unsigned long long)frame,
+					(use.flags & NVR_DLSS_FRAME_FG_HUDLESS) ? "on" : "off",
+					h.fsrFg.providerVersion.empty() ? "unknown" : h.fsrFg.providerVersion.c_str());
 			}
 		}
 		// UNOFFICIAL 2026-11-01 protocol 3: a DLSS SR frame given the bias mask, or a pass-through frame that had it (imported and copied:
@@ -2753,13 +2857,13 @@ namespace {
 		// UNOFFICIAL 2026-12-23 (Refrain 2): prepare next frame's command buffer slot now (idle time while GPU executes this frame)
 		// so the next frameEvent wakeup skips vkWaitSemaphores / vkGetQueryPoolResults / vkResetCommandBuffer / vkBeginCommandBuffer.
 		PrepareSlot(h, (uint32_t)((frame + 1) % kCmdRing), parent);
-		const char* const work = fgFrame ? (fgRan ? "DLSS 4 Frame Generation" : "Frame Generation copy fallback") :
+		const char* const work = fgFrame ? (fgRan ? (fgUsedBackend == NVR_FG_BACKEND_FSR31 ? "AMD FSR 3.1.4 Frame Generation" : "DLSS 4 Frame Generation") : "Frame Generation copy fallback") :
 			latewarpFrame ? (latewarpRan ? "Reflex 2 Frame Warp" : "Frame Warp copy fallback") :
 			rrRan ? (h.mode == NVR_DLSS_MODE_DLSS ? "DLSS Ray Reconstruction" : "pass-through RR") : dlssRan ? "DLSS" : "pass-through";
 		if (!h.loggedFirst) {
 			h.loggedFirst = true;
 			const uint32_t outW = fgFrame ? h.fgBackbuffer.width : (latewarpFrame ? h.latewarpOutput.width : h.images[NVR_DLSS_IMAGE_OUTPUT].width);
-			const uint32_t outH = latewarpFrame ? h.latewarpOutput.height : h.images[NVR_DLSS_IMAGE_OUTPUT].height;
+			const uint32_t outH = fgFrame ? h.fgBackbuffer.height : (latewarpFrame ? h.latewarpOutput.height : h.images[NVR_DLSS_IMAGE_OUTPUT].height);
 			Log("first frame %llu submitted (%s, render %ux%u -> %ux%u, %s, %s)", (unsigned long long)frame, work,
 				use.renderWidth, use.renderHeight, outW, outH, use.hdr ? "HDR" : "LDR",
 				exact ? "inputs copied at the render size" : "inputs read in place");
@@ -2851,23 +2955,33 @@ namespace {
 		Helper h;
 		QueryPerformanceFrequency(&h.qpcFreq);
 		h.mode = shared->mode;
-		const char* modeName = h.mode == NVR_DLSS_MODE_DLSS ? "DLSS" : (h.mode == NVR_DLSS_MODE_LATEWARP_ONLY ? "FrameWarp-only" : "pass-through test");
+		const char* modeName = h.mode == NVR_DLSS_MODE_DLSS ? "DLSS" :
+			(h.mode == NVR_DLSS_MODE_LATEWARP_ONLY ? "FrameWarp-only" :
+			(h.mode == NVR_DLSS_MODE_FG_ONLY ? "FSR 3.1.4 FrameGen-only" : "pass-through test"));
 		Log("mode: %s, display %ux%u, inputs %ux%u", modeName, shared->displayWidth,
 			shared->displayHeight, shared->inputWidth, shared->inputHeight);
 		auto fail = [&](const char* why) { if (why) Status("%s", why); SetState(NVR_DLSS_STATE_FAILED); return 3; };
-		if (shared->vendorId != kNvidiaVendor) return fail("not an NVIDIA GPU: the helper runs on NVIDIA GPUs only (NVIDIA's DLSS SDK licence)");
+		if (h.mode != NVR_DLSS_MODE_FG_ONLY && shared->vendorId != kNvidiaVendor)
+			return fail("not an NVIDIA GPU: NVIDIA DLSS/NGX runs on NVIDIA GPUs only");
 		// UNOFFICIAL 2026-10-30 protocol 2: four images, or eight (the RR guides) only together with NVR_DLSS_FEATURE_RR.
 		// UNOFFICIAL 2026-12-16 protocol 4: NVR_DLSS_MODE_LATEWARP_ONLY uses imageCount = 0 with NVR_DLSS_FEATURE_LATEWARP.
+		// UNOFFICIAL 2026-12-27: NVR_DLSS_MODE_FG_ONLY uses depth + motion (imageCount = 3, handles on DEPTH & MOTION) with NVR_DLSS_FEATURE_FG.
 		shared->rrAvailable = 0;
 		shared->latewarpAvailable = 0;
 		shared->fgAvailable = 0;
 		shared->fgMultiFrameMax = 0;
+		shared->fgCapabilities = 0;
 		h.imageCount = shared->imageCount;
 		h.latewarpWanted = (shared->features & NVR_DLSS_FEATURE_LATEWARP) != 0;
-		h.fgWanted = (shared->features & NVR_DLSS_FEATURE_FG) != 0 && h.mode == NVR_DLSS_MODE_DLSS;
+		h.fgWanted = (shared->features & NVR_DLSS_FEATURE_FG) != 0 &&
+			(h.mode == NVR_DLSS_MODE_DLSS || h.mode == NVR_DLSS_MODE_FG_ONLY);
 		if (h.mode == NVR_DLSS_MODE_LATEWARP_ONLY) {
 			if (!h.latewarpWanted) return fail("Latewarp-only mode requested without NVR_DLSS_FEATURE_LATEWARP");
 			if (h.imageCount != 0) return fail("Latewarp-only mode expects imageCount == 0");
+		}
+		else if (h.mode == NVR_DLSS_MODE_FG_ONLY) {
+			if (!h.fgWanted) return fail("FG-only mode requested without NVR_DLSS_FEATURE_FG");
+			if (h.imageCount < 3 || h.imageCount > NVR_DLSS_IMAGE_COUNT) return fail("FG-only mode expects depth and motion images");
 		}
 		else if (h.imageCount != NVR_DLSS_IMAGE_COUNT_SR && h.imageCount != NVR_DLSS_IMAGE_COUNT) {
 			char why[160];
@@ -2881,21 +2995,25 @@ namespace {
 		if (rrFeature && !h.rrWanted) Log("NVR wants Ray Reconstruction but made no RR guide images: no Ray Reconstruction (DLSS SR as before)");
 		if (h.rrWanted) Log("Ray Reconstruction wanted: %u images (the colour, depth, motion and output, plus %u RR guides)", h.imageCount, kGuideCount);
 		if (h.latewarpWanted) Log("Reflex 2 Frame Warp wanted (%ux%u)", shared->displayWidth, shared->displayHeight);
-		if (h.fgWanted) Log("DLSS 4 Frame Generation (DLSS-G) wanted (%ux%u)", shared->displayWidth, shared->displayHeight);
-		// (RR's, Latewarp's & FG's extensions only for real NGX runs: the pass-through test needs no NGX.)
+		if (h.fgWanted) Log("Frame Generation wanted (%ux%u, mode=%s)", shared->displayWidth, shared->displayHeight, modeName);
+		// (RR's, Latewarp's & FG's extensions only for real NGX runs: pass-through and FG-only need no NGX.)
 		const bool wantNgx = (h.mode == NVR_DLSS_MODE_DLSS || h.mode == NVR_DLSS_MODE_LATEWARP_ONLY);
 		if (!CreateVulkanDevice(h.vk, shared->deviceLuid, shared->deviceLuidValid != 0, shared->deviceUuid, wantNgx,
-			h.rrWanted && h.mode == NVR_DLSS_MODE_DLSS, h.latewarpWanted && wantNgx, h.fgWanted && wantNgx)) return fail(nullptr);
+			h.rrWanted && h.mode == NVR_DLSS_MODE_DLSS, h.latewarpWanted && wantNgx, h.fgWanted)) return fail(nullptr);
 		if (memcmp(h.vk.ids.driverUUID, shared->driverUuid, VK_UUID_SIZE))
 			return fail("the helper's Vulkan driver is not the game's (driver UUIDs differ): images cannot be shared");
-		for (uint32_t i = 0; i < h.imageCount; i++)
+		for (uint32_t i = 0; i < h.imageCount; i++) {
+			if (h.mode == NVR_DLSS_MODE_FG_ONLY && shared->images[i].handle == 0) continue;
 			if (!ImportImage(h.vk, shared->images[i], kImageNames[i], h.images[i])) return fail(nullptr);
+		}
+		if (h.mode == NVR_DLSS_MODE_FG_ONLY && (!h.images[NVR_DLSS_IMAGE_DEPTH].image || !h.images[NVR_DLSS_IMAGE_MOTION].image))
+			return fail("FG-only mode missing shared depth or motion image");
 		// UNOFFICIAL 2026-11-01 protocol 3: the bias current colour mask ([Shaders.TAA.DLSS] WeaponMask), when NVR made it
 		if (shared->features & NVR_DLSS_FEATURE_BIAS_MASK) {
 			if (!ImportImage(h.vk, shared->biasMask, "bias mask", h.biasMask)) return fail(nullptr);
 			h.hasBiasMask = true;
 		}
-		else if (h.mode != NVR_DLSS_MODE_LATEWARP_ONLY) Log("no bias current colour mask from NVR (WeaponMask 0, or its pass could not be made): DLSS SR gets none");
+		else if (h.mode != NVR_DLSS_MODE_LATEWARP_ONLY && h.mode != NVR_DLSS_MODE_FG_ONLY) Log("no bias current colour mask from NVR (WeaponMask 0, or its pass could not be made): DLSS SR gets none");
 		// UNOFFICIAL 2026-12-16 protocol 4: Reflex 2 Frame Warp shared images (color, output, optional 1st-person mask)
 		if (h.latewarpWanted) {
 			if (!ImportImage(h.vk, shared->latewarpColor, "latewarp color", h.latewarpColor) ||
@@ -2904,17 +3022,19 @@ namespace {
 				if (!ImportImage(h.vk, shared->latewarpMask, "latewarp mask", h.latewarpMask)) return fail(nullptr);
 			}
 		}
-		// UNOFFICIAL 2026-12-26 protocol 6: DLSS 4 Frame Generation shared images (backbuffer, optional hudless, 3 interp outputs)
+		// UNOFFICIAL 2026-12-26 protocol 6: Frame Generation shared images (backbuffer, optional hudless, 1..3 interp outputs)
 		if (h.fgWanted) {
 			if (!ImportImage(h.vk, shared->fgBackbuffer, "fg backbuffer", h.fgBackbuffer)) return fail(nullptr);
 			if (shared->fgHudless.handle) {
 				if (!ImportImage(h.vk, shared->fgHudless, "fg hudless", h.fgHudless)) return fail(nullptr);
 			}
 			for (uint32_t i = 0; i < NVR_DLSS_FG_MAX_OUTPUTS; ++i) {
+				if (shared->fgOutputs[i].handle == 0) continue;
 				char nm[32];
 				snprintf(nm, sizeof(nm), "fg output %u", i);
 				if (!ImportImage(h.vk, shared->fgOutputs[i], nm, h.fgOutputs[i])) return fail(nullptr);
 			}
+			if (!h.fgOutputs[0].image) return fail("Frame Generation missing fgOutputs[0]");
 		}
 		if (!ImportTimeline(h.vk, shared->semInputsReady, "inputs-ready", h.inputsReady) ||
 			!ImportTimeline(h.vk, shared->semOutputReady, "output-ready", h.outputReady)) return fail(nullptr);
@@ -2949,9 +3069,35 @@ namespace {
 		if (wantNgx) return fail("NGX: this helper was built without NVIDIA's DLSS SDK (pass-through test only)");
 		Status("NGX: not built in (pass-through test only)");
 #endif
+		// UNOFFICIAL 2026-12-27: AMD FidelityFX FSR 3.1.4 Frame Generation (all Vulkan 1.2 GPUs, standalone mode).
+		if (h.fgWanted) {
+			std::string fsrWhy;
+			if (NvrFsrFg::Init(h.fsrFg, g_exeDir, Log, fsrWhy)) {
+				h.fsrFgAvailable = true;
+				Log("FSR 3.1.4 FG: amd_fidelityfx_vk.dll loaded and ready (2x Frame Generation on any Vulkan 1.2 GPU)");
+			} else {
+				h.fsrFgAvailable = false;
+				Log("FSR 3.1.4 FG: not available (%s)", fsrWhy.c_str());
+			}
+			uint32_t caps = 0;
+#ifndef NVR_DLSS_NO_SDK
+			if (h.fgAvailable) caps |= NVR_FG_CAP_DLSSG;
+#endif
+			if (h.fsrFgAvailable) caps |= NVR_FG_CAP_FSR31;
+			shared->fgCapabilities = caps;
+			shared->fgAvailable = (caps != 0) ? 1u : 0u;
+#ifndef NVR_DLSS_NO_SDK
+			shared->fgMultiFrameMax = h.fgAvailable ? h.fgMultiFrameMax : (h.fsrFgAvailable ? 1u : 0u);
+#else
+			shared->fgMultiFrameMax = h.fsrFgAvailable ? 1u : 0u;
+#endif
+			if (h.mode == NVR_DLSS_MODE_FG_ONLY && !h.fsrFgAvailable) {
+				return fail(fsrWhy.empty() ? "FSR 3.1.4 Frame Generation not available" : fsrWhy.c_str());
+			}
+		}
 		// UNOFFICIAL 2026-10-30 the pass-through test takes RR frames on any NVIDIA GPU (no NGX: the stretch plus the guide thumbnails).
 		if (h.mode == NVR_DLSS_MODE_PASSTHROUGH && h.rrWanted) shared->rrAvailable = 1;
-		char extraNote[128] = "";
+		char extraNote[256] = "";
 		if (h.rrWanted && h.latewarpWanted)
 			snprintf(extraNote, sizeof(extraNote), ", Ray Reconstruction %s, Frame Warp %s",
 				shared->rrAvailable ? "available" : "not available", shared->latewarpAvailable ? "available" : "not available");
@@ -2959,6 +3105,15 @@ namespace {
 			snprintf(extraNote, sizeof(extraNote), ", Ray Reconstruction %s", shared->rrAvailable ? "available" : "not available");
 		else if (h.latewarpWanted)
 			snprintf(extraNote, sizeof(extraNote), ", Frame Warp %s", shared->latewarpAvailable ? "available" : "not available");
+		if (h.fgWanted) {
+			const uint32_t caps = shared->fgCapabilities;
+			const char* fgDesc = ((caps & NVR_FG_CAP_DLSSG) && (caps & NVR_FG_CAP_FSR31)) ? "DLSS-G + FSR 3.1.4" :
+				(caps & NVR_FG_CAP_DLSSG) ? "DLSS-G" :
+				(caps & NVR_FG_CAP_FSR31) ? "FSR 3.1.4" : "none";
+			char fgBuf[96];
+			snprintf(fgBuf, sizeof(fgBuf), ", FrameGen [%s]", fgDesc);
+			strncat_s(extraNote, sizeof(extraNote), fgBuf, _TRUNCATE);
+		}
 		if (h.latewarpWanted && shared->latewarpAvailable) StartRawMouseSink(h);
 		if (h.fgWanted && shared->fgAvailable && h.fgBackbuffer.width && h.fgBackbuffer.height) {
 			h.fgPresenter.instance = h.vk.instance;
@@ -3226,6 +3381,23 @@ namespace {
 		Log("probe: Ray Reconstruction not built in; nvngx_dlssd.dll: %s; nvngx_latewarp.dll: %s; nvngx_dlssg.dll: %s",
 			dlssdHere ? "yes" : "no", latewarpHere ? "yes" : "no", dlssgHere ? "yes" : "no");
 #endif
+		// UNOFFICIAL 2026-12-27: Live AMD FSR 3.1.4 Frame Generation context create/destroy self-test.
+		{
+			std::string fsrWhy;
+			const bool fsrDll = FileNextToHelper(L"amd_fidelityfx_vk.dll");
+			bool fsrOk = NvrFsrFg::Init(h.fsrFg, g_exeDir, Log, fsrWhy);
+			if (fsrOk) {
+				fsrOk = NvrFsrFg::EnsureContext(h.fsrFg, h.vk.instance, h.vk.device, h.vk.physical,
+					1920, 1080, 1920, 1080, VK_FORMAT_B8G8R8A8_UNORM, VK_FORMAT_B8G8R8A8_UNORM, fsrWhy);
+				if (fsrOk) NvrFsrFg::DestroyContext(h.fsrFg, h.vk.device);
+			}
+			Log("probe: AMD FSR 3.1.4 Frame Generation (FidelityFX Vulkan) %s%s%s (provider=%s); amd_fidelityfx_vk.dll next to the helper: %s",
+				fsrOk ? "AVAILABLE" : "not available",
+				fsrOk ? "" : ": ", fsrOk ? "" : fsrWhy.c_str(),
+				h.fsrFg.providerVersion.empty() ? "n/a" : h.fsrFg.providerVersion.c_str(),
+				fsrDll ? "yes" : "no");
+			NvrFsrFg::Shutdown(h.fsrFg, h.vk.device);
+		}
 		{
 			// UNOFFICIAL 2026-11-15 (DLSS-RR-MODEL.md): what [Shaders.TAA.DLSS] RRPreset 4 (auto) and 3 would send on this GPU and driver
 			std::string why;

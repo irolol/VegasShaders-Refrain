@@ -42,7 +42,19 @@ enum NvrDlssMode : uint32_t {
 	NVR_DLSS_MODE_DLSS          = 0,   // NVIDIA DLSS (needs an RTX GPU and nvngx_dlss.dll next to the helper)
 	NVR_DLSS_MODE_PASSTHROUGH   = 1,   // test: the colour input stretched to the output plus a frame marker (any NVIDIA GPU)
 	NVR_DLSS_MODE_LATEWARP_ONLY = 2,   // UNOFFICIAL 2026-12-16 protocol 4: Reflex 2 Frame Warp alone when DLSS upscaling is off
+	NVR_DLSS_MODE_FG_ONLY       = 3,   // UNOFFICIAL 2026-12-27: standalone AMD FSR 3.1.4 Frame Generation (any Vulkan GPU: RTX 20/30, GTX, AMD, Intel)
 };
+
+// UNOFFICIAL 2026-12-27: Frame Generation backend selector ([Shaders.TAA.FrameGen] Backend).
+enum NvrFgBackend : uint32_t {
+	NVR_FG_BACKEND_AUTO  = 0,          // DLSS 4 FG (RTX 40/50) -> automatic fallback to AMD FSR 3.1.4 FG (RTX 30/20, GTX, AMD, Intel)
+	NVR_FG_BACKEND_DLSSG = 1,          // Force NVIDIA DLSS 4 FG (RTX 40/50 only)
+	NVR_FG_BACKEND_FSR31 = 2,          // Force AMD FidelityFX FSR 3.1.4 FG (2x, any Vulkan 1.2 GPU)
+};
+
+// NvrDlssShared::fgCapabilities bitmask
+#define NVR_FG_CAP_DLSSG 1u
+#define NVR_FG_CAP_FSR31 2u
 
 enum NvrDlssState : uint32_t {
 	NVR_DLSS_STATE_STARTING = 0,
@@ -151,7 +163,7 @@ struct NvrDlssFgParams {
 	uint32_t	mvecWidth;           // active render width inside images[DEPTH] and images[MOTION]
 	uint32_t	mvecHeight;          // active render height inside images[DEPTH] and images[MOTION]
 	uint32_t	menuDetection;       // 1 = let DLSS-G detect fullscreen menus automatically
-	uint32_t	pad0;
+	uint32_t	fgBackend;           // NvrFgBackend (0=Auto, 1=DLSS-G, 2=FSR 3.1.4)
 	uint64_t	backbufferFrameId;   // monotonic counter per real presented frame (required by DLSS-G)
 	float		cameraPos[3];
 	float		cameraNear;
@@ -249,7 +261,7 @@ struct NvrDlssShared {
 	volatile uint32_t	fgGpuUsLast;         // DLSS-G GPU pass time, microseconds
 	volatile uint32_t	fgGpuUsAvg;          // average of the last 64 DLSS-G passes
 	volatile uint32_t	fgLastDisabled;      // 1: DLSS-G's OutputDisableInterpolation flagged menu/cut on the last completed FG frame
-	volatile uint32_t	fgPad;
+	volatile uint32_t	fgCapabilities;      // NVR_FG_CAP_DLSSG | NVR_FG_CAP_FSR31 | ((activeBackend & 0xFF) << 8)
 	// ---- protocol 7 (2026-12-26): 64-bit independent DXGI 1.5 flip-metering presenter
 	volatile uint64_t	fgTargetHwnd;        // NVR -> helper: FalloutNV game window HWND (zero-extended)
 	volatile uint64_t	fgHostHwnd;          // NVR -> helper: FalloutNV-owned foreground-PID overlay HWND for pm=2 G-SYNC (0 = helper creates its own)
