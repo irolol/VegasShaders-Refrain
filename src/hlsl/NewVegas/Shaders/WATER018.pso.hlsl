@@ -54,8 +54,9 @@ PS_OUTPUT main(PS_INPUT pa, float2 pixel_pos : VPOS) {
     float flat_dist = length(eye_vector.xy);              // surface distance to eye
     float eye_range = length(eye_vector);                    // depth distance to eye
 
-	// UNOFFICIAL placed-water fog: no sun fog at night, as the world water (WATER017)
-	float is_day_time = smoothstep(0, 0.5, TESR_SunAmount.x);
+	// UNOFFICIAL placed-water fog: no sun fog at night or indoors (TESR_PlacedWaterShorelineParams.y = isExterior)
+	float is_ext = TESR_PlacedWaterShorelineParams.y;
+	float is_day_time = smoothstep(0, 0.5, TESR_SunAmount.x) * is_ext;
 	float sun_luma = luma(lin_sun_color) * is_day_time;
 	float placed_water_refraction_modifier = TESR_PlacedWaterSettings.w;		// reduce refraction because of the way placed depth is encoded
 	float placed_water_depth_modifier = 0.2;			// reduce depth value for fog because of the way placed depth is encoded
@@ -95,8 +96,9 @@ PS_OUTPUT main(PS_INPUT pa, float2 pixel_pos : VPOS) {
     // has depth (vanilla multiplies its haze by this same depthFog). Where the depth map is empty - a narrow well, a small
     // trough - the game shows the bottom; NVR painted the haze over it (a flat opaque green puddle).
     pix = lerp(refr_c, pix, depth_fog);
-    pix = getFresnel(surface_normal, eye_direction, lin_horizon_color, TESR_PlacedWaveParams.w, pix);
-    pix = getSpecular(surface_normal, TESR_SunDirection.xyz, eye_direction, lin_sun_color.rgb, pix);
+    float4 placed_refl = lerp(linearize(FogColor) * 0.20, lin_horizon_color, is_ext);
+    pix = getFresnel(surface_normal, eye_direction, placed_refl, TESR_PlacedWaveParams.w, pix);
+    pix = getSpecular(surface_normal, TESR_SunDirection.xyz, eye_direction, lin_sun_color.rgb * is_ext, pix);
     pix.rgb += getWaterGlints(pa, surface_normal, TESR_SunDirection.xyz, eye_direction, lin_sun_color.rgb, is_day_time);
 
     pix = delinearize(pix); //delinearise

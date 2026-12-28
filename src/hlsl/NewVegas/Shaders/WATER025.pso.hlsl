@@ -61,7 +61,7 @@ PS_OUTPUT main(PS_INPUT pa, float2 pixel_pos : VPOS) {
 	float3 posn = pa.WorldPosition.xyz;             // world position
 
 	float3 light_dir = normalize(float3(0.2, 0.2, 1));
-	float sun_luma = 0.3;
+	float sun_luma = 0.06;
 	float interior_refraction_modifier = TESR_WaterSettings.w;		// reduce refraction because of the way interior depth is encoded
 	float interior_depth_modifier = 0.5;			// reduce depth value for fog because of the way interior depth is encoded
 
@@ -92,7 +92,8 @@ PS_OUTPUT main(PS_INPUT pa, float2 pixel_pos : VPOS) {
     pix = getLightTravel(refracted_depth, lin_shallow_color, lin_deep_color, 0.5, TESR_WaterSettings, pix);
     pix = getTurbidityFog(refracted_depth, lin_shallow_color, TESR_WaterVolume, sun_luma, pix);
     //color = getDiffuse(surfaceNormal, lightDir, eyeDirection, distance, linFogColor, color);
-    float4 refl_c = getRTWaterReflection(pa, surface_normal, eye_direction, refraction_coeff * interior_refraction_modifier, lin_fog_color, lin_fog_color);
+    float4 int_refl_fallback = lin_fog_color * 0.20;
+    float4 refl_c = getRTWaterReflection(pa, surface_normal, eye_direction, refraction_coeff * interior_refraction_modifier, int_refl_fallback, int_refl_fallback);
     pix = getFresnel(surface_normal, eye_direction, refl_c, TESR_WaveParams.w, pix);
 
 	for (int k= 0; k< 12; k++){

@@ -1460,9 +1460,10 @@ static void ReprojectToFrame(D3DXMATRIX& out, const D3DXMATRIX& view, const D3DX
 
 void ReflectionsEffect::UpdateWaterConstants() {
 	const UINT now = TheFrameRateManager->FrameNumber;
-	const bool waterOn = Settings.WaterReflect || Settings.RtWater;
+	const bool waterShaderOn = TheShaderManager->Shaders.Water && TheShaderManager->Shaders.Water->Enabled;
+	const bool waterOn = waterShaderOn && (Settings.WaterReflect || Settings.RtWater);
 	const bool rtWater = waterOn && RtWanted();
-	const bool ssrWater = Settings.WaterReflect && NonRtWeaponActive();
+	const bool ssrWater = waterShaderOn && Settings.WaterReflect && NonRtWeaponActive();
 	bool valid = Enabled && (rtWater || ssrWater) && rtWaterFrame != 0 && rtWaterFrame + 1 == now &&
 		!TheShaderManager->GameState.isUnderwater && !TheShaderManager->GameState.isCameraCut;
 	const D3DXVECTOR4 camPos = TheRenderManager->CameraPosition;

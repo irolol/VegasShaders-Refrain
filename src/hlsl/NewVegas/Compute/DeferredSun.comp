@@ -1465,9 +1465,9 @@ void main() {
             }
             if (HasFlag(kFlagSSShadows) && dot(N, L) >= 0.0) {
                 const float sss = texelFetch(t_sssMask, px, 0).r;
-                // UNOFFICIAL 2026-12-27: Bend SSS at ShadowContrast 4.0 casts hard black brow/cheek masks across sunlit NPC faces;
-                // keep soft skin crevice grounding without blacking out eye sockets and lower faces.
-                const float sssEff = skinPx ? mix(1.0, sss, 0.35) : sss;
+                // UNOFFICIAL 2026-12-27: Bend SSS at ShadowContrast 4.0 casts hard black brow/cheek/chin masks across sunlit NPC faces;
+                // keep only very gentle skin crevice grounding so helmet shadows don't black out eye sockets and chin dimples.
+                const float sssEff = skinPx ? mix(1.0, sss, 0.15) : sss;
                 const float sssFade = max(saturate(cb.shadowFade.x), 1.0 - smoothstep(0.06, 0.18, cb.smoothedSunDir.z));
                 shadow *= mix(sssEff, 1.0, sssFade);
             }
