@@ -7304,12 +7304,105 @@ namespace SandstormGlass {
 		return true;
 	}
 
+	// UNOFFICIAL 2026-12-28: Classify see-through glass draws into GlassMask RGBA channels:
+	//   r = strength weight (0..1), g = min roughness floor, b = curved clutter flag, a = polish/Fresnel boost.
+	// Distinguishes dusty/boarded interior windows (subtle dielectric sheen) from crisp display/poster/Vigor Tester
+	// glass and small curved clutter glass (bottles/cups/jars that need stable motion denoising without chrome F0).
+	static void ClassifyGlassDraw(float outRgba[4]) {
+		outRgba[0] = 0.90f; outRgba[1] = 0.00f; outRgba[2] = 0.0f; outRgba[3] = 0.75f;
+		void* pass = *(void**)0x011F91E0;
+		const NiGeometry* geometry = pass ? *(const NiGeometry**)pass : nullptr;
+		if (!geometry) return;
+		const NiShadeProperty* shade = (const NiShadeProperty*)const_cast<NiGeometry*>(geometry)->GetProperty(NiProperty::kType_Shade);
+		const BSShaderProperty* bss = (const BSShaderProperty*)shade;
+		const NiSourceTexture* diffuse = nullptr;
+		const char* dPath = nullptr;
+		if (bss && const_cast<BSShaderProperty*>(bss)->IsLightingProperty()) {
+			const auto* lighting = reinterpret_cast<const BSShaderPPLightingProperty*>(bss);
+			diffuse = lighting->ppTextures[0] ? lighting->ppTextures[0][0] : nullptr;
+			dPath = diffuse ? diffuse->ddsPath1 : nullptr;
+		}
+		const bool isInterior = !TheShaderManager->GameState.isExterior;
+		const char* gName = geometry->m_pcName;
+
+		struct GlassClassSlot {
+			const NiGeometry* geo;
+			const char* gName;
+			const NiSourceTexture* diff;
+			const char* dPath;
+			UInt8 isInterior;
+			UInt8 valid;
+			float rgba[4];
+		};
+		static GlassClassSlot sCache[1024] = {};
+		const UInt32 h = (UInt32)((((uintptr_t)geometry >> 4) ^ ((uintptr_t)diffuse >> 3) ^ (isInterior ? 0x5Au : 0u)) * 2654435761u) >> 22;
+		GlassClassSlot& slot = sCache[h];
+		if (slot.valid && slot.geo == geometry && slot.gName == gName && slot.diff == diffuse && slot.dPath == dPath && slot.isInterior == (UInt8)isInterior) {
+			memcpy(outRgba, slot.rgba, sizeof(slot.rgba));
+			return;
+		}
+
+		// Collect up to 3 ancestor node names (many FNV NIFs name the shape "Glass:0" under a descriptive parent node)
+		const char* names[5] = { gName, dPath, nullptr, nullptr, nullptr };
+		int nNames = 2;
+		const NiNode* parent = geometry->m_parent;
+		for (int depth = 0; parent && depth < 3 && nNames < 5; ++depth, parent = parent->m_parent) {
+			if (parent->m_pcName && parent->m_pcName[0]) names[nNames++] = parent->m_pcName;
+		}
+		auto hasAny = [&](std::initializer_list<const char*> tokens) -> bool {
+			for (int i = 0; i < nNames; ++i) {
+				if (!names[i] || !names[i][0]) continue;
+				for (const char* tok : tokens) {
+					if (BlendedLayerFix::ContainsInsensitive(names[i], tok)) return true;
+				}
+			}
+			return false;
+		};
+
+		// 1. Small curved clutter glass (bottles, cups, jars, lanterns, bulbs): natural translucent glass, motion-stable
+		if (hasAny({
+			"bottle", "nuka", "sunset", "whiskey", "vodka", "scotch", "wine", "beer", "liquor", "tequila", "absinthe", "rum",
+			"cup", "mug", "jar", "pitcher", "beaker", "flask", "vial", "testtube", "decanter", "drinkingglass", "shotglass",
+			"glassware", "milk", "soda", "chem", "stim", "radaway", "radx", "lantern", "lightbulb", "bulb", "lampglobe",
+			"clutter\\drink", "clutter\\bottles", "clutter\\kitchen", "clutter\\science"
+		})) {
+			outRgba[0] = 0.70f; outRgba[1] = 0.07f; outRgba[2] = 1.0f; outRgba[3] = 0.30f;
+		}
+		// 2. Clean display / framed poster / Vigor Tester / terminal / machine / mirror glass: always crisp & glossy
+		else if (hasAny({
+			"poster", "painting", "picture", "frame", "vigor", "tester", "vitomatic", "display", "case", "cabinet",
+			"jukebox", "terminal", "monitor", "screen", "television", "clock", "gauge", "dial", "meter", "mirror",
+			"vending", "machine", "slot", "arcade", "aquarium", "trophy", "neon", "sign", "showcase", "storefront", "shop"
+		})) {
+			outRgba[0] = 1.00f; outRgba[1] = 0.00f; outRgba[2] = 0.0f; outRgba[3] = 1.00f;
+		}
+		// 3. Interior building windows (grimy, cracked, boarded panes like Doc Mitchell's house): subtle dusty dielectric sheen
+		else if (isInterior && (
+			(bss && (bss->ulFlags[0] & (1u << BSSP_WINDOW_ENVIRONMENT_MAPPING)) != 0) ||
+			hasAny({
+				"window", "win_", "_win", "win0", "win1", "win2", "win3", "pane", "shatter", "cracked", "board",
+				"grime", "dirty", "frosted", "skylight", "architecture\\", "interiors\\", "goodsprings", "shack",
+				"house", "home", "saloon", "hotel", "motel", "bldg", "building", "ranch", "farm", "barn", "siding"
+			})
+		)) {
+			outRgba[0] = 0.28f; outRgba[1] = 0.12f; outRgba[2] = 0.0f; outRgba[3] = 0.00f;
+		}
+
+		slot.geo = geometry; slot.gName = gName; slot.diff = diffuse; slot.dPath = dPath;
+		slot.isInterior = (UInt8)isInterior; slot.valid = 1u;
+		memcpy(slot.rgba, outRgba, sizeof(slot.rgba));
+	}
+
 	static HRESULT STDMETHODCALLTYPE DrawHook(IDirect3DDevice9* Device, D3DPRIMITIVETYPE Type, INT Base, UINT MinIndex, UINT Vertices, UINT Start, UINT Count) {
 		// UNOFFICIAL 2026-10-29 GlassMask (core/GlassMask.h): no storm hiding glass depth, glass reflections on: the see-through draw as
-		// the game does it, then once more into the glass mask.
+		// the game does it, then once more into the glass mask with per-object glass rules encoded in RGBA.
 		if (InBlendedStage && !HideDepth && GlassOn && IsSeeThroughPass(Device, true)) {
 			const HRESULT result = Next(Device, Type, Base, MinIndex, Vertices, Start, Count);
-			if (SUCCEEDED(result)) GlassMask::Redraw(Device, [&]() { return Next(Device, Type, Base, MinIndex, Vertices, Start, Count); });
+			if (SUCCEEDED(result)) {
+				float glassRgba[4];
+				ClassifyGlassDraw(glassRgba);
+				GlassMask::Redraw(Device, glassRgba, [&]() { return Next(Device, Type, Base, MinIndex, Vertices, Start, Count); });
+			}
 			return result;
 		}
 		if (InBlendedStage && HideDepth && IsSeeThroughPass(Device)) {

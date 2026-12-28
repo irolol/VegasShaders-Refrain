@@ -52,7 +52,7 @@ void main() {
         return;
     }
     if (GBufferOn && !FilmOn && cb.wetFx.x < 0.5 && Wetness <= 0.001 && !PuddlesOn &&
-        DryReflect <= 0.001 && (cb.material.w <= 0.0 || textureLod(sampler2D(t_glass, POINT_S), pixelUV, 0.0).r <= 0.5) && !IsWeapon(pixelUV)) {
+        DryReflect <= 0.001 && (cb.material.w <= 0.0 || textureLod(sampler2D(t_glass, POINT_S), pixelUV, 0.0).r <= 0.02) && !IsWeapon(pixelUV)) {
         const float waterH = abs(cb.cameraPosition.z + toWorld(pixelUV).z * depth - cb.waterSettings.x);
         if (!WaterRtOn || waterH >= max(3.0, depth * 0.004)) {
             if (depth >= DrawDistance) {

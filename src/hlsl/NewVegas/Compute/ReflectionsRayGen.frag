@@ -23,13 +23,13 @@ void main() {
     float roughness;
     float amount = Reflectivity(pixelUV, depth, N, roughness);
     if (amount <= 0.0) { o_color = vec4(0.0); o_dir = vec4(0.0); o_ray = vec4(0.0); return; }
-    // On water, disable MirrorJitter consistently across RayGen / RT helper / Resolve by clamping roughness to
-    // RtMirrorJitterRoughness when MirrorJitter is active: prevents coastline texels from toggling between 0.02
-    // (jittered) and 0.03 (un-jittered) frame-to-frame when the jitter offset lands on dry shore.
-    if (SurfaceWater && RtOn && rtc.rt5.w > 0.5) roughness = max(roughness, RtMirrorJitterRoughness);
+    // On water and curved clutter glass (bottles/cups/jars), disable MirrorJitter consistently across RayGen / RT helper / Resolve
+    // so tiny curved glass silhouettes and coastlines never hop between jittered and un-jittered texels frame-to-frame.
+    const bool skipMirrorJitter = SurfaceWater || (SurfaceGlass && SurfaceGlassData.b > 0.5);
+    if (skipMirrorJitter && RtOn && rtc.rt5.w > 0.5) roughness = max(roughness, RtMirrorJitterRoughness);
     // UNOFFICIAL 2026-11-08 (perf-reflfix4) MirrorJitter: a mirror pixel's ray leaves from this frame's point of the texel (RtMirrorJitter.glsl;
     // the helper and Resolve move the same point), where that point is the same reflecting surface (else the centre, as before)
-    if (RtOn && rtc.rt5.w > 0.5 && !ViewModelAt(pixelUV) && !SurfaceWater) {   // (2026-11-09: ViewModelAt, any first-person pixel: its depth is not the world's)
+    if (RtOn && rtc.rt5.w > 0.5 && !ViewModelAt(pixelUV) && !skipMirrorJitter) {   // (2026-11-09: ViewModelAt, any first-person pixel: its depth is not the world's)
         const vec2 j = RtMirrorJitter(rtc.rt5.w, roughness);
         if (j != vec2(0.0)) {
             const vec2 at = pixelUV + j * LowTexel;

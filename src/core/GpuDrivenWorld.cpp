@@ -9188,7 +9188,20 @@ void RenderReflCubePass(
 			UINT glowSlot = 0u;
 			if ((shade->ulFlags[0] & (BSShaderProperty::Hair | BSShaderProperty::FaceGen)) == 0u && shade->uiShaderIndex != 0xEu) {
 				NiSourceTexture* glowTex = pp->ppTextures[2] ? *pp->ppTextures[2] : nullptr;
-				if (glowTex && !RegisterSourceTexture(glowTex, glowSlot)) {
+				bool emitLive = true;
+				if (glowTex) {
+					const NiMaterialProperty* mat = (const NiMaterialProperty*)g->propertyState.m_spMaterialProperty;
+					if (mat) {
+						const NiColor* extEmit = mat->pExternalEmittance;
+						const NiColor baseEmit = (extEmit && (uintptr_t)extEmit > 0x10000u) ? *extEmit : mat->emit;
+						const float mult = (mat->fEmitMult > 0.0f) ? (std::min)(mat->fEmitMult, 8.0f) : 0.0f;
+						const float peak = (std::max)(baseEmit.r * mult, (std::max)(baseEmit.g * mult, baseEmit.b * mult));
+						const float scale = (std::max)(peak, 1.0f);
+						const float linPeak = powf((std::max)(peak, 0.0f) / scale, 2.2f) * scale;
+						emitLive = (linPeak > 0.04f);
+					}
+				}
+				if (glowTex && emitLive && !RegisterSourceTexture(glowTex, glowSlot)) {
 					pushFallback(fbTex);
 					continue;
 				}

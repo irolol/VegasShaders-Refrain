@@ -310,7 +310,7 @@ vec3 ViewNormal(vec2 uv) {
     // UNOFFICIAL 2026-12-27: Transparent glass (TESR_GlassMask) does not write vertex normals to the G-buffer,
     // so TESR_NormalsBuffer holds depth-reconstructed flat triangle normals. Smooth across continuous curved
     // glass facets (cups, bottles, domes) while leaving flat windows unchanged and preserving sharp rims/edges.
-    if (cb.material.w > 0.0 && textureLod(sampler2D(t_glass, POINT_S), uv, 0.0).r > 0.5) {
+    if (cb.material.w > 0.0 && textureLod(sampler2D(t_glass, POINT_S), uv, 0.0).r > 0.02) {
         float z0 = readDepthLod(uv);
         if (z0 > nearZ && z0 < farZ * 0.98) {
             vec3 baseN = SmoothViewNormal(uv);
@@ -330,7 +330,7 @@ vec3 ViewNormal(vec2 uv) {
             float zTol = z0 * 0.02 + 2.0;
             for (int i = 0; i < 12; i++) {
                 vec2 q = clampToRect(uv + kOff[i] * stepUv, cb.reciprocalResolution.xy);
-                if (textureLod(sampler2D(t_glass, POINT_S), q, 0.0).r <= 0.5) continue;
+                if (textureLod(sampler2D(t_glass, POINT_S), q, 0.0).r <= 0.02) continue;
                 float zq = readDepthLod(q);
                 float dz = abs(zq - z0);
                 if (dz > zTol) continue;
@@ -529,6 +529,7 @@ vec3 AboveSurface(vec2 uv, vec3 p, vec3 R) {
 #define WaterPlanarSkipped (cb.sky.z > 1.5)   // UNOFFICIAL 2026-11-05: WaterSkipPlanar (no planar map for a water miss to fall back on)
 bool SurfaceWater = false;    // set by Reflectivity: this pixel is the water (with WaterRtOn)
 bool SurfaceGlass = false;    // set by Reflectivity: this pixel is in TESR_GlassMask
+vec4 SurfaceGlassData = vec4(0.0); // UNOFFICIAL 2026-12-28: r strength, g min roughness, b curved flag, a polish boost
 float WaterReflectivity(float depth, out float roughness) {
     if (!WaterRtOn) return 0.0;
     SurfaceWater = true;
@@ -705,6 +706,7 @@ float ReflectivityOwn(vec2 uv, float depth, vec3 viewNormal, out float roughness
     SurfaceRmaos = false;
     SurfaceProbeOnly = false;
     SurfaceGlass = false;
+    SurfaceGlassData = vec4(0.0);
     if (MaterialOn || GBufferOn) SurfaceMetal = 0.0;
     SurfaceGBuffer = false;
     // UNOFFICIAL 2026-10-31 RT water: the water (flat, at the water height) at any distance, before DrawDistance's cut.
@@ -788,10 +790,14 @@ float ReflectivityOwn(vec2 uv, float depth, vec3 viewNormal, out float roughness
         }
         return cb.weapon.z;
     }
-    if (cb.material.w > 0.0 && textureLod(sampler2D(t_glass, POINT_S), uv, 0.0).r > 0.5) {
-        SurfaceGlass = true;
-        roughness = GlassRoughness;
-        return cb.material.w * (1.0 - smoothstep(0.7 * DrawDistance, DrawDistance, depth));
+    if (cb.material.w > 0.0) {
+        vec4 gm = textureLod(sampler2D(t_glass, POINT_S), uv, 0.0);
+        if (gm.r > 0.02) {
+            SurfaceGlass = true;
+            SurfaceGlassData = gm;
+            roughness = max(GlassRoughness, gm.g);
+            return cb.material.w * gm.r * (1.0 - smoothstep(0.7 * DrawDistance, DrawDistance, depth));
+        }
     }
     vec3 worldNormal = ViewToWorldDir(viewNormal);
     ComputeWetFxFilm(uv, depth, worldNormal);
@@ -906,7 +912,7 @@ float Reflectivity(vec2 uv, float depth, vec3 viewNormal, out float roughness) {
     float amount = ReflectivityOwn(uv, depth, viewNormal, roughness);
     float mirror = saturate(abs(cb.grid3.w));
     if (cb.grid3.w < 0.0 && roughness >= 0.05) mirror = 0.0;
-    if (amount <= 0.0 || SurfaceWater || IsWeapon(uv) || SurfaceProbeOnly || SurfaceBloodLiquid > 0.001) mirror = 0.0;
+    if (amount <= 0.0 || SurfaceWater || SurfaceGlass || IsWeapon(uv) || SurfaceProbeOnly || SurfaceBloodLiquid > 0.001) mirror = 0.0;
     // (2026-12-01 PBR puddles) Never let the showcase Reflections.Main.Mirror slider turn rain puddles / wet ground into opaque chrome.
     mirror *= 1.0 - saturate(max(SurfaceWetShare, SurfaceStanding));
     SurfaceMirror = mirror;

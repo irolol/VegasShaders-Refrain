@@ -322,15 +322,44 @@ namespace {
 	bool SlotTwoIsLayer(BSShaderProperty* shaderProperty) {
 		return (shaderProperty->ulFlags[0] & (BSShaderProperty::Hair | BSShaderProperty::FaceGen)) != 0 || shaderProperty->uiShaderIndex == 0xE;
 	}
-	bool HasGlowMap(BSShaderProperty* shaderProperty) {
+	// UNOFFICIAL 2026-12-28: Check NiMaterialProperty emittance before flagging a slot-2 texture as a glowing emitter.
+	// FNV architectural kits (sewers, subways, vaults) share white *_g.dds glow maps on unlit ceiling/grate pieces whose
+	// NiMaterialProperty::emit or fEmitMult is zero (or near-zero); flagging them NVR_RT_RECORD_GLOW turns dark off-screen
+	// ceilings into blinding white stripes in RT water, blood-pool, and weapon reflections.
+	bool MaterialHasEmittance(const NiGeometry* geo, float outEmit[3] = nullptr) {
+		if (!geo) {
+			if (outEmit) { outEmit[0] = outEmit[1] = outEmit[2] = 1.0f; }
+			return true;
+		}
+		const NiMaterialProperty* mat = (const NiMaterialProperty*)geo->propertyState.m_spMaterialProperty;
+		if (!mat) {
+			if (outEmit) { outEmit[0] = outEmit[1] = outEmit[2] = 1.0f; }
+			return true;
+		}
+		const NiColor* extEmit = mat->pExternalEmittance;
+		const NiColor baseEmit = (extEmit && (uintptr_t)extEmit > 0x10000u) ? *extEmit : mat->emit;
+		const float mult = (mat->fEmitMult > 0.0f) ? (std::min)(mat->fEmitMult, 8.0f) : 0.0f;
+		const float er = (std::max)(baseEmit.r * mult, 0.0f);
+		const float eg = (std::max)(baseEmit.g * mult, 0.0f);
+		const float eb = (std::max)(baseEmit.b * mult, 0.0f);
+		const float peak = (std::max)(er, (std::max)(eg, eb));
+		const float scale = (std::max)(peak, 1.0f);
+		const float linR = powf(er / scale, 2.2f) * scale;
+		const float linG = powf(eg / scale, 2.2f) * scale;
+		const float linB = powf(eb / scale, 2.2f) * scale;
+		if (outEmit) { outEmit[0] = linR; outEmit[1] = linG; outEmit[2] = linB; }
+		return (std::max)(linR, (std::max)(linG, linB)) > 0.04f;
+	}
+	bool HasGlowMap(const NiGeometry* geo, BSShaderProperty* shaderProperty) {
 		const UInt32 type = static_cast<NiShadeProperty*>((NiProperty*)shaderProperty)->m_eShaderType;
 		if (!shaderProperty->IsLightingProperty() && type != NiShadeProperty::kProp_PPLighting && type != NiShadeProperty::kProp_Lighting30) return false;
 		if (SlotTwoIsLayer(shaderProperty)) return false;
 		NiSourceTexture** glow = ((BSShaderPPLightingProperty*)shaderProperty)->ppTextures[2];
-		return glow && *glow && (*glow)->rendererData && (*glow)->rendererData->dTexture;
+		if (!glow || !*glow || !(*glow)->rendererData || !(*glow)->rendererData->dTexture) return false;
+		return MaterialHasEmittance(geo);
 	}
-	IDirect3DBaseTexture9* GlowTextureOf(BSShaderProperty* shaderProperty) {
-		return HasGlowMap(shaderProperty) ? (*((BSShaderPPLightingProperty*)shaderProperty)->ppTextures[2])->rendererData->dTexture : nullptr;
+	IDirect3DBaseTexture9* GlowTextureOf(const NiGeometry* geo, BSShaderProperty* shaderProperty) {
+		return HasGlowMap(geo, shaderProperty) ? (*((BSShaderPPLightingProperty*)shaderProperty)->ppTextures[2])->rendererData->dTexture : nullptr;
 	}
 	// UNOFFICIAL 2026-11-02 the draw's normal map (texture slot 1, the _n.dds) for NormalTextures, or null
 	IDirect3DBaseTexture9* NormalTextureOf(BSShaderProperty* shaderProperty) {
@@ -3460,7 +3489,7 @@ namespace {
 			NiSourceTexture** textures = ((BSShaderPPLightingProperty*)shaderProperty)->ppTextures[0];
 			NiTexture* texture = textures ? *textures : nullptr;
 			if (!texture || !texture->rendererData || !texture->rendererData->dTexture) { skip[kAlpha]++; alphaFate[4]++; LogLeftOut(geo, "alpha-tested, no diffuse texture", -1); return; }
-			alphaSlot = AlphaSlotOf(texture->rendererData->dTexture, GlowTextureOf(shaderProperty), NormalTextureOf(shaderProperty));
+			alphaSlot = AlphaSlotOf(texture->rendererData->dTexture, GlowTextureOf(geo, shaderProperty), NormalTextureOf(shaderProperty));
 			if (alphaSlot == -2) { waiting++; alphaFate[6]++; return; }	// this frame's uploads are used up: next frame
 			if (alphaSlot < 0) { skip[kAlpha]++; alphaFate[5]++; LogLeftOut(geo, "alpha-tested, alpha unreadable or atlas full", -1); return; }
 			desc.Flags = NVR_EXT_RT_TEXCOORD_FLAGS((int)lastElement.uvOffset - (int)lastElement.offset, lastElement.uvHalf);
@@ -3472,7 +3501,7 @@ namespace {
 			NiSourceTexture** textures = ((BSShaderPPLightingProperty*)shaderProperty)->ppTextures[0];
 			NiTexture* texture = textures ? *textures : nullptr;
 			if (texture && texture->rendererData && texture->rendererData->dTexture) {
-				alphaSlot = AlphaSlotOf(texture->rendererData->dTexture, GlowTextureOf(shaderProperty), NormalTextureOf(shaderProperty));
+				alphaSlot = AlphaSlotOf(texture->rendererData->dTexture, GlowTextureOf(geo, shaderProperty), NormalTextureOf(shaderProperty));
 				if (alphaSlot == -2) { waiting++; return; }
 				if (alphaSlot >= 0) {
 					textured = true;
@@ -3554,7 +3583,10 @@ namespace {
 		extra.albedo[0] = albedo.rgb[0]; extra.albedo[1] = albedo.rgb[1]; extra.albedo[2] = albedo.rgb[2]; extra.albedo[3] = 1.0f;
 		// (2026-11-06) packed by RtScenePick::RecordFlags / InstanceMask / OpFlags (RtScenePick.h; tested bit for bit by tools/nvr-rt-host)
 		RtScenePick::Record pr;
-		pr.land = land && !pick.decal; pr.albedoKnown = albedo.known; pr.glowMap = HasGlowMap(shaderProperty);
+		float emitRgb[3] = { 1.0f, 1.0f, 1.0f };
+		const bool hasLiveGlow = HasGlowMap(geo, shaderProperty);
+		if (hasLiveGlow) MaterialHasEmittance(geo, emitRgb);
+		pr.land = land && !pick.decal; pr.albedoKnown = albedo.known; pr.glowMap = hasLiveGlow;
 		pr.alphaTested = alphaTested; pr.alphaRef = alphaTested && alpha ? (hairBlendedOnly ? 128u : (UInt32)alpha->alphaTestRef) : 0u;	// (hairBlendedOnly: 2026-11-10 BlendedHair)
 		// (2026-11-07) a decal: alpha-tested whatever its alpha property (blended ones at 128, opaque ones at 0: RtScenePick::DecalAlphaRef)
 		pr.decal = pick.decal; pr.hidden = walkingPlayer && playerHidden;
@@ -3620,8 +3652,9 @@ namespace {
 		RtCore::GlowLight addedGlowLight = {};
 		if ((extra.flags & NVR_RT_RECORD_GLOW) && geo->m_kWorldBound && glows.size() < 4096) {	// (2026-10-30) GlowLights()
 			const NiBound* b = geo->m_kWorldBound;
+			const float eClampR = (std::min)(emitRgb[0], 4.0f), eClampG = (std::min)(emitRgb[1], 4.0f), eClampB = (std::min)(emitRgb[2], 4.0f);
 			addedGlowLight = { { b->Center.x - TheRenderManager->CameraPosition.x, b->Center.y - TheRenderManager->CameraPosition.y,
-				b->Center.z - TheRenderManager->CameraPosition.z }, b->Radius, { albedo.rgb[0], albedo.rgb[1], albedo.rgb[2] },
+				b->Center.z - TheRenderManager->CameraPosition.z }, b->Radius, { albedo.rgb[0] * eClampR, albedo.rgb[1] * eClampG, albedo.rgb[2] * eClampB },
 				record->instanceCount, entry.id, entry.triangles };	// (2026-11-07 ptaaa-emissive) its record, geometry, triangles
 			glows.push_back(addedGlowLight);
 			addedGlow = true;

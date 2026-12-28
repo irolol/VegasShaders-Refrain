@@ -690,6 +690,17 @@ void main() {
         float mirrorFloor = MirrorPuddleShare * saturate(PuddleMirror) * mix(0.02, 1.0, grazingBoost);
         share = max(share, vec3(mirrorFloor * SurfaceStanding * saturate(amount) * saturate(reflection.a)));
     }
+    if (SurfaceGlass) {
+        // UNOFFICIAL 2026-12-28: Smooth physical-plus glass Fresnel decoupled from the 0.05 MirrorSmoothOnly cliff.
+        // SurfaceGlassData.a encodes glass polish class (1.0 display/poster/Vigor Tester, 0.75 exterior, 0.30 bottles, 0.0 dusty interior window).
+        float polish = SurfaceGlassData.a;
+        float roughKeep = 1.0 - smoothstep(0.04, 0.38, effRough);
+        float glassF0 = mix(0.04, mix(0.08, 0.42, polish), roughKeep);
+        float glassGraze = mix(0.55, 0.96, polish) * mix(0.55, 1.0, roughKeep);
+        float fres = pow(saturate(1.0 - NdotV), mix(4.2, 2.4, polish));
+        float glassFres = mix(glassF0, glassGraze, fres);
+        share = vec3(saturate(amount * glassFres) * saturate(reflection.a));
+    }
     if (SurfaceBloodLiquid > 0.001) {
         // UNOFFICIAL 2026-12-15 BloodFluid water/puddle-like liquid reflections controlled live by [Shaders.BloodFluid.Main] Reflectivity (0..2 -> SurfaceBloodLiquid 0..1)
         // Physical dielectric liquid Fresnel (IOR ~1.35): low at steep top-down angles so deep crimson blood stays red (never purple),
