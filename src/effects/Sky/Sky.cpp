@@ -754,8 +754,32 @@ void SkyShaders::UpdateMoonlight() {
 
 	float mulR = nightScale, mulG = nightScale, mulB = nightScale;
 	const ShaderManager* const sm = TheShaderManager;
-	if (Settings.PhysicalSun && sm && sm->GameState.isExterior && sm->GameState.dayLight > 0.15f) {
-		const float dayT = std::clamp((sm->GameState.dayLight - 0.15f) / 0.55f, 0.0f, 1.0f);
+	// UNOFFICIAL 2026-12-28 EarlyMoonlightRamp: vanilla FNV ramps sunDirectional linearly 0 -> 1 over the full hour
+	// after sunset (20:00 -> 21:00, dayLight 0.50 -> 0.00), which becomes t^2.2 in linear PBR & volumetric light and
+	// leaves the first ~40 in-game minutes after sunset pitch black even with the moon high in the sky. Reshape the
+	// early-night / pre-dawn crawl into a smooth gamma-compensated ~24-minute ease (0% at dayLight=0.50 -> 100% by
+	// dayLight=0.30, matching exact vanilla output at full night dayLight=0.00).
+	if (sm && sm->GameState.isExterior && sm->GameState.dayLight > 0.0f && sm->GameState.dayLight < 0.5f) {
+		const float t = std::clamp(1.0f - 2.0f * sm->GameState.dayLight, 0.0f, 1.0f);
+		if (t > 0.005f) {
+			const float u = std::clamp(t / 0.40f, 0.0f, 1.0f);
+			const float s = u * u * (3.0f - 2.0f * u);
+			const float target = powf(s, 0.50f);
+			if (target > t) {
+				float earlyBoost = std::clamp(target / t, 1.0f, 3.5f);
+				const float peak = (std::max)(gameColor.r, (std::max)(gameColor.g, gameColor.b));
+				if (peak > 1.0e-4f) {
+					const float safeCap = (std::max)(peak, 0.42f);
+					earlyBoost = (std::min)(earlyBoost, safeCap / peak);
+				}
+				mulR *= earlyBoost;
+				mulG *= earlyBoost;
+				mulB *= earlyBoost;
+			}
+		}
+	}
+	if (Settings.PhysicalSun && sm && sm->GameState.isExterior && sm->GameState.dayLight > 0.50f) {
+		const float dayT = std::clamp((sm->GameState.dayLight - 0.50f) / 0.35f, 0.0f, 1.0f);
 		const float dayW = dayT * dayT * (3.0f - 2.0f * dayT);
 		const float clearW = std::clamp(1.0f - RainState::Factor() * 0.85f, 0.15f, 1.0f);
 		const float gameLuma = PhysAtmosphere::Luma(D3DXVECTOR3(gameColor.r, gameColor.g, gameColor.b));
