@@ -203,7 +203,7 @@ void main() {
     // In rain frames (FilmOn), pixels with no wet film (sheltered under roofs, grass, skin, hair, dry walls) skip safely too.
     const bool filmDryHere = !FilmOn || textureLod(sampler2D(t_film, POINT_S), ruv, 0.0).g <= 0.001;
     if (GBufferOn && filmDryHere && cb.wetFx.x < 0.5 && (FilmOn || (Wetness <= 0.001 && !PuddlesOn)) &&
-        DryReflect <= 0.001 && (cb.material.w <= 0.0 || textureLod(sampler2D(t_glass, POINT_S), ruv, 0.0).r <= 0.5) && !IsWeapon(ruv)) {
+        DryReflect <= 0.001 && (cb.material.w <= 0.0 || textureLod(sampler2D(t_glass, POINT_S), ruv, 0.0).r <= 0.02) && !IsWeapon(ruv)) {
         const vec4 rawM = texelFetch(t_matbuf, px, 0);
         bool canReflect = false;
         if (rawM.r > 0.5) {
@@ -318,10 +318,12 @@ void main() {
                 float weight = (x != 0 ? fraction.x : 1.0 - fraction.x) * (y != 0 ? fraction.y : 1.0 - fraction.y);
                 float zDiff = abs(tapDepth - depth);
                 weight *= exp(-zDiff / tolerance);
-                float nd = max(dot(centerNs, SmoothViewNormal(tapPixelUV)), 0.0);
+                const vec3 upRefN = SurfaceGlass ? N : centerNs;
+                float nd = max(dot(upRefN, SmoothViewNormal(tapPixelUV)), 0.0);
                 float nd2 = nd * nd;
                 float nd4 = nd2 * nd2;
-                weight *= max(nd4 * nd4 * nd4, 1.0e-3);
+                float nWeight = (SurfaceGlass && SurfaceGlassData.b > 0.5) ? max(nd2, 0.15) : max(nd4 * nd4 * nd4, 1.0e-3);
+                weight *= nWeight;
                 if (zDiff > tolerance * 4.0) weight *= 1.0e-4;
                 if (WeaponAt(tapPixelUV) != pixelWeapon) weight *= 1.0e-4;
                 vec4 tap = textureLod(sampler2D(t_buffer, POINT_S), at, 0.0);

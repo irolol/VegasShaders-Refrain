@@ -7366,7 +7366,7 @@ namespace SandstormGlass {
 			"glassware", "milk", "soda", "chem", "stim", "radaway", "radx", "lantern", "lightbulb", "bulb", "lampglobe",
 			"clutter\\drink", "clutter\\bottles", "clutter\\kitchen", "clutter\\science"
 		})) {
-			outRgba[0] = 0.70f; outRgba[1] = 0.07f; outRgba[2] = 1.0f; outRgba[3] = 0.30f;
+			outRgba[0] = 0.55f; outRgba[1] = 0.04f; outRgba[2] = 1.0f; outRgba[3] = 0.22f;
 		}
 		// 2. Clean display / framed poster / Vigor Tester / terminal / machine / mirror glass: always crisp & glossy
 		else if (hasAny({
@@ -8063,7 +8063,7 @@ void __fastcall RenderWorldSceneGraphHook(Main* This, UInt32 edx, Sun* SkySun, U
 		if (!depthFresh) TheRenderManager->ResolveDepthBuffer(TheTextureManager->DepthTexture);	// the world buffer is left alone while the Pip-Boy is out
 		// UNOFFICIAL 2026-10-30 ReactiveMask (core/ReactiveMask.h): what was drawn over the main list, now that this frame's world depth is
 		// readable (before the first-person weapon and the RenderScale v2 upscale; a v1 upscale has read FSR's inputs already)
-		if (FrameWorldCalls == 1) ReactiveMask::Build(TheRenderManager->device);
+		if (FrameWorldCalls == 1) ReactiveMask::Build(TheRenderManager->device, GlassMask::ThisFrame());
 	}
 
 	if (IsFirstPerson == 0) {

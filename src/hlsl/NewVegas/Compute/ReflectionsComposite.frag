@@ -576,7 +576,9 @@ void main() {
                 float weight = (x != 0 ? fraction.x : 1.0 - fraction.x) * (y != 0 ? fraction.y : 1.0 - fraction.y);
                 float zDiff = abs(tapDepth - depth);
                 weight *= exp(-zDiff / tolerance);
-                weight *= max(pow(max(dot(centerNs, SmoothViewNormal(tapPixelUV)), 0.0), 12.0), 1.0e-3);
+                const vec3 upRefN = SurfaceGlass ? N : centerNs;
+                float nd = max(dot(upRefN, SmoothViewNormal(tapPixelUV)), 0.0);
+                weight *= (SurfaceGlass && SurfaceGlassData.b > 0.5) ? max(nd * nd, 0.15) : max(pow(nd, 12.0), 1.0e-3);
                 if (zDiff > tolerance * 4.0) weight *= 1.0e-4;
                 if (WeaponAt(tapPixelUV) != pixelWeapon) weight *= 1.0e-4;
                 vec4 tap = textureLod(sampler2D(t_buffer, POINT_S), at, 0.0);
