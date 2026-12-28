@@ -2257,6 +2257,41 @@ namespace {
 		// Any shader: the bodies' skin shader is not a lighting property (rtsun-16: only the hidden dismemberment caps were in)
 		BSShaderProperty* shaderProperty = (BSShaderProperty*)geo->GetProperty(NiProperty::PropertyType::kType_Shade);
 		if (!shaderProperty) { skip[kNotLighting]++; return; }
+		// UNOFFICIAL 2026-12-27: Skip non-actor bone-skinned waving flags/banners/cloth (e.g. NV_NCRFlag01BASE19:0 & BASE20:0,
+		// two 0.1 mm-apart back-to-back skinned sheets) from the RT BLAS. With ActorUpdateInterval / ActorStillSkip / OverlapExchange,
+		// a waving two-sided flag constantly self-shadows against its own lagged BLAS in RtSunShadow.
+		if (walkingActorRefId == 0u) {
+			bool isSkinnedFlagOrCloth = false;
+			if (const char* gname = geo->m_pcName) {
+				auto containsCI = [](const char* s, const char* pat) {
+					const size_t n = strlen(pat);
+					for (; *s; ++s) if (!_strnicmp(s, pat, n)) return true;
+					return false;
+				};
+				if (containsCI(gname, "flag") || containsCI(gname, "banner")) isSkinnedFlagOrCloth = true;
+			}
+			if (!isSkinnedFlagOrCloth && shaderProperty->IsLightingProperty()) {
+				NiSourceTexture** textures = ((BSShaderPPLightingProperty*)shaderProperty)->ppTextures[0];
+				const NiSourceTexture* source = textures ? *textures : nullptr;
+				if (source && source->ddsPath1) {
+					auto it = ClothWind::ByTexture.find(source);
+					if (it != ClothWind::ByTexture.end() && it->second.first == source->ddsPath1)
+						isSkinnedFlagOrCloth = it->second.second;
+					else
+						isSkinnedFlagOrCloth = ClothWind::IsClothTexture(source->ddsPath1);
+				}
+			}
+			if (isSkinnedFlagOrCloth) {
+				static int toldSkinnedCloth = 0;
+				if (toldSkinnedCloth < 8) {
+					toldSkinnedCloth++;
+					Logger::Log("RT CORE animated cloth: skipping non-actor skinned flag/cloth '%s' from RT BLAS",
+						geo->m_pcName ? geo->m_pcName : "");
+				}
+				skip[kSkinned]++;
+				return;
+			}
+		}
 		// Dismemberment: a skin that does not render (the gore caps until a limb comes off) or a disabled partition stays out
 		BSDismemberSkinInstance* dismember = *(void**)skin == Pointers::VirtualTables::BSDismemberSkinInstance ? (BSDismemberSkinInstance*)skin : nullptr;
 		if (dismember && !dismember->IsRenderable) { skip[kSkinned]++; return; }

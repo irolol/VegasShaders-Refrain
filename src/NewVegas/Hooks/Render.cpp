@@ -6286,6 +6286,12 @@ static bool HangsOnSkeleton(const NiGeometry* geometry) {
 // walk is pure, the side-effecting cloth / plant / rule lookups run in the same cases and order), (3) floorf(radius) as (float)(int)radius
 // for radius >= 0 (it is clamped to [0, 1e6]: below 2^24, so exact; NaN still goes to floorf; -0 gives +0, and class + 16 * (+-0) is the
 // same float, the class being > 0). The same w for every pass.
+static bool IsFlagOrBannerName(const char* name) {
+	if (!name) return false;
+	for (const char* p = name; *p; ++p)
+		if (!_strnicmp(p, "flag", 4) || !_strnicmp(p, "banner", 6)) return true;
+	return false;
+}
 static bool MaterialWForLean(const void* Pass, float& w, bool inSpan, int ruleHint, int hangsHint = -1) {
 	if (!inSpan || !CapturedNormals::MaterialCompiled || !CapturedNormals::MaterialTexture) return false;
 	NiGeometry* geometry = ((const PointShadowForward::RenderPassView*)Pass)->geometry;
@@ -6300,6 +6306,8 @@ static bool MaterialWForLean(const void* Pass, float& w, bool inSpan, int ruleHi
 			else if (!geometry->skinInstance && (PlantPass(geometry) || TreeFoliagePass(diffuse))) materialClass = 5.0f;
 		}
 	}
+	if (materialClass == 0.0f && geometry->skinInstance && IsFlagOrBannerName(geometry->m_pcName) && !(hangsHint >= 0 ? hangsHint != 0 : HangsOnSkeleton(geometry)))
+		materialClass = 3.0f;
 	if (materialClass == 0.0f) {
 		const int sssModel = MaterialRulesDraw::SssModelFor(geometry, ruleHint);
 		if (sssModel > 0) materialClass = (float)sssModel;
@@ -6335,6 +6343,10 @@ static void GpuWorldQueryMaterial(NiGeometry* geometry, const NiSourceTexture* d
 	out = {};
 	out.matClass = (hangsOnSkeleton || (geometry && geometry->skinInstance)) ? 2u : 1u;
 	bool lockedClass = false;
+	if (!hangsOnSkeleton && geometry && geometry->skinInstance && IsFlagOrBannerName(geometry->m_pcName)) {
+		out.matClass = 3u;
+		lockedClass = true;
+	}
 	const bool plantBlock = ForwardCloudShadows::Active && !ForwardCloudShadows::PlantShadows;
 	if (diffuse) {
 		if (RmaosDraw::HasSidecarMap(diffuse)) {
@@ -6448,6 +6460,8 @@ static bool MaterialWForToday(const void* Pass, float& w, bool inSpan) {
 			else if (!geometry->skinInstance && (PlantPass(geometry) || TreeFoliagePass(diffuse))) materialClass = 5.0f;
 		}
 	}
+	if (materialClass < 2.5f && geometry->skinInstance && IsFlagOrBannerName(geometry->m_pcName) && !HangsOnSkeletonToday(geometry))
+		materialClass = 3.0f;
 	if (materialClass < 2.5f) {
 		const int sssModel = MaterialRulesDraw::SssModelFor(geometry);
 		if (sssModel > 0) materialClass = (float)sssModel;
@@ -8340,7 +8354,6 @@ bool __fastcall IsWaterNodeVisibleHook(void* This, UInt32 edx, void* Ref, void* 
 }
 
 bool lockpickSkipToggle = false;
-bool NvrInWorldRefractionCopy = false;	// UNOFFICIAL 2026-12-27: mid-world ImageSpaceManager::RenderEffect into a non-world target (water RefractionMap copy)
 
 // UNOFFICIAL 2026-11-23 RenderScaleGuard: external post-process plugins (such as DoF-Fix.dll) can invoke ImageSpaceManager::RenderEffect
 // between RenderWorldSceneGraph and ProcessImageSpaceShaders while RenderScale v2 is still pending in the top-left sub-rect. Flush the
@@ -8367,33 +8380,7 @@ UInt32 __fastcall RenderImageSpaceEffectHook(void* This, UInt32 edx, UInt32 aeEf
 		if (srcSurf) srcSurf->Release();
 		if (dstSurf) dstSurf->Release();
 	}
-	// UNOFFICIAL 2026-12-27: Mid-world water RefractionMap copy (RenderScale active, copying world target to another screen-sized target).
-	// Flag NvrInWorldRefractionCopy so NoteWorldDraw restores full viewport if the game left RenderScale viewport on the non-world copy target.
-	bool setRefractionCopy = false;
-	if (gInImageSpaceDepth == 0 && TheShaderManager && TheShaderManager->Effects.TAA && TheShaderManager->Effects.TAA->UpscaleActive()) {
-		IDirect3DSurface9* worldTarget = TheShaderManager->Effects.TAA->UpscaleTarget();
-		IDirect3DSurface9* dstSurf = nullptr;
-		if (apDestTarget && apDestTarget->GetD3DTexture(0)) apDestTarget->GetD3DTexture(0)->GetSurfaceLevel(0, &dstSurf);
-		if (worldTarget && dstSurf && dstSurf != worldTarget) {
-			D3DSURFACE_DESC dstDesc = {};
-			if (SUCCEEDED(dstSurf->GetDesc(&dstDesc)) && dstDesc.Width == TheRenderManager->width && dstDesc.Height == TheRenderManager->height) {
-				setRefractionCopy = !NvrInWorldRefractionCopy;
-				NvrInWorldRefractionCopy = true;
-				static bool loggedMidWorldCopy = false;
-				if (!loggedMidWorldCopy) {
-					loggedMidWorldCopy = true;
-					D3DVIEWPORT9 vp = {};
-					TheRenderManager->device->GetViewport(&vp);
-					Logger::Log("UNOFFICIAL RenderScale: mid-world ImageSpace effect %u into non-world %ux%u target %p (pre-vp %u,%u %ux%u).",
-						(unsigned)aeEffectID, dstDesc.Width, dstDesc.Height, dstSurf, (unsigned)vp.X, (unsigned)vp.Y, (unsigned)vp.Width, (unsigned)vp.Height);
-				}
-			}
-		}
-		if (dstSurf) dstSurf->Release();
-	}
-	const UInt32 ret = RenderImageSpaceEffect(This, aeEffectID, apRenderer, apSourceTarget, apDestTarget, apParam, abEndFrame);
-	if (setRefractionCopy) NvrInWorldRefractionCopy = false;
-	return ret;
+	return RenderImageSpaceEffect(This, aeEffectID, apRenderer, apSourceTarget, apDestTarget, apParam, abEndFrame);
 }
 
 // UNOFFICIAL 2026-10-27 RenderScale v2: a frame drawn small (world + weapon) is upscaled before the game's image space, also on the

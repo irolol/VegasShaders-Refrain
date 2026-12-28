@@ -86,7 +86,8 @@ PS_OUTPUT main(PS_INPUT pa, float2 pixel_pos : VPOS) {
     refraction_pos = lerp(screen_pos, refraction_pos, ref_valid);
     refracted_depth = lerp(unbent_depth * placed_water_depth_modifier, refracted_depth, ref_valid);
 
-    float4 refr_c = linearize(tex2Dproj(RefractionMap, refractionLookup(refraction_pos, TESR_RenderScale, TESR_ReciprocalResolution)));
+    float4 ref_proj = refractionLookup(refraction_pos, TESR_RenderScale, TESR_ReciprocalResolution);
+    float4 refr_c = linearize(tex2Dlod(RefractionMap, float4(ref_proj.xy / ref_proj.w, 0.0f, 0.0f)));
     float4 pix = refr_c;
     pix = getLightTravel(refracted_depth, lin_shallow_color, lin_deep_color, sun_luma, TESR_PlacedWaterSettings, pix);
     // UNOFFICIAL placed-water fog: the fog colour must be linear like the rest of the maths here (it was the raw sRGB colour,

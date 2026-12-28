@@ -88,7 +88,8 @@ PS_OUTPUT main(PS_INPUT pa, float2 pixel_pos : VPOS) {
         refracted_depth = unbent_depth * interior_depth_modifier;
     }
 
-    float4 pix = linearize(tex2Dproj(RefractionMap, refractionLookup(refraction_pos, TESR_RenderScale, TESR_ReciprocalResolution)));
+    float4 ref_proj = refractionLookup(refraction_pos, TESR_RenderScale, TESR_ReciprocalResolution);
+    float4 pix = linearize(tex2Dlod(RefractionMap, float4(ref_proj.xy / ref_proj.w, 0.0f, 0.0f)));
     pix = getLightTravel(refracted_depth, lin_shallow_color, lin_deep_color, 0.5, TESR_WaterSettings, pix);
    	pix = getTurbidityFog(refracted_depth, lin_shallow_color, TESR_WaterVolume, sun_luma, pix);
     float4 int_refl_fallback = lin_fog_color * 0.20;
@@ -99,8 +100,8 @@ PS_OUTPUT main(PS_INPUT pa, float2 pixel_pos : VPOS) {
     float3 int_wave_base = min(max(refl_c.rgb, max(lin_shallow_color.rgb * 0.14, lin_fog_color.rgb * 0.16)), 0.35);
     float wave_spec = pow(saturate(dot(surface_normal, normalize(eye_direction + int_light_dir))), 14.0);
     float wave_depth_w = smoothstep(0.0, 0.12, water_depth.x);
-    pix.rgb *= lerp(1.0, clamp(0.72 + (wave_slope - 0.88) * 3.2, 0.55, 1.45), wave_depth_w);
-    pix.rgb += int_wave_base * (wave_spec * 0.22 + saturate(wave_slope - 0.94) * 1.6) * wave_depth_w;
+    pix.rgb *= lerp(1.0, clamp(0.84 + (wave_slope - 0.88) * 2.0, 0.72, 1.25), wave_depth_w);
+    pix.rgb += int_wave_base * (wave_spec * 0.18 + saturate(wave_slope - 0.94) * 1.1) * wave_depth_w;
     pix = getFresnel(surface_normal, eye_direction, refl_c, TESR_WaveParams.w, pix);
 
 	for (int k= 0; k< 12; k++){
