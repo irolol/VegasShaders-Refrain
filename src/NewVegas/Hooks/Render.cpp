@@ -8340,6 +8340,7 @@ bool __fastcall IsWaterNodeVisibleHook(void* This, UInt32 edx, void* Ref, void* 
 }
 
 bool lockpickSkipToggle = false;
+bool NvrInWorldRefractionCopy = false;	// UNOFFICIAL 2026-12-27: mid-world ImageSpaceManager::RenderEffect into a non-world target (water RefractionMap copy)
 
 // UNOFFICIAL 2026-11-23 RenderScaleGuard: external post-process plugins (such as DoF-Fix.dll) can invoke ImageSpaceManager::RenderEffect
 // between RenderWorldSceneGraph and ProcessImageSpaceShaders while RenderScale v2 is still pending in the top-left sub-rect. Flush the
@@ -8366,7 +8367,33 @@ UInt32 __fastcall RenderImageSpaceEffectHook(void* This, UInt32 edx, UInt32 aeEf
 		if (srcSurf) srcSurf->Release();
 		if (dstSurf) dstSurf->Release();
 	}
-	return RenderImageSpaceEffect(This, aeEffectID, apRenderer, apSourceTarget, apDestTarget, apParam, abEndFrame);
+	// UNOFFICIAL 2026-12-27: Mid-world water RefractionMap copy (RenderScale active, copying world target to another screen-sized target).
+	// Flag NvrInWorldRefractionCopy so NoteWorldDraw restores full viewport if the game left RenderScale viewport on the non-world copy target.
+	bool setRefractionCopy = false;
+	if (gInImageSpaceDepth == 0 && TheShaderManager && TheShaderManager->Effects.TAA && TheShaderManager->Effects.TAA->UpscaleActive()) {
+		IDirect3DSurface9* worldTarget = TheShaderManager->Effects.TAA->UpscaleTarget();
+		IDirect3DSurface9* dstSurf = nullptr;
+		if (apDestTarget && apDestTarget->GetD3DTexture(0)) apDestTarget->GetD3DTexture(0)->GetSurfaceLevel(0, &dstSurf);
+		if (worldTarget && dstSurf && dstSurf != worldTarget) {
+			D3DSURFACE_DESC dstDesc = {};
+			if (SUCCEEDED(dstSurf->GetDesc(&dstDesc)) && dstDesc.Width == TheRenderManager->width && dstDesc.Height == TheRenderManager->height) {
+				setRefractionCopy = !NvrInWorldRefractionCopy;
+				NvrInWorldRefractionCopy = true;
+				static bool loggedMidWorldCopy = false;
+				if (!loggedMidWorldCopy) {
+					loggedMidWorldCopy = true;
+					D3DVIEWPORT9 vp = {};
+					TheRenderManager->device->GetViewport(&vp);
+					Logger::Log("UNOFFICIAL RenderScale: mid-world ImageSpace effect %u into non-world %ux%u target %p (pre-vp %u,%u %ux%u).",
+						(unsigned)aeEffectID, dstDesc.Width, dstDesc.Height, dstSurf, (unsigned)vp.X, (unsigned)vp.Y, (unsigned)vp.Width, (unsigned)vp.Height);
+				}
+			}
+		}
+		if (dstSurf) dstSurf->Release();
+	}
+	const UInt32 ret = RenderImageSpaceEffect(This, aeEffectID, apRenderer, apSourceTarget, apDestTarget, apParam, abEndFrame);
+	if (setRefractionCopy) NvrInWorldRefractionCopy = false;
+	return ret;
 }
 
 // UNOFFICIAL 2026-10-27 RenderScale v2: a frame drawn small (world + weapon) is upscaled before the game's image space, also on the

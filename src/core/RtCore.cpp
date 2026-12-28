@@ -3301,6 +3301,34 @@ namespace {
 		pick.hasShaderAndData = geo->shader && geo->geomData && geo->geomData->m_pkBuffData;
 		pick.skinned = geo->skinInstance != nullptr;
 		BSShaderProperty* shaderProperty = pick.hasShaderAndData && !pick.skinned ? (BSShaderProperty*)geo->GetProperty(NiProperty::PropertyType::kType_Shade) : nullptr;
+		// UNOFFICIAL 2026-12-27: Skip CPU-morphed VOLATILE geometry (e.g. NiGeomMorpherController waving NCR flags/tents)
+		// and active ClothWind static cloth from the frozen frame-0 static RT BLAS so waving flags don't self-shadow
+		// against a stale rest-pose ghost BLAS in RtSunShadow.
+		if (!land && pick.hasShaderAndData && !pick.skinned) {
+			const bool volatileVerts = (geo->geomData->m_usDirtyFlags & 0x7000u) == 0x2000u;
+			bool windOrMorphedCloth = false;
+			if (!volatileVerts && shaderProperty && shaderProperty->IsLightingProperty() &&
+				((ClothWind::S.On && ClothWind::Exterior) || geo->m_controller != nullptr)) {
+				NiSourceTexture** textures = ((BSShaderPPLightingProperty*)shaderProperty)->ppTextures[0];
+				const NiSourceTexture* diffuse = textures ? *textures : nullptr;
+				if (diffuse && diffuse->ddsPath1) {
+					auto it = ClothWind::ByTexture.find(diffuse);
+					if (it != ClothWind::ByTexture.end() && it->second.first == diffuse->ddsPath1)
+						windOrMorphedCloth = it->second.second;
+					else
+						windOrMorphedCloth = ClothWind::IsClothTexture(diffuse->ddsPath1);
+				}
+			}
+			if (volatileVerts || windOrMorphedCloth) {
+				static int toldCloth = 0;
+				if (toldCloth < 8) {
+					toldCloth++;
+					Logger::Log("RT CORE animated cloth: skipping '%s' (%s) from static RT BLAS",
+						geo->m_pcName ? geo->m_pcName : "", volatileVerts ? "VOLATILE morph" : "ClothWind/controller cloth");
+				}
+				return;
+			}
+		}
 		const int shaderType = shaderProperty ? (int)static_cast<NiShadeProperty*>((NiProperty*)shaderProperty)->m_eShaderType : -1;
 		pick.hasShaderProperty = shaderProperty != nullptr;
 		pick.speedTreeLeaf = shaderType == NiShadeProperty::kProp_SpeedTreeLeaf;

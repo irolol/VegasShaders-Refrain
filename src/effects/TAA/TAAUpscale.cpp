@@ -380,6 +380,7 @@ bool TAAEffect::SceneRenderRect(bool firstPerson, UINT targetW, UINT targetH, UI
 }
 
 extern bool NvrFirstPersonNativeNow;	// UNOFFICIAL 2026-11-13 Hooks/Render.cpp FirstPersonNative: this first-person pass draws into a full-size layer
+extern bool NvrInWorldRefractionCopy;	// UNOFFICIAL 2026-12-27 Hooks/Render.cpp: inside mid-world ImageSpaceManager::RenderEffect into a non-world target (water RefractionMap copy)
 bool IsInVanillaDoFDepthPass();			// UNOFFICIAL 2026-11-22 Hooks/Render.cpp: inside DepthOfField::DoDepth / Add1stPersonToDepthBuffer
 
 void TAAEffect::NoteDoFDepthDraw() {
@@ -436,7 +437,36 @@ void TAAEffect::NoteWorldDraw(bool firstPerson) {
 	D3DVIEWPORT9 port = {};
 	if (FAILED(TheRenderManager->device->GetViewport(&port))) return;
 	UpscaleStruct& up = taa->Up;
-	if (port.X == 0 && port.Y == 0 && port.Width == up.RenderWidth && port.Height == up.RenderHeight) up.DrawsSmall++;
+	if (port.X == 0 && port.Y == 0 && port.Width == up.RenderWidth && port.Height == up.RenderHeight) {
+		// UNOFFICIAL 2026-12-27: If the game's mid-world RefractionMap copy (target != up.Target, full screen-sized)
+		// enters with the world camera's RenderScale viewport instead of the full target viewport, restoring the
+		// full viewport prevents double-shrinking the scene to RenderScale^2 (which caused a razor-sharp FogColor
+		// L-shape cutout at x=RenderScale, y=RenderScale on interior water like Goodsprings Sewer).
+		if (NvrInWorldRefractionCopy && !firstPerson) {
+			IDirect3DSurface9* target = nullptr;
+			TheRenderManager->device->GetRenderTarget(0, &target);
+			if (target && target != up.Target) {
+				D3DSURFACE_DESC desc = {};
+				if (SUCCEEDED(target->GetDesc(&desc)) && desc.Width == up.Width && desc.Height == up.Height && desc.MultiSampleType == D3DMULTISAMPLE_NONE) {
+					D3DVIEWPORT9 full = port;
+					full.Width = up.Width;
+					full.Height = up.Height;
+					TheRenderManager->device->SetViewport(&full);
+					up.DrawsElsewhere++;
+					static bool loggedSmallCopy = false;
+					if (!loggedSmallCopy) {
+						loggedSmallCopy = true;
+						Logger::Log("UNOFFICIAL RenderScale: restored full %ux%u viewport for mid-world refraction copy into non-world target %p (was %ux%u).",
+							up.Width, up.Height, target, (unsigned)port.Width, (unsigned)port.Height);
+					}
+					target->Release();
+					return;
+				}
+			}
+			if (target) target->Release();
+		}
+		up.DrawsSmall++;
+	}
 	else if (port.X == 0 && port.Y == 0 && port.Width == up.Width && port.Height == up.Height) {
 		// UNOFFICIAL 2026-11-16 (owner: "in interior cells, water reflections seem to be broken. almost like the old reflection clip plane
 		// but somehow even more bizarre looking"; docs/next/INTERIOR-WATER.md): only a pass into the world's own target belongs in the
