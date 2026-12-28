@@ -852,7 +852,7 @@ TopColorR = 0.34
 WaterReflections = 1.0
 
 [_Shaders.Aurora.Status]
-Enabled = false
+Enabled = true
 
 
 [_Shaders.BloodFluid]
@@ -3377,7 +3377,7 @@ HideGameClouds = true
 History = 0.8
 JitterWrap = false
 MaxDistance = 80000.0
-PhysicalMoonlight = false
+PhysicalMoonlight = true
 PhysicalShadows = false
 PhysicalSkyLight = true
 PlantShadows = true
@@ -3406,7 +3406,7 @@ WeatherTint = 0.5
 WindSpeed = 1.0
 
 [_Shaders.VolumetricClouds.Status]
-Enabled = true
+Enabled = false
 
 
 [_Shaders.VolumetricFog]
