@@ -242,7 +242,41 @@ namespace detail {
 	inline std::vector<uint32_t>                    FreeGrassSlots;
 	inline std::vector<RetiredSlot>                 RetiredTerrainSlots;
 	inline std::vector<RetiredSlot>                 RetiredGrassSlots;
+	struct DeferredTexRelease {
+		UINT                    slot       = 0u;
+		ID3D9NvrExtSharedImage* image      = nullptr;
+		uint64_t                remoteId   = 0;
+		uint32_t                retireTick = 0;
+	};
+	inline std::vector<DeferredTexRelease>          DeferredTexReleases;
+	static constexpr uint32_t                       kTexGpuReleaseDelayTicks = 10u;
 	inline uint32_t                                 TickCounter = 0;
+
+	inline void QueueTexRelease(UINT slot, ID3D9NvrExtSharedImage* img, uint64_t remoteId, bool immediate = false) {
+		if (slot == 0u && !img && !remoteId) return;
+		if (immediate) {
+			if (slot != 0u && AssetExt) AssetExt->UnregisterBindlessSlot(slot);
+			if (img) img->Release();
+			if (remoteId && AssetBank::IsReady()) AssetBank::ReleaseRemoteResource(remoteId);
+			return;
+		}
+		DeferredTexReleases.push_back({ slot, img, remoteId, TickCounter + kTexGpuReleaseDelayTicks });
+	}
+
+	inline void DrainDeferredTexReleases(bool forceAll = false) {
+		for (size_t i = 0; i < DeferredTexReleases.size(); ) {
+			if (forceAll || (int32_t)(TickCounter - DeferredTexReleases[i].retireTick) >= 0) {
+				const DeferredTexRelease r = DeferredTexReleases[i];
+				DeferredTexReleases[i] = DeferredTexReleases.back();
+				DeferredTexReleases.pop_back();
+				if (r.slot != 0u && AssetExt) AssetExt->UnregisterBindlessSlot(r.slot);
+				if (r.image) r.image->Release();
+				if (r.remoteId && AssetBank::IsReady()) AssetBank::ReleaseRemoteResource(r.remoteId);
+			} else {
+				i++;
+			}
+		}
+	}
 	inline std::unordered_map<uint64_t, OuterMatResolved> MatCache;
 	inline std::vector<std::pair<int64_t, int32_t>> ActiveOuterKeys;
 	inline std::vector<std::pair<int64_t, int32_t>> ActiveTerrainKeys;
@@ -499,9 +533,10 @@ namespace detail {
 				AssetBank::CancelRequest(Textures[pid].reqId);
 		}
 		for (TexEntry& te : Textures) {
-			if (te.slot != 0u && AssetExt) AssetExt->UnregisterBindlessSlot(te.slot);
-			if (te.image) te.image->Release();
-			if (te.remoteId) AssetBank::ReleaseRemoteResource(te.remoteId);
+			QueueTexRelease(te.slot, te.image, te.remoteId, !keepBuffers);
+		}
+		if (!keepBuffers) {
+			DrainDeferredTexReleases(true);
 		}
 		Textures.clear();
 		TexPathToId.clear();
@@ -894,6 +929,10 @@ namespace detail {
 		if (!detail::PendingTexIds.empty()) {
 			detail::DrainPendingTextures();
 		}
+		if (!detail::DeferredTexReleases.empty()) {
+			detail::TickCounter++;
+			detail::DrainDeferredTexReleases(false);
+		}
 	}
 
 	namespace detail {
@@ -919,12 +958,9 @@ namespace detail {
 							te.requested = false;
 							te.reqId     = 0;
 							te.submitMs  = 0;
-							te.image->Release();
-							te.image = nullptr;
-							if (te.remoteId) {
-								AssetBank::ReleaseRemoteResource(te.remoteId);
-								te.remoteId = 0;
-							}
+							QueueTexRelease(0u, te.image, te.remoteId, false);
+							te.image     = nullptr;
+							te.remoteId  = 0;
 							LiveTexVramBytes = (LiveTexVramBytes >= te.vramBytes) ? (LiveTexVramBytes - te.vramBytes) : 0ull;
 							te.vramBytes = 0;
 							te.failed = true;
@@ -941,6 +977,9 @@ namespace detail {
 	// (e.g. entering/leaving an interior cell) so existing 64-bit shared images get fresh slots.
 	// When deferRebind is true (indoors), skip immediate exterior slot registration until exterior Tick resumes.
 	inline void OnBindlessReset(bool deferRebind = false) {
+		// Old bindless slot indices were already wiped by sBindless->ResetTextures(); clear them so deferred
+		// drains never unregister a newly allocated slot, while still keeping shared images alive for in-flight GPU work.
+		for (detail::DeferredTexRelease& r : detail::DeferredTexReleases) r.slot = 0u;
 		if (!detail::AssetExt) return;
 		detail::StaticInstsDirty = true;
 		detail::OuterCellGeneration++;
@@ -1074,6 +1113,7 @@ namespace detail {
 			};
 			drainRetired(detail::RetiredTerrainSlots, detail::FreeTerrainSlots);
 			drainRetired(detail::RetiredGrassSlots,   detail::FreeGrassSlots);
+			detail::DrainDeferredTexReleases(false);
 		}
 
 		detail::DrainPendingTextures(outBindlessFull);
@@ -1103,12 +1143,9 @@ namespace detail {
 					te.slot = 0u;
 					te.ready = false;
 					te.failed = true;
-					te.image->Release();
+					detail::QueueTexRelease(0u, te.image, te.remoteId, false);
 					te.image = nullptr;
-					if (te.remoteId) {
-						AssetBank::ReleaseRemoteResource(te.remoteId);
-						te.remoteId = 0;
-					}
+					te.remoteId = 0;
 					detail::LiveTexVramBytes = (detail::LiveTexVramBytes >= te.vramBytes) ? (detail::LiveTexVramBytes - te.vramBytes) : 0ull;
 					te.vramBytes = 0;
 					detail::PendingRebindTexIds[i] = detail::PendingRebindTexIds.back();
@@ -1415,8 +1452,12 @@ namespace detail {
 			}
 		}
 
-		// Evict distant cells & retire their GPU slots / textures BEFORE scanning & submitting new candidates
-		{
+		// Evict distant cells & retire their GPU slots / textures BEFORE scanning & submitting new candidates.
+		// Guard against transient (0,0) grid coordinates during exterior cell transitions when the player is far from (0,0).
+		const bool transientZeroGrid = (gx == 0 && gy == 0) &&
+			((detail::HasPrevGrid && (std::abs(prevGx) > 3 || std::abs(prevGy) > 3)) ||
+			 (detail::HasOuterAnchor && (std::abs(detail::OuterAnchor[0]) > 12288.0 || std::abs(detail::OuterAnchor[1]) > 12288.0)));
+		if (!transientZeroGrid) {
 			bool evictedAny = false;
 			const AssetBank::VramGovernorState evictGov = AssetBank::GetVramGovernor();
 			const int32_t evictObj = (evictGov.valid && evictGov.pressure >= AssetBank::VramPressure::Elevated) ? rOutCell : (rOutCell + 1);
@@ -1539,9 +1580,7 @@ namespace detail {
 					detail::TexEntry& te = detail::Textures[ti];
 					if (!te.ready && !te.image && !te.remoteId && te.path.empty()) continue;
 					if (te.ready) anyTexFreed = true;
-					if (te.slot != 0u && detail::AssetExt) detail::AssetExt->UnregisterBindlessSlot(te.slot);
-					if (te.image) te.image->Release();
-					if (te.remoteId) AssetBank::ReleaseRemoteResource(te.remoteId);
+					detail::QueueTexRelease(te.slot, te.image, te.remoteId, false);
 					detail::LiveTexVramBytes = (detail::LiveTexVramBytes >= te.vramBytes) ? (detail::LiveTexVramBytes - te.vramBytes) : 0ull;
 					if (!te.cacheKey.empty()) detail::TexPathToId.erase(te.cacheKey);
 					te = detail::TexEntry{};
