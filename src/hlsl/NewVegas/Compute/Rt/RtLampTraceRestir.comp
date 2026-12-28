@@ -117,9 +117,15 @@ bool blocked(vec3 origin, vec3 segment, float tMin, float tMax, uint mask, float
 		const uint ci = rayQueryGetIntersectionInstanceCustomIndexEXT(q, true);
 		const float hitDist = rayQueryGetIntersectionTEXT(q, true) * segLen;
 		const bool frontHit = rayQueryGetIntersectionFrontFaceEXT(q, true);
-		// UNOFFICIAL 2026-12-25: Reject immediate actor self-intersection (<3.5u any face, <5.5u back-face) on morphed/curved heads & necks
+		// UNOFFICIAL 2026-12-25/28: Reject immediate actor self-intersection (<3.5u any face, <5.5u back-face)
+		// AND close back-face self-intersection (<1.5u) on thin double-sided / two-shell static furniture (e.g. curved shell chairs),
+		// while preserving front-face hits so floor/doorway seams never bleed light.
 		if (pass == 0 && (ci & NVR_RT_CUSTOM_ACTOR) != 0u && (hitDist < 3.5 || (!oneSided && !frontHit && hitDist < 5.5))) {
 			curTMin = min(((!oneSided && !frontHit) ? 5.5 : 3.5) * invLen, tMax);
+			continue;
+		}
+		if (pass == 0 && !oneSided && !frontHit && hitDist < 1.5) {
+			curTMin = min(1.5 * invLen, tMax);
 			continue;
 		}
 		if (oneSided && frontHit) return false;
@@ -144,8 +150,9 @@ bool reaches(vec3 origin, vec3 normal, float offset, int s, float rr, float ang)
 	if (dot(segment, normal) <= 0.0) segment = toLamp;
 	float invLen = inversesqrt(dot(segment, segment));
 	float tEnd = clamp(1.0 - stop * invLen, 0.0, 1.0);
-	// origin is already displaced off the surface by normal * offset; keep tMin small so rays don't skip doorway/floor seams
-	float tMin = min(min(offset * 0.2, 0.25) * invLen, tEnd);
+	// origin is already displaced off the surface by normal * offset; keep tMin modest so thin curved shells clear
+	// their own adjacent triangles without skipping doorway/floor seams.
+	float tMin = min(min(offset * 0.45, 0.40) * invLen, tEnd);
 	uint farMask = uint(p.params2.y), nearMask = uint(p.params2.z);
 	if (farMask == nearMask) return !blocked(origin, segment, tMin, tEnd, farMask, invLen);
 	float tSplit = clamp(1.0 - p.params2.x * invLen, tMin, tEnd);
