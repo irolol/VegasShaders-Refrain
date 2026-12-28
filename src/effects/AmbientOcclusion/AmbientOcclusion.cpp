@@ -775,7 +775,8 @@ IDirect3DTexture9* AmbientOcclusionEffect::RtDenoisedGI(IDirect3DDevice9* Device
 	// UNOFFICIAL 2026-11-12 (sungi p4, STUDY F7 / phase 4) SunGI outdoors ([Shaders.AmbientOcclusion.RT] GIDenoiseSunGI, default true; off = the settings above
 	// only) and RoomGI indoors (GIDenoiseRoomGI, default true): Kernel 5, Iterations 3, guided by lit frame + albedo buffer, ObjectMotion, GIDenoiseTune.
 	const bool roomGiDenoise = RtAmbient::RoomGIIndoors() && RtAmbient::Current.GIDenoiseRoomGI;
-	if ((RtAmbient::SunGIOutdoors() && RtAmbient::Current.GIDenoiseSunGI) || roomGiDenoise) {
+	const bool extGiDenoise = !RtAmbient::InteriorNow && RtAmbient::Current.GIDenoiseSunGI;
+	if (extGiDenoise || roomGiDenoise) {
 		s.HistoryClamp = 1.5f;
 		// UNOFFICIAL 2026-12-24 (Refrain 2 GI opt): honor user's DenoiseKernel (3 = 9 taps/pass, ~2.5x cheaper than 5 = 25 taps/pass)
 		// instead of unconditionally forcing Kernel 5 on SunGI/RoomGI, while keeping all 3 guided A-Trous levels intact.
